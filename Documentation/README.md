@@ -3,14 +3,16 @@
 ## 1. Overview & Objective
 - **Summary:** This specification suite defines the architecture, domain models, configuration schemas, simulation engine, and service contracts for the **Configurable Simulated Warehouse (Automated Case Picking / SCP System)** (`scp_warehouse_sim`). The system models end-to-end automated case picking flows on a continuous timescale (supporting live time-scaling from `1x` to `10,000x` real-time), enforces **strict bit-for-bit determinism** across all speed multipliers, supports **reversing (rewinding) to any prior simulation state or restarting from `sim_time = 0.0`**, persists isolated simulation states per configuration profile in SQLite, generates configurable Picking Orders via pluggable strategies, and exposes a decoupled service layer ready for FastAPI integration.
 - **Scope:**
-  - **Included:** Complete technical specifications for all modules under `scp_warehouse_sim/`, including domain entities (`Item`, `PKV`, `LA`, `Cubature`, `LU`, `RPO`, `PIO`, `TPO`, `Station`, `StorageArea`, `SimulationState`, `SimulationCheckpoint`, `SimulationEventRecord`), YAML configuration schemas, pluggable `PickingOrderGenerator`, deterministic PRNG/ID management, continuous-time `SimulationClock` (`1x`–`10,000x`), `SCPEngine` and `SCPScheduler` (with robot station preference, Picking Reserve Hours-of-Supply tracking, state rewind/time-travel, and genesis restart), and the FastAPI-ready `SimulationManager` service facade.
-  - **Out of Scope:** Direct implementation of FastAPI HTTP route handlers, frontend UI components, and hardware PLC communication protocols.
+  - **Included:** Complete technical specifications for all modules under `scp_warehouse_sim/`, including domain entities (`Item`, `PKV`, `LA`, `Cubature`, `LU`, `RPO`, `PIO`, `TPO`, `Station`, `StorageArea`, `SimulationState`, `SimulationCheckpoint`, `SimulationEventRecord`, `MovementLog`, `TelemetrySample`), YAML configuration schemas, pluggable `PickingOrderGenerator`, deterministic PRNG/ID management, continuous-time `SimulationClock` (`1x`–`10,000x`), `SCPEngine` and `SCPScheduler` (with robot station preference, Picking Reserve Hours-of-Supply tracking, state rewind/time-travel, and genesis restart), the FastAPI-ready `SimulationManager` service facade, interval-based `MovementRecorder`, FastAPI REST + throttled WebSocket backend (`src/api/`), and the React 18+ TypeScript Digital Twin visualization dashboard (`frontend/`).
+  - **Out of Scope:** Direct implementation of hardware PLC communication protocols.
 - **Related Docs:**
   - [01_Domain_Models_and_Persistence.md](./01_Domain_Models_and_Persistence.md)
   - [02_Configuration_and_Profiles.md](./02_Configuration_and_Profiles.md)
   - [03_Picking_Order_Generator.md](./03_Picking_Order_Generator.md)
   - [04_Simulation_Clock_and_Engine.md](./04_Simulation_Clock_and_Engine.md)
   - [05_Service_Layer_and_CLI.md](./05_Service_Layer_and_CLI.md)
+  - [06_Historical_Replay_and_FastAPI_Backend.md](./06_Historical_Replay_and_FastAPI_Backend.md)
+  - [07_React_Frontend_and_Visualization.md](./07_React_Frontend_and_Visualization.md)
 
 ## 2. Architectural Impact & Integration
 - **Affected Components:**
@@ -51,6 +53,12 @@ flowchart LR
     │   ├── config_schema.py
     │   ├── database.py
     │   ├── models.py
+    │   ├── api/
+    │   │   ├── __init__.py
+    │   │   ├── main.py              # FastAPI app, CORS, lifespan management
+    │   │   ├── routes.py            # REST endpoints for profiles, controls, PIOs, replay queries
+    │   │   ├── websocket.py         # Throttled 20-30 FPS WebSocket broadcaster & command handler
+    │   │   └── schemas.py           # Pydantic response models for snapshots, zones, corridors, LUs
     │   ├── generators/
     │   │   ├── __init__.py
     │   │   └── pio_generator.py
@@ -58,9 +66,30 @@ flowchart LR
     │   │   ├── __init__.py
     │   │   ├── clock.py
     │   │   ├── engine.py
-    │   │   └── scheduler.py
+    │   │   ├── scheduler.py
+    │   │   └── recorder.py          # Interval-based MovementLog recorder & state reconstructor
     │   └── services/
     │       └── sim_service.py
+    ├── frontend/
+    │   ├── package.json
+    │   ├── vite.config.ts
+    │   ├── index.html
+    │   └── src/
+    │       ├── main.tsx
+    │       ├── App.tsx
+    │       ├── types/warehouse.ts   # TypeScript interfaces matching FastAPI schemas
+    │       ├── store/useSimStore.ts # Zustand store handling WebSocket stream + Replay scrubbing state
+    │       ├── services/
+    │       │   ├── api.ts           # REST API client
+    │       │   └── websocket.ts     # Resilient WebSocket connection manager
+    │       └── components/
+    │           ├── ControlHeader.tsx       # Profile selector, Live/Replay toggle, 1x-10,000x speed controls
+    │           ├── WarehouseMap.tsx        # SVG schematic map with zones & animated transport corridors
+    │           ├── ZoneCard.tsx            # High Bay, Repacking Stations, SCP Reserve, Picking Stations, Shipping
+    │           ├── TransitCorridor.tsx     # Moving Pallet & Tray tokens at exact progress (0.0 - 1.0)
+    │           ├── EntityInspector.tsx     # Side panel inspecting clicked LUs, Stations, RPOs, PIOs, TPOs
+    │           ├── ReplayTimeline.tsx      # Time scrubber with SCP Reserve capacity & Hours-of-Supply chart
+    │           └── OrderGeneratorModal.tsx # UI to configure & trigger new Picking Orders
     ├── main.py
     └── requirements.txt
     ```
