@@ -1,0 +1,7 @@
+sqlmodel>=0.0.16
+sqlalchemy>=2.0.25
+pydantic>=2.6.0
+pyyaml>=6.0.1
+numpy>=2.1.0
+rich>=13.7.0
+pytest>=8.0.0
