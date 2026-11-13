@@ -1,12 +1,12 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-13 13:51
+> **Last Updated**: 2026-11-13 14:05
 > **Milestone**: v1.0
 
 ## Current Position
-- **Phase**: Phase 1 (completed) → Ready for Phase 2 (Picking Order Generator)
-- **Task**: All Phase 1 tasks complete (`3/3` plans, `9/9` tasks, `11/11` must-haves verified)
-- **Status**: Verified (`PASS`)
+- **Phase**: Phase 2 — Picking Order Generator
+- **Task**: Planning complete (2 plans across 2 waves)
+- **Status**: Ready for execution (`/execute 2`)
 
 ## Last Session Summary
 - Executed Phase 1 across 3 waves (`01-PLAN.md`, `02-PLAN.md`, `03-PLAN.md`).
@@ -37,6 +37,6 @@
 - `Documentation/01_Domain_Models_and_Persistence.md`, `Documentation/02_Configuration_and_Profiles.md`: Phase 1 technical specs
 
 ## Next Steps
-1. Run `/plan 2` (or `/discuss-phase 2` first if desired) to plan Phase 2: Picking Order Generator.
-2. Execute Phase 2 (`/execute 2`).
+1. Run `/execute 2` to execute Phase 2 plans (`01-PLAN.md`, `02-PLAN.md`).
+2. Run `/verify 2` to verify Phase 2 against requirements `REQ-04`, `REQ-05`.
 3. Proceed to Phase 3 (Simulation Clock, Scheduler & Engine).
