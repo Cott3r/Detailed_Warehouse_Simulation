@@ -1,17 +1,16 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-13 14:05
+> **Last Updated**: 2026-11-13 14:30
 > **Milestone**: v1.0
 
 ## Current Position
-- **Phase**: Phase 2 — Picking Order Generator
-- **Task**: Planning complete (2 plans across 2 waves)
-- **Status**: Ready for execution (`/execute 2`)
+- **Phase**: Phase 2 — Picking Order Generator (Discussed & Planned, ready for `/execute 2`)
+- **Task**: Between `/discuss-phase 2` + `/plan 2` and `/execute 2` (2 plans across 2 waves)
+- **Status**: Paused at 2026-11-13 14:30
 
 ## Last Session Summary
-- Executed Phase 1 across 3 waves (`01-PLAN.md`, `02-PLAN.md`, `03-PLAN.md`).
-- Verified all 11 Phase 1 must-haves via `gsd-verifier` (`.gsd/phases/1/VERIFICATION.md`).
-- Completed `REQ-01`, `REQ-02`, and `REQ-03` (`REQ-04` persistence/checkpointing portion complete).
+- Planned, executed, and verified Phase 1 across 3 waves (`01-PLAN.md`, `02-PLAN.md`, `03-PLAN.md`; `11/11` must-haves verified in `.gsd/phases/1/VERIFICATION.md`).
+- Completed `/plan 2` and `/discuss-phase 2`, aligning `.gsd/phases/2/01-PLAN.md` and `.gsd/DECISIONS.md` on Phase 2 design choices.
 
 ## In-Progress Work
 - Files modified: `warehouse_sim/` (config schema, YAML profiles, SQLModel entities, `database.py`, `UnitOfWork`, `StateRepository`, `pytest` suite)
@@ -33,9 +32,10 @@
 
 ### Files of Interest
 - `.gsd/SPEC.md`: Finalized v1.0 specification
-- `.gsd/ROADMAP.md`: 4-phase roadmap
-- `.gsd/DECISIONS.md`: ADRs + Phase 1 decisions
-- `Documentation/01_Domain_Models_and_Persistence.md`, `Documentation/02_Configuration_and_Profiles.md`: Phase 1 technical specs
+- `.gsd/ROADMAP.md`: 4-phase roadmap (Phase 1 complete, Phase 2 next)
+- `.gsd/DECISIONS.md`: ADRs + Phase 1 & Phase 2 decisions
+- `.gsd/phases/2/01-PLAN.md`, `.gsd/phases/2/02-PLAN.md`: Phase 2 execution plans
+- `Documentation/03_Picking_Order_Generator.md`: Phase 2 technical spec
 
 ## Next Steps
 1. Run `/execute 2` to execute Phase 2 plans (`01-PLAN.md`, `02-PLAN.md`).
