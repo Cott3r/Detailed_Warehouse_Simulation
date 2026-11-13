@@ -1,12 +1,12 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-13 15:01
+> **Last Updated**: 2026-11-13 16:09
 > **Milestone**: v1.0
 
 ## Current Position
-- **Phase**: Phase 2 — Picking Order Generator (completed)
-- **Task**: All tasks complete (2 plans, 6 tasks executed)
-- **Status**: Verified
+- **Phase**: Phase 3 — Simulation Clock, Scheduler & Engine (Planned, ready for `/execute 3`)
+- **Task**: Planning complete (4 plans across 4 waves, 8 tasks total; plan-checker PASS)
+- **Status**: Ready for execution
 
 ## Last Session Summary
 - Phase 1 planned, executed, and verified across 3 waves (`11/11` must-haves verified in `.gsd/phases/1/VERIFICATION.md`).
@@ -33,10 +33,10 @@
 ### Files of Interest
 - `.gsd/SPEC.md`: Finalized v1.0 specification
 - `.gsd/ROADMAP.md`: 4-phase roadmap (Phases 1 & 2 complete, Phase 3 next)
-- `.gsd/DECISIONS.md`: ADRs + Phase 1 & Phase 2 decisions
-- `.gsd/phases/2/01-PLAN.md`, `.gsd/phases/2/02-PLAN.md`, `.gsd/phases/2/VERIFICATION.md`: Phase 2 execution & verification
-- `Documentation/03_Picking_Order_Generator.md`: Phase 2 technical spec
+- `.gsd/DECISIONS.md`: ADRs + Phase 1, 2 & 3 decisions
+- `.gsd/phases/3/RESEARCH.md`, `.gsd/phases/3/01-PLAN.md`..`04-PLAN.md`: Phase 3 research & execution plans
+- `Documentation/04_Simulation_Clock_and_Engine.md`: Phase 3 technical spec
 
 ## Next Steps
-1. Proceed to Phase 3 (`Simulation Clock, Scheduler & Engine`) via `/plan 3` (or `/discuss-phase 3`).
-2. Run `/execute 3` and `/verify 3` after planning.
+1. Run `/execute 3` to execute Phase 3 plans (`01-PLAN.md`..`04-PLAN.md` across 4 waves).
+2. Run `/verify 3` to verify Phase 3 against `REQ-06`, `REQ-07`, `REQ-08`.

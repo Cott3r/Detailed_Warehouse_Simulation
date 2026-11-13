@@ -42,4 +42,20 @@
 ### Constraints
 - All PRNG draws must use `numpy.random.Generator(numpy.random.PCG64(seed))` after canonically sorting `available_items` by `item_number ASC` and `PackagingVersion`s by `version_code ASC`.
 
+## Phase 3 Decisions
+
+**Date:** 2026-11-13
+
+### Scope
+- Include a reusable `StateBootstrapper` (`warehouse_sim/src/simulation/bootstrap.py` / `initialize_state_from_config()`) in Phase 3 to seed `StorageArea`s, `RepackingStation`s, `LoadingAid`s, `LoadingUnitCubature`s, `Item`s, `PackagingVersion`s, initial `HIGH_BAY_RESERVE` pallets, initial `PICKING_RESERVE` trays, initial scheduled events, and the `t = 0.0` `GENESIS` checkpoint from `WarehouseConfig`. Phase 4 `SimulationManager.create_state()` will delegate to it.
+
+### Approach
+- **Pallet Robot-Compatibility Assignment:** When seeding `HIGH_BAY_RESERVE` pallets, treat `pkv.robot_depalletizable is False` as `is_robot_compatible = False`, `pkv.robot_depalletizable is True` as `is_robot_compatible = True`, and `pkv.robot_depalletizable is None` as sampled deterministically via `PCG64` (`rng.random() < config.stations.global_robot_compatibility_rate`).
+- **Busy ROBOT vs. Idle WORKER Station Exclusivity:** Enforce strict `<= 1` active order per station (`is_busy == False` and no inbound assigned order). When a robot-compatible `RPO` is ready and all `ROBOT` repacking stations are busy while a `WORKER` station is idle, `select_repacking_station()` returns `None` (holding the `RPO` in `PLANNED` for the `ROBOT`) as long as the earliest busy `ROBOT`'s projected completion satisfies `rpo.latest_finish_time`; it falls back to an idle `WORKER` only if waiting for the `ROBOT` would violate `rpo.latest_finish_time`.
+- **Automatic PIO Wave Arrivals & EDD Deadlock Prevention:** `SCPEngine` schedules recurring `PIO_WAVE_ARRIVAL` events every `order_arrival_interval_s` by default (toggleable via `custom_options["auto_generate_pios"]` or engine constructor flag). `SCPScheduler` scans `PIO`s in EDD order `(planned_start_time, latest_finish_time, pio_number)` and reserves the head-of-line `PIO`'s remaining unallocated deficit `D_head` in `PICKING_RESERVE` capacity (`C_free`) so subsequent `PIO`s cannot consume the final tray slots and deadlock the earliest-due `PIO`.
+
+### Constraints
+- All `SimEvent` timestamps must be quantized with `round(sim_time, 6)` and ordered strictly by `(sim_time, priority, sequence_id)` using monotonic `SimulationState.next_event_seq`.
+- Pending heap events must be persisted in `SimulationEventRecord` on checkpoints, `pause()`, `run_slice()` batch commits, and restored identically on `rewind_to_time()` and `restart_from_genesis()`.
+
 
