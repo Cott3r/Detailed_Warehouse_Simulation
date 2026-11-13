@@ -1,0 +1,815 @@
+"""FastAPI-ready application service facade for simulation management and telemetry."""
+
+from __future__ import annotations
+
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+from uuid import UUID
+
+import yaml
+from pydantic import BaseModel
+from sqlmodel import distinct, func, select
+
+from warehouse_sim.src.config_schema import WarehouseConfig, load_warehouse_config
+from warehouse_sim.src.database import DatabaseManager, UnitOfWork
+from warehouse_sim.src.generators.pio_generator import PickingOrderGenerator
+from warehouse_sim.src.models import (
+    CheckpointType,
+    DomainError,
+    InvalidRewindTargetError,
+    LoadingUnit,
+    LoadingUnitItem,
+    OperatorType,
+    OrderStatus,
+    PickingOrder,
+    RepackingOrder,
+    SimulationCheckpoint,
+    SimulationProfile,
+    SimulationRunStatus,
+    SimulationState,
+    StationType,
+    StorageAreaType,
+    TransportOrder,
+)
+from warehouse_sim.src.simulation.bootstrap import StateBootstrapper
+from warehouse_sim.src.simulation.engine import SCPEngine
+
+# =============================================================================
+# Custom Domain & Service Exceptions
+# =============================================================================
+
+
+class StateNotFoundError(DomainError):
+    """Raised when the requested simulation state does not exist or no active state is loaded."""
+
+
+class CheckpointNotFoundError(DomainError):
+    """Raised when the requested checkpoint does not exist or does not belong to the active state."""
+
+
+class SimulationStateConflictError(DomainError):
+    """Raised when an operation conflicts with the current simulation lifecycle status."""
+
+
+class ProfileNotFoundError(DomainError):
+    """Raised when the requested configuration profile does not exist."""
+
+
+# Re-export base domain errors for convenience
+__domain_exports__ = [DomainError, InvalidRewindTargetError]
+
+
+# =============================================================================
+# Pydantic v2 Response DTOs
+# =============================================================================
+
+
+class StateSummaryDTO(BaseModel):
+    state_id: UUID
+    profile_name: str
+    state_name: str
+    sim_time: float
+    speed_multiplier: float
+    status: SimulationRunStatus
+    hours_of_supply: float
+    master_seed: int
+    state_digest: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class CheckpointSummaryDTO(BaseModel):
+    checkpoint_id: UUID
+    active_state_id: UUID
+    snapshot_state_id: UUID
+    checkpoint_name: str
+    checkpoint_type: CheckpointType
+    sim_time: float
+    event_seq_at_snapshot: int
+    state_digest: str
+    created_at: datetime
+
+
+class PickingReserveTelemetry(BaseModel):
+    current_trays: int
+    inbound_reserved_trays: int
+    max_trays: int
+    utilization_pct: float
+    hours_of_supply: float
+    distinct_skus_in_reserve: int
+
+
+class StationGroupTelemetry(BaseModel):
+    total_stations: int
+    busy_stations: int
+    idle_stations: int
+    utilization_pct: float
+
+
+class OrderCountsTelemetry(BaseModel):
+    planned: int
+    released: int
+    waiting_for_transport: int
+    in_progress: int
+    completed: int
+    blocked: int
+
+
+class WarehouseMetricsSnapshot(BaseModel):
+    state_id: UUID
+    profile_name: str
+    state_name: str
+    sim_time_s: float
+    sim_time_formatted: str
+    speed_multiplier: float
+    run_status: SimulationRunStatus
+    state_digest: str
+    high_bay_pallets_count: int
+    picking_reserve: PickingReserveTelemetry
+    shipping_buffer_pallets_count: int
+    repacking_robot_stations: StationGroupTelemetry
+    repacking_worker_stations: StationGroupTelemetry
+    picking_robot_stations: StationGroupTelemetry
+    rpo_counts: OrderCountsTelemetry
+    pio_counts: OrderCountsTelemetry
+    tpo_counts: OrderCountsTelemetry
+    sla_on_time_pct: float
+
+
+# =============================================================================
+# Helper Formatting & URL Normalization
+# =============================================================================
+
+
+def format_sim_time(sim_time_s: float) -> str:
+    """Formats simulation time in seconds as HH:MM:SS (<24h) or Xd HH:MM:SS (>=24h)."""
+    total_sec = max(0, int(sim_time_s))
+    if total_sec < 86400:
+        h = total_sec // 3600
+        m = (total_sec % 3600) // 60
+        s = total_sec % 60
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    else:
+        days = total_sec // 86400
+        rem = total_sec % 86400
+        h = rem // 3600
+        m = (rem % 3600) // 60
+        s = rem % 60
+        return f"{days}d {h:02d}:{m:02d}:{s:02d}"
+
+
+def normalize_db_url(db_url: str | Path | None) -> str:
+    """Resolves database URL cleanly regardless of CWD.
+
+    Supports :memory:, sqlite:///:memory:, relative/absolute paths, and sqlite:/// URLs.
+    Defaults to warehouse_sim/data/warehouse_sim.db relative to the package root.
+    """
+    if db_url is None or db_url == "":
+        default_path = (
+            Path(__file__).resolve().parent.parent / "data" / "warehouse_sim.db"
+        )
+        return f"sqlite:///{default_path.resolve()}"
+
+    if isinstance(db_url, Path):
+        return f"sqlite:///{db_url.resolve()}"
+
+    if isinstance(db_url, str):
+        if db_url in (":memory:", "sqlite:///:memory:"):
+            return "sqlite:///:memory:"
+        if db_url.startswith("sqlite:////"):
+            return db_url
+        if db_url.startswith("sqlite:///"):
+            sub = db_url[len("sqlite:///") :]
+            if sub.startswith(":memory:"):
+                return "sqlite:///:memory:"
+            path_part = Path(sub)
+            return f"sqlite:///{path_part.resolve()}"
+        if db_url.startswith("sqlite://"):
+            return db_url
+        return f"sqlite:///{Path(db_url).resolve()}"
+
+    return str(db_url)
+
+
+def _state_to_summary_dto(state: SimulationState, profile_name: str) -> StateSummaryDTO:
+    """Maps a SimulationState entity to StateSummaryDTO."""
+    return StateSummaryDTO(
+        state_id=state.id,
+        profile_name=profile_name,
+        state_name=state.state_name,
+        sim_time=round(state.sim_time, 6),
+        speed_multiplier=state.speed_multiplier,
+        status=state.status,
+        hours_of_supply=round(state.hours_of_supply or 0.0, 2),
+        master_seed=state.master_seed,
+        state_digest=state.state_digest,
+        created_at=state.created_at,
+        updated_at=state.updated_at,
+    )
+
+
+def _checkpoint_to_summary_dto(checkpoint: SimulationCheckpoint) -> CheckpointSummaryDTO:
+    """Maps a SimulationCheckpoint entity to CheckpointSummaryDTO."""
+    return CheckpointSummaryDTO(
+        checkpoint_id=checkpoint.id,
+        active_state_id=checkpoint.active_state_id,
+        snapshot_state_id=checkpoint.snapshot_state_id,
+        checkpoint_name=checkpoint.checkpoint_name,
+        checkpoint_type=checkpoint.checkpoint_type,
+        sim_time=round(checkpoint.sim_time, 6),
+        event_seq_at_snapshot=checkpoint.event_seq_at_snapshot,
+        state_digest=checkpoint.state_digest,
+        created_at=checkpoint.created_at,
+    )
+
+
+# =============================================================================
+# SimulationManager Facade
+# =============================================================================
+
+
+class SimulationManager:
+    """FastAPI-ready service layer facade for simulation execution, state, and telemetry."""
+
+    def __init__(self, db_url: str | Path | None = None) -> None:
+        self.db_url = normalize_db_url(db_url)
+        self.db = DatabaseManager(self.db_url)
+        self.db.create_db_and_tables()
+
+        self._lock = threading.RLock()
+        self._bg_thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+
+        self._active_state_id: Optional[UUID] = None
+        self._active_profile_name: Optional[str] = None
+        self._config: Optional[WarehouseConfig] = None
+        self._engine: Optional[SCPEngine] = None
+        self._cached_metrics: Optional[WarehouseMetricsSnapshot] = None
+
+    @property
+    def is_running(self) -> bool:
+        """Returns True if the daemon background thread is currently active."""
+        return self._bg_thread is not None and self._bg_thread.is_alive()
+
+    # -------------------------------------------------------------------------
+    # Snapshot Builder (Internal)
+    # -------------------------------------------------------------------------
+
+    def _build_metrics_snapshot_in_uow(
+        self,
+        uow: UnitOfWork,
+        state: SimulationState,
+        config: WarehouseConfig,
+        clock_status: Optional[SimulationRunStatus] = None,
+        speed_mult: Optional[float] = None,
+    ) -> WarehouseMetricsSnapshot:
+        """Computes all telemetry aggregates and state digest within an active UnitOfWork."""
+        # 1. Pallet counts
+        hb = uow.inventory.get_storage_area_by_type(state.id, StorageAreaType.HIGH_BAY_RESERVE)
+        high_bay_pallets_count = hb.current_units_count if hb else 0
+
+        sb = uow.inventory.get_storage_area_by_type(state.id, StorageAreaType.SHIPPING_BUFFER)
+        shipping_buffer_pallets_count = sb.current_units_count if sb else 0
+
+        # 2. Picking reserve telemetry
+        pr = uow.inventory.get_storage_area_by_type(state.id, StorageAreaType.PICKING_RESERVE)
+        current_trays = pr.current_units_count if pr else 0
+        inbound_reserved_trays = pr.reserved_inbound_count if pr else 0
+        max_trays = pr.max_capacity_units if pr and pr.max_capacity_units else config.storage.picking_reserve_max_trays
+        utilization_pct = round(100.0 * current_trays / max_trays, 2) if max_trays > 0 else 0.0
+        hours_of_supply = round(state.hours_of_supply or 0.0, 2)
+
+        sku_stmt = (
+            select(func.count(distinct(LoadingUnitItem.item_id)))
+            .join(LoadingUnit, LoadingUnitItem.loading_unit_id == LoadingUnit.id)
+            .where(
+                LoadingUnit.state_id == state.id,
+                LoadingUnit.current_area_type == StorageAreaType.PICKING_RESERVE,
+                LoadingUnit.in_transit_tpo_id.is_(None),
+            )
+        )
+        distinct_skus = uow.session.exec(sku_stmt).one() or 0
+
+        picking_reserve = PickingReserveTelemetry(
+            current_trays=current_trays,
+            inbound_reserved_trays=inbound_reserved_trays,
+            max_trays=max_trays,
+            utilization_pct=utilization_pct,
+            hours_of_supply=hours_of_supply,
+            distinct_skus_in_reserve=distinct_skus,
+        )
+
+        # 3. Station group telemetry
+        stations = uow.stations.get_stations(state.id)
+
+        def _calc_station_group(st_type: StationType, op_type: OperatorType) -> StationGroupTelemetry:
+            group = [s for s in stations if s.station_type == st_type and s.operator_type == op_type]
+            tot = len(group)
+            busy = sum(1 for s in group if s.is_busy)
+            idle = tot - busy
+            util = round(100.0 * busy / tot, 2) if tot > 0 else 0.0
+            return StationGroupTelemetry(
+                total_stations=tot,
+                busy_stations=busy,
+                idle_stations=idle,
+                utilization_pct=util,
+            )
+
+        repacking_robot = _calc_station_group(StationType.REPACKING, OperatorType.ROBOT)
+        repacking_worker = _calc_station_group(StationType.REPACKING, OperatorType.WORKER)
+        picking_robot = _calc_station_group(StationType.PICKING, OperatorType.ROBOT)
+
+        # 4. Order counts
+        def _calc_order_counts(model_cls) -> OrderCountsTelemetry:
+            stmt = select(model_cls.status, func.count()).where(model_cls.state_id == state.id).group_by(model_cls.status)
+            rows = uow.session.exec(stmt).all()
+            status_map = {status: count for status, count in rows}
+            return OrderCountsTelemetry(
+                planned=status_map.get(OrderStatus.PLANNED, 0),
+                released=status_map.get(OrderStatus.RELEASED, 0),
+                waiting_for_transport=status_map.get(OrderStatus.WAITING_FOR_TRANSPORT, 0),
+                in_progress=status_map.get(OrderStatus.IN_PROGRESS, 0),
+                completed=status_map.get(OrderStatus.COMPLETED, 0),
+                blocked=status_map.get(OrderStatus.BLOCKED, 0),
+            )
+
+        rpo_counts = _calc_order_counts(RepackingOrder)
+        pio_counts = _calc_order_counts(PickingOrder)
+        tpo_counts = _calc_order_counts(TransportOrder)
+
+        # 5. SLA On-Time %
+        completed_pios = pio_counts.completed
+        if completed_pios == 0:
+            sla_on_time_pct = 100.0
+        else:
+            sla_stmt = (
+                select(func.count())
+                .select_from(PickingOrder)
+                .where(
+                    PickingOrder.state_id == state.id,
+                    PickingOrder.status == OrderStatus.COMPLETED,
+                    PickingOrder.actual_finish_time.is_not(None),
+                    PickingOrder.actual_finish_time <= PickingOrder.latest_finish_time,
+                )
+            )
+            on_time_count = uow.session.exec(sla_stmt).one() or 0
+            sla_on_time_pct = round(100.0 * on_time_count / completed_pios, 2)
+
+        # 6. State digest
+        digest = uow.states.compute_state_digest(state.id)
+        state.state_digest = digest
+        uow.states.save(state)
+
+        # 7. Metadata resolution
+        profile = uow.profiles.get_by_id(state.profile_id)
+        profile_name = profile.profile_name if profile else "unknown"
+
+        effective_status = clock_status if clock_status is not None else state.status
+        effective_speed = speed_mult if speed_mult is not None else state.speed_multiplier
+
+        return WarehouseMetricsSnapshot(
+            state_id=state.id,
+            profile_name=profile_name,
+            state_name=state.state_name,
+            sim_time_s=round(state.sim_time, 6),
+            sim_time_formatted=format_sim_time(state.sim_time),
+            speed_multiplier=effective_speed,
+            run_status=effective_status,
+            state_digest=digest,
+            high_bay_pallets_count=high_bay_pallets_count,
+            picking_reserve=picking_reserve,
+            shipping_buffer_pallets_count=shipping_buffer_pallets_count,
+            repacking_robot_stations=repacking_robot,
+            repacking_worker_stations=repacking_worker,
+            picking_robot_stations=picking_robot,
+            rpo_counts=rpo_counts,
+            pio_counts=pio_counts,
+            tpo_counts=tpo_counts,
+            sla_on_time_pct=sla_on_time_pct,
+        )
+
+    # -------------------------------------------------------------------------
+    # Public Service Layer API (16 Methods)
+    # -------------------------------------------------------------------------
+
+    def load_config(self, yaml_path: str | Path) -> WarehouseConfig:
+        """Validates YAML file, persists SimulationProfile in SQLite, and returns WarehouseConfig."""
+        config = load_warehouse_config(yaml_path)
+        raw_yaml = (
+            Path(yaml_path).read_text(encoding="utf-8")
+            if isinstance(yaml_path, (str, Path)) and Path(yaml_path).exists()
+            else yaml.dump(config.model_dump(mode="json"))
+        )
+
+        with self.db.unit_of_work() as uow:
+            profile = uow.profiles.get_by_name(config.profile_name)
+            if profile is None:
+                profile = SimulationProfile(
+                    profile_name=config.profile_name,
+                    description=config.description,
+                    config_yaml=raw_yaml,
+                )
+            else:
+                profile.description = config.description
+                profile.config_yaml = raw_yaml
+            uow.profiles.save(profile)
+
+        self._config = config
+        return config
+
+    def create_state(self, profile_name: str, state_name: str) -> StateSummaryDTO:
+        """Initializes a fresh SimulationState, seeds deterministic inventory, and records GENESIS checkpoint at t=0.0."""
+        if self.is_running:
+            self.pause()
+
+        with self._lock:
+            with self.db.unit_of_work() as uow:
+                profile = uow.profiles.get_by_name(profile_name)
+                if profile is None:
+                    raise ProfileNotFoundError(f"Profile '{profile_name}' not found.")
+                config = WarehouseConfig.model_validate(yaml.safe_load(profile.config_yaml))
+                state = StateBootstrapper.initialize_state_from_config(
+                    uow=uow,
+                    profile_name=profile_name,
+                    state_name=state_name,
+                    config=config,
+                )
+
+                self._active_state_id = state.id
+                self._active_profile_name = profile_name
+                self._config = config
+
+                self._engine = SCPEngine(state.id, config, self.db)
+                self._engine.clock.set_speed(state.speed_multiplier)
+                self._engine.clock.status = state.status
+
+                self._cached_metrics = self._build_metrics_snapshot_in_uow(
+                    uow, state, config, self._engine.clock.status, self._engine.clock.speed_multiplier
+                )
+                return _state_to_summary_dto(state, profile_name)
+
+    def save_state(self, checkpoint_name: Optional[str] = None) -> CheckpointSummaryDTO:
+        """Flushes current state and creates an isolated MANUAL SimulationCheckpoint snapshot."""
+        if self.is_running:
+            self.pause()
+
+        with self._lock:
+            if self._active_state_id is None or self._engine is None:
+                raise StateNotFoundError("No active state initialized.")
+
+            ckpt_name = checkpoint_name or f"MANUAL-{int(self._engine.clock.sim_time)}"
+            ckpt = self._engine.create_checkpoint(ckpt_name, CheckpointType.MANUAL)
+
+            with self.db.unit_of_work() as uow:
+                st = uow.states.get_by_id(self._active_state_id)
+                if st is not None:
+                    self._cached_metrics = self._build_metrics_snapshot_in_uow(
+                        uow, st, self._config, self._engine.clock.status, self._engine.clock.speed_multiplier
+                    )
+
+            return _checkpoint_to_summary_dto(ckpt)
+
+    def resume_state(self, state_id: UUID) -> StateSummaryDTO:
+        """Loads an existing SimulationState from SQLite and rebuilds the exact event queue and PRNG state."""
+        if self.is_running:
+            self.pause()
+
+        with self._lock:
+            with self.db.unit_of_work() as uow:
+                state = uow.states.get_by_id(state_id)
+                if state is None:
+                    raise StateNotFoundError(f"State {state_id} not found.")
+
+                profile = uow.profiles.get_by_id(state.profile_id)
+                if profile is None:
+                    raise ProfileNotFoundError(f"Profile {state.profile_id} not found.")
+
+                config = WarehouseConfig.model_validate(yaml.safe_load(profile.config_yaml))
+
+                self._active_state_id = state.id
+                self._active_profile_name = profile.profile_name
+                self._config = config
+
+                self._engine = SCPEngine(state.id, config, self.db)
+                self._engine.clock.set_speed(state.speed_multiplier)
+                self._engine.clock.status = state.status
+
+                self._cached_metrics = self._build_metrics_snapshot_in_uow(
+                    uow, state, config, self._engine.clock.status, self._engine.clock.speed_multiplier
+                )
+                return _state_to_summary_dto(state, profile.profile_name)
+
+    def list_states(self, profile_name: Optional[str] = None) -> list[StateSummaryDTO]:
+        """Lists all active/saved SimulationStates, optionally filtered by profile_name."""
+        with self._lock:
+            with self.db.unit_of_work() as uow:
+                if profile_name is not None:
+                    prof = uow.profiles.get_by_name(profile_name)
+                    if prof is None:
+                        return []
+                    states = uow.states.list_states_for_profile(prof.id)
+                else:
+                    stmt = select(SimulationState)
+                    states = list(uow.session.exec(stmt).all())
+
+                active_states = [s for s in states if not s.is_checkpoint_snapshot]
+                profile_cache: dict[UUID, str] = {}
+                result: list[StateSummaryDTO] = []
+
+                for s in active_states:
+                    if s.profile_id not in profile_cache:
+                        p = uow.profiles.get_by_id(s.profile_id)
+                        profile_cache[s.profile_id] = p.profile_name if p else "unknown"
+                    result.append(_state_to_summary_dto(s, profile_cache[s.profile_id]))
+
+                return result
+
+    def list_checkpoints(self, state_id: Optional[UUID] = None) -> list[CheckpointSummaryDTO]:
+        """Lists all GENESIS, AUTO, and MANUAL checkpoints for the specified or active state."""
+        with self._lock:
+            sid = state_id or self._active_state_id
+            if sid is None:
+                raise StateNotFoundError("No active state initialized and no state_id provided.")
+
+            with self.db.unit_of_work() as uow:
+                st = uow.states.get_by_id(sid)
+                if st is None:
+                    raise StateNotFoundError(f"State {sid} not found.")
+
+                ckpts = uow.states.list_checkpoints(sid)
+                return [_checkpoint_to_summary_dto(c) for c in ckpts]
+
+    def revert_to_checkpoint(
+        self, checkpoint_id: UUID, prune_future_checkpoints: bool = True
+    ) -> WarehouseMetricsSnapshot:
+        """Reverses the simulation directly to a prior SimulationCheckpoint snapshot."""
+        if self.is_running:
+            self.pause()
+
+        with self._lock:
+            if self._active_state_id is None or self._engine is None:
+                raise StateNotFoundError("No active state initialized.")
+
+            with self.db.unit_of_work() as uow:
+                ckpt = uow.states.get_checkpoint(checkpoint_id)
+                if ckpt is None or ckpt.active_state_id != self._active_state_id:
+                    raise CheckpointNotFoundError(
+                        f"Checkpoint {checkpoint_id} not found for active state {self._active_state_id}."
+                    )
+
+            restored = self._engine.revert_to_checkpoint(checkpoint_id, prune_future_checkpoints=prune_future_checkpoints)
+            self._engine.clock.set_speed(restored.speed_multiplier)
+            self._engine.clock.status = restored.status
+
+            with self.db.unit_of_work() as uow:
+                self._cached_metrics = self._build_metrics_snapshot_in_uow(
+                    uow, restored, self._config, restored.status, restored.speed_multiplier
+                )
+
+            return self._cached_metrics
+
+    def rewind_to_time(
+        self, target_sim_time: float, prune_future_checkpoints: bool = True
+    ) -> WarehouseMetricsSnapshot:
+        """Reverses the simulation to any prior target_sim_time via checkpoint restore and replay."""
+        if self.is_running:
+            self.pause()
+
+        with self._lock:
+            if self._active_state_id is None or self._engine is None:
+                raise StateNotFoundError("No active state initialized.")
+
+            restored = self._engine.rewind_to_time(target_sim_time, prune_future_checkpoints=prune_future_checkpoints)
+            self._engine.clock.set_speed(restored.speed_multiplier)
+            self._engine.clock.status = restored.status
+
+            with self.db.unit_of_work() as uow:
+                self._cached_metrics = self._build_metrics_snapshot_in_uow(
+                    uow, restored, self._config, restored.status, restored.speed_multiplier
+                )
+
+            return self._cached_metrics
+
+    def restart_state(self, state_id: Optional[UUID] = None) -> WarehouseMetricsSnapshot:
+        """Resets the simulation state back to its initial GENESIS state at sim_time = 0.0."""
+        if self.is_running:
+            self.pause()
+
+        with self._lock:
+            if state_id is not None and state_id != self._active_state_id:
+                self.resume_state(state_id)
+
+            if self._active_state_id is None or self._engine is None:
+                raise StateNotFoundError("No active state initialized.")
+
+            restored = self._engine.restart_from_genesis()
+            self._engine.clock.set_speed(restored.speed_multiplier)
+            self._engine.clock.status = restored.status
+
+            with self.db.unit_of_work() as uow:
+                self._cached_metrics = self._build_metrics_snapshot_in_uow(
+                    uow, restored, self._config, restored.status, restored.speed_multiplier
+                )
+
+            return self._cached_metrics
+
+    def set_speed(self, multiplier: float) -> StateSummaryDTO:
+        """Updates clock speed multiplier (0.1x to 10,000.0x) live."""
+        with self._lock:
+            if self._active_state_id is None or self._engine is None:
+                raise StateNotFoundError("No active state initialized.")
+
+            if not (0.1 <= multiplier <= 10000.0):
+                raise ValueError(f"Speed multiplier must be between 0.1 and 10000.0, got {multiplier}")
+
+            self._engine.clock.set_speed(multiplier)
+
+            with self.db.unit_of_work() as uow:
+                st = uow.states.get_by_id(self._active_state_id)
+                st.speed_multiplier = multiplier
+                st.updated_at = datetime.now(timezone.utc)
+                uow.states.save(st)
+
+                if self._cached_metrics is not None:
+                    self._cached_metrics = self._cached_metrics.model_copy(update={"speed_multiplier": multiplier})
+
+                return _state_to_summary_dto(st, self._active_profile_name or "")
+
+    def start(self) -> StateSummaryDTO:
+        """Starts continuous background simulation thread."""
+        with self._lock:
+            if self._active_state_id is None or self._engine is None:
+                raise StateNotFoundError("No active state initialized.")
+
+            if self.is_running:
+                with self.db.unit_of_work() as uow:
+                    st = uow.states.get_by_id(self._active_state_id)
+                    return _state_to_summary_dto(st, self._active_profile_name or "")
+
+            self._engine.clock.start()
+
+            with self.db.unit_of_work() as uow:
+                st = uow.states.get_by_id(self._active_state_id)
+                st.status = SimulationRunStatus.RUNNING
+                st.updated_at = datetime.now(timezone.utc)
+                uow.states.save(st)
+
+                if self._cached_metrics is not None:
+                    self._cached_metrics = self._cached_metrics.model_copy(
+                        update={"run_status": SimulationRunStatus.RUNNING}
+                    )
+
+                dto = _state_to_summary_dto(st, self._active_profile_name or "")
+
+            self._stop_event.clear()
+            self._bg_thread = threading.Thread(
+                target=self._run_loop,
+                name="WarehouseSimBackgroundLoop",
+                daemon=True,
+            )
+            self._bg_thread.start()
+
+            return dto
+
+    def pause(self) -> StateSummaryDTO:
+        """Pauses continuous simulation at the current tick boundary and flushes to DB."""
+        if self._active_state_id is None or self._engine is None:
+            raise StateNotFoundError("No active state initialized.")
+
+        self._stop_event.set()
+        if self._bg_thread is not None and self._bg_thread.is_alive():
+            self._bg_thread.join(timeout=2.0)
+            self._bg_thread = None
+
+        with self._lock:
+            self._engine.clock.pause()
+
+            with self.db.unit_of_work() as uow:
+                st = uow.states.get_by_id(self._active_state_id)
+                st.status = SimulationRunStatus.PAUSED
+                st.updated_at = datetime.now(timezone.utc)
+                uow.states.save(st)
+
+                self._cached_metrics = self._build_metrics_snapshot_in_uow(
+                    uow, st, self._config, SimulationRunStatus.PAUSED, self._engine.clock.speed_multiplier
+                )
+                return _state_to_summary_dto(st, self._active_profile_name or "")
+
+    def resume(self) -> StateSummaryDTO:
+        """Resumes a paused simulation."""
+        return self.start()
+
+    def step(self, delta_sim_seconds: float) -> WarehouseMetricsSnapshot:
+        """Synchronously advances virtual time by delta_sim_seconds and returns metrics."""
+        if self.is_running:
+            raise SimulationStateConflictError(
+                "Cannot manually step while continuous loop is RUNNING; call pause() first."
+            )
+
+        with self._lock:
+            if self._active_state_id is None or self._engine is None:
+                raise StateNotFoundError("No active state initialized.")
+
+            target_sim_time = self._engine.clock.sim_time + delta_sim_seconds
+            self._engine.run_slice(target_sim_time)
+
+            with self.db.unit_of_work() as uow:
+                st = uow.states.get_by_id(self._active_state_id)
+                st.status = self._engine.clock.status
+                st.speed_multiplier = self._engine.clock.speed_multiplier
+                st.updated_at = datetime.now(timezone.utc)
+                uow.states.save(st)
+
+                self._cached_metrics = self._build_metrics_snapshot_in_uow(
+                    uow, st, self._config, self._engine.clock.status, self._engine.clock.speed_multiplier
+                )
+
+            return self._cached_metrics
+
+    def trigger_pio_batch(self, count: Optional[int] = None) -> list[PickingOrder]:
+        """Immediately generates a batch of PIOs using the active profile's strategy."""
+        with self._lock:
+            if self._active_state_id is None or self._engine is None or self._config is None:
+                raise StateNotFoundError("No active state initialized.")
+
+            with self.db.unit_of_work() as uow:
+                st = uow.states.get_by_id(self._active_state_id)
+                if st is None:
+                    raise StateNotFoundError(f"State {self._active_state_id} not found.")
+
+                st.sim_time = self._engine.clock.sim_time
+                uow.states.save(st)
+
+                generator = PickingOrderGenerator(self._config.pio_generator)
+                orders = generator.generate_and_persist(uow, self._active_state_id, self._config, batch_size=count)
+
+                # Keep engine PRNG and generator in sync
+                self._engine.rng = uow.states.create_seeded_rng(st.master_seed, st.rng_state_json)
+                self._engine.generator = PickingOrderGenerator(self._config.pio_generator, self._engine.rng)
+
+                self._cached_metrics = self._build_metrics_snapshot_in_uow(
+                    uow, st, self._config, self._engine.clock.status, self._engine.clock.speed_multiplier
+                )
+
+                return orders
+
+    def get_metrics(self, state_id: Optional[UUID] = None) -> WarehouseMetricsSnapshot:
+        """Returns a thread-safe, Pydantic-validated telemetry snapshot."""
+        if state_id is None or state_id == self._active_state_id:
+            if self._cached_metrics is None:
+                raise StateNotFoundError("No active state initialized.")
+            return self._cached_metrics
+
+        # Non-active state query (read-only)
+        with self.db.unit_of_work() as uow:
+            st = uow.states.get_by_id(state_id)
+            if st is None:
+                raise StateNotFoundError(f"State {state_id} not found.")
+
+            prof = uow.profiles.get_by_id(st.profile_id)
+            if prof is None:
+                raise ProfileNotFoundError(f"Profile {st.profile_id} not found.")
+
+            cfg = WarehouseConfig.model_validate(yaml.safe_load(prof.config_yaml))
+            return self._build_metrics_snapshot_in_uow(uow, st, cfg, st.status, st.speed_multiplier)
+
+    # -------------------------------------------------------------------------
+    # Background Execution Thread
+    # -------------------------------------------------------------------------
+
+    def _run_loop(self) -> None:
+        """Daemon background thread advancing simulation time in fine-grained wall-clock slices."""
+        while not self._stop_event.is_set():
+            wall_start = time.perf_counter()
+            with self._lock:
+                if self._stop_event.is_set() or self._engine is None or self._active_state_id is None:
+                    break
+
+                wall_slice = 0.05
+                speed = self._engine.clock.speed_multiplier
+                sim_delta = wall_slice * speed
+                target_sim_time = self._engine.clock.sim_time + sim_delta
+
+                try:
+                    self._engine.run_slice(target_sim_time)
+                    with self.db.unit_of_work() as uow:
+                        st = uow.states.get_by_id(self._active_state_id)
+                        if st is not None:
+                            st.status = SimulationRunStatus.RUNNING
+                            st.speed_multiplier = self._engine.clock.speed_multiplier
+                            st.updated_at = datetime.now(timezone.utc)
+                            uow.states.save(st)
+
+                            self._cached_metrics = self._build_metrics_snapshot_in_uow(
+                                uow, st, self._config, SimulationRunStatus.RUNNING, speed
+                            )
+                except Exception:
+                    break
+
+            elapsed = time.perf_counter() - wall_start
+            sleep_time = max(0.005, 0.05 - elapsed)
+            # Wake up immediately if stop event is set during sleep
+            self._stop_event.wait(timeout=sleep_time)
