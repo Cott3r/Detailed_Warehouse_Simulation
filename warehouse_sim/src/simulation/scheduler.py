@@ -7,6 +7,8 @@ import math
 from typing import Optional
 from uuid import UUID
 
+from sqlmodel import select
+
 from warehouse_sim.src.config_schema import WarehouseConfig
 from warehouse_sim.src.database import UnitOfWork
 from warehouse_sim.src.models import (
@@ -237,13 +239,18 @@ class SCPScheduler:
         # FIFO sort by lu_barcode ASC
         trays_in_reserve.sort(key=lambda t: t.lu_barcode)
 
-        # Map trays by item_id
+        # Map trays by item_id via batch lookup
         trays_by_item: dict[UUID, list[LoadingUnit]] = {}
-        for tray in trays_in_reserve:
-            items = uow.inventory.get_loading_unit_items(tray.id)
-            if items:
-                tray_item_id = items[0].item_id
-                trays_by_item.setdefault(tray_item_id, []).append(tray)
+        if trays_in_reserve:
+            tray_map = {t.id: t for t in trays_in_reserve}
+            stmt = select(LoadingUnitItem.lu_id, LoadingUnitItem.item_id).where(
+                LoadingUnitItem.lu_id.in_(list(tray_map.keys()))
+            )
+            lu_to_item = dict(uow.session.exec(stmt).all())
+            for tray in trays_in_reserve:
+                item_id = lu_to_item.get(tray.id)
+                if item_id:
+                    trays_by_item.setdefault(item_id, []).append(tray)
 
         # Active RPOs & TPOs mapping
         active_rpo_statuses = (OrderStatus.PLANNED, OrderStatus.RELEASED, OrderStatus.IN_PROGRESS)
@@ -256,9 +263,17 @@ class SCPScheduler:
             if t.related_rpo_id and t.related_pio_id
         }
 
+        # Batch load lines for all candidate PIOs
+        lines_by_pio: dict[UUID, list[PickingOrderLine]] = {}
+        if candidate_pios:
+            pio_ids = [p.id for p in candidate_pios]
+            stmt = select(PickingOrderLine).where(PickingOrderLine.pio_id.in_(pio_ids)).order_by(PickingOrderLine.sequence_index)
+            for pol in uow.session.exec(stmt).all():
+                lines_by_pio.setdefault(pol.pio_id, []).append(pol)
+
         # Allocate available trays in reserve to candidate PIOs
         for pio in candidate_pios:
-            lines = uow.orders.get_picking_order_lines(pio.id)
+            lines = lines_by_pio.get(pio.id, [])
             for line in lines:
                 avail_trays = trays_by_item.get(line.item_id, [])
                 while line.cases_allocated_in_reserve < line.cases_required and avail_trays:
@@ -276,7 +291,7 @@ class SCPScheduler:
         for pio in candidate_pios:
             if pio.status == OrderStatus.BLOCKED:
                 continue
-            lines = uow.orders.get_picking_order_lines(pio.id)
+            lines = lines_by_pio.get(pio.id, [])
             pio_deficit = 0
             for line in lines:
                 active_rpos_for_line = [
@@ -301,6 +316,24 @@ class SCPScheduler:
             p for p in uow.inventory.get_loading_units(state_id, StorageAreaType.HIGH_BAY_RESERVE)
             if p.in_transit_tpo_id is None
         ]
+        hb_pallet_map = {p.id: p for p in hb_pallets}
+        hb_items_by_pallet: dict[UUID, list[LoadingUnitItem]] = {}
+        hb_cases_by_item: dict[UUID, int] = {}
+        hb_pallets_by_item: dict[UUID, list[tuple[int, str, LoadingUnit, LoadingUnitItem]]] = {}
+        if hb_pallet_map:
+            hb_items_stmt = select(LoadingUnitItem).where(
+                LoadingUnitItem.lu_id.in_(list(hb_pallet_map.keys()))
+            )
+            for itm in uow.session.exec(hb_items_stmt).all():
+                hb_items_by_pallet.setdefault(itm.lu_id, []).append(itm)
+                hb_cases_by_item[itm.item_id] = hb_cases_by_item.get(itm.item_id, 0) + itm.case_quantity
+                p = hb_pallet_map.get(itm.lu_id)
+                if p and p.in_transit_tpo_id is None:
+                    hb_pallets_by_item.setdefault(itm.item_id, []).append((itm.case_quantity, p.lu_barcode, p, itm))
+
+        # Pre-query stations outside order loops
+        repacking_stations = uow.stations.get_stations(state_id, StationType.REPACKING)
+        picking_stations = uow.stations.get_stations(state_id, StationType.PICKING)
 
         # Query loading aids and cubatures for RPO target trays
         loading_aids = uow.inventory.get_loading_aids(state_id)
@@ -315,7 +348,7 @@ class SCPScheduler:
             if pio.status == OrderStatus.BLOCKED:
                 continue
 
-            lines = uow.orders.get_picking_order_lines(pio.id)
+            lines = lines_by_pio.get(pio.id, [])
             pio_blocked = False
 
             for line in lines:
@@ -333,12 +366,7 @@ class SCPScheduler:
                     continue
 
                 # High Bay Stockout Check (ADR-05)
-                avail_hb_cases = 0
-                for p in hb_pallets:
-                    if p.in_transit_tpo_id is None:
-                        for itm in uow.inventory.get_loading_unit_items(p.id):
-                            if itm.item_id == line.item_id:
-                                avail_hb_cases += itm.case_quantity
+                avail_hb_cases = hb_cases_by_item.get(line.item_id, 0)
 
                 if avail_hb_cases < d_item:
                     # Stockout detected: transition PIO to BLOCKED and abort this PIO
@@ -363,13 +391,10 @@ class SCPScheduler:
                     continue
 
                 # Source pallet selection: partial pallets first (case_quantity ASC, lu_barcode ASC)
-                candidate_source_pallets = []
-                for p in hb_pallets:
-                    if p.in_transit_tpo_id is None:
-                        for itm in uow.inventory.get_loading_unit_items(p.id):
-                            if itm.item_id == line.item_id and itm.case_quantity >= m_cases_per_layer:
-                                candidate_source_pallets.append((itm.case_quantity, p.lu_barcode, p, itm))
-                                break
+                candidate_source_pallets = [
+                    x for x in hb_pallets_by_item.get(line.item_id, [])
+                    if x[2].in_transit_tpo_id is None and x[0] >= m_cases_per_layer
+                ]
 
                 if not candidate_source_pallets:
                     continue
@@ -390,10 +415,9 @@ class SCPScheduler:
                     continue
 
                 # Repacking Station selection
-                stations = uow.stations.get_stations(state_id, StationType.REPACKING)
                 rpo_latest_finish = pio.planned_start_time - config.transport.repacking_to_picking_reserve_s
                 station = self.select_repacking_station(
-                    source_pallet, pkv, stations, rpo_latest_finish, l_req, sim_time
+                    source_pallet, pkv, repacking_stations, rpo_latest_finish, l_req, sim_time
                 )
                 if station is None:
                     continue
@@ -461,6 +485,18 @@ class SCPScheduler:
                 source_pallet.in_transit_tpo_id = tpo.id
                 uow.inventory.save_loading_unit(source_pallet)
 
+                # Remove dispatched pallet from available high bay pallet lookups
+                hb_pallet_map.pop(source_pallet.id, None)
+                dispatched_itms = hb_items_by_pallet.pop(source_pallet.id, [])
+                for d_itm in dispatched_itms:
+                    hb_cases_by_item[d_itm.item_id] = max(
+                        0, hb_cases_by_item.get(d_itm.item_id, 0) - d_itm.case_quantity
+                    )
+                if line.item_id in hb_pallets_by_item:
+                    hb_pallets_by_item[line.item_id] = [
+                        x for x in hb_pallets_by_item[line.item_id] if x[2].id != source_pallet.id
+                    ]
+
                 high_bay_area = uow.inventory.get_storage_area_by_type(state_id, StorageAreaType.HIGH_BAY_RESERVE)
                 if high_bay_area:
                     high_bay_area.current_units_count = max(0, high_bay_area.current_units_count - 1)
@@ -485,14 +521,13 @@ class SCPScheduler:
         # e. PIO Picking Station Assignment
         for pio in candidate_pios:
             if pio.status in (OrderStatus.PLANNED, OrderStatus.RELEASED):
-                lines = uow.orders.get_picking_order_lines(pio.id)
+                lines = lines_by_pio.get(pio.id, [])
                 if all(l.cases_allocated_in_reserve >= l.cases_required for l in lines):
                     if pio.status == OrderStatus.PLANNED:
                         pio.status = OrderStatus.RELEASED
                         uow.orders.save_picking_order(pio)
 
                     if sim_time >= pio.planned_start_time:
-                        picking_stations = uow.stations.get_stations(state_id, StationType.PICKING)
                         idle_picking = [
                             s for s in picking_stations
                             if not s.is_busy
