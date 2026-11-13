@@ -33,6 +33,10 @@ class IncompatibleCubatureError(DomainError):
     """Raised when an item's packaging version cannot fit into the target outbound cubature."""
 
 
+class InvalidRewindTargetError(DomainError):
+    """Raised when a rewind target timestamp is invalid (negative, in the future, or before genesis)."""
+
+
 # =====================================================================
 # Enumerations
 # =====================================================================
