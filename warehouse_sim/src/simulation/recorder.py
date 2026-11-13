@@ -2,16 +2,37 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Literal, Optional
-from uuid import UUID
+from typing import Dict, List, Literal, Optional, Tuple
+from uuid import UUID, uuid4
 
+import yaml
 from pydantic import BaseModel, Field
+from sqlmodel import select
 
 from warehouse_sim.src.models import (
     CorridorId,
+    InvalidRewindTargetError,
+    Item,
+    LoadingAid,
     LoadingAidType,
+    LoadingUnit,
+    LoadingUnitCubature,
+    LoadingUnitItem,
+    LUStateType,
+    MovementLog,
+    OrderStatus,
+    PackagingVersion,
+    PickingOrder,
+    RepackingOrder,
+    RepackingStation,
     SimulationRunStatus,
+    SimulationState,
+    StationType,
     StationVisualStatus,
+    StorageArea,
+    StorageAreaType,
+    TelemetrySample,
+    TransportOrder,
 )
 
 
@@ -196,3 +217,1072 @@ class TimelineResponse(BaseModel):
     target_hours_of_supply: float
     series: List[TimelinePoint]
     markers: List[TimelineEventMarker]
+
+
+# =====================================================================
+# MovementRecorder Core Engine
+# =====================================================================
+
+class MovementRecorder:
+    """Historical interval log recording, rewind pruning, and snapshot reconstruction engine."""
+
+    def __init__(self) -> None:
+        pass
+
+    # -----------------------------------------------------------------
+    # Internal Helpers
+    # -----------------------------------------------------------------
+
+    def _close_open_interval(
+        self,
+        uow: any,
+        state_id: UUID,
+        lu_id: UUID,
+        sim_time: float,
+    ) -> None:
+        """Closes any open MovementLog interval for the specified loading unit."""
+        stmt = (
+            select(MovementLog)
+            .where(
+                MovementLog.state_id == state_id,
+                MovementLog.lu_id == lu_id,
+            )
+            .where(
+                (MovementLog.exit_sim_time.is_(None)) | (MovementLog.exit_sim_time >= sim_time)
+            )
+        )
+        open_logs = list(uow.session.exec(stmt).all())
+        for log in open_logs:
+            log.exit_sim_time = sim_time
+            uow.session.add(log)
+        if open_logs:
+            uow.session.flush()
+
+    def _extract_lu_attributes(
+        self,
+        uow: any,
+        lu: LoadingUnit,
+    ) -> dict:
+        """Extracts SKU, PKV, and aid attributes from an active LoadingUnit."""
+        # 1. Loading Aid
+        aid_type = LoadingAidType.PALLET
+        if lu.loading_aid_id:
+            aid = uow.session.get(LoadingAid, lu.loading_aid_id)
+            if aid:
+                aid_type = aid.aid_type
+            elif "TRAY" in lu.lu_barcode:
+                aid_type = LoadingAidType.TRAY
+
+        # 2. Loading Unit Items
+        items = list(getattr(lu, "items", []) or [])
+        if not items:
+            stmt = select(LoadingUnitItem).where(LoadingUnitItem.lu_id == lu.id)
+            items = list(uow.session.exec(stmt).all())
+
+        item_id: Optional[UUID] = None
+        item_number: str = "NONE"
+        pkv_code: str = "NONE"
+        quantity_cases: int = 0
+        quantity_layers: float = 0.0
+        is_full_pallet: bool = False
+
+        if len(items) == 1:
+            lui = items[0]
+            item_id = lui.item_id
+            item = uow.session.get(Item, lui.item_id)
+            item_number = item.item_number if item else "UNKNOWN"
+            pkv = uow.session.get(PackagingVersion, lui.pkv_id)
+            pkv_code = pkv.version_code if pkv else "V1"
+            quantity_cases = lui.case_quantity
+            quantity_layers = lui.layer_quantity
+            if aid_type == LoadingAidType.TRAY:
+                is_full_pallet = False
+            elif pkv:
+                full_cases = pkv.layers_per_pallet * pkv.cases_per_layer
+                is_full_pallet = (quantity_cases >= full_cases)
+            else:
+                is_full_pallet = (quantity_layers >= 1.0)
+        elif len(items) > 1:
+            item_id = None
+            item_number = "MIXED"
+            pkv_code = "MIXED"
+            quantity_cases = sum(lui.case_quantity for lui in items)
+            quantity_layers = sum(lui.layer_quantity for lui in items)
+            is_full_pallet = False
+
+        # 3. Profile ID
+        profile_id = getattr(lu, "profile_id", None)
+        if not profile_id:
+            st = uow.states.get_by_id(lu.state_id)
+            profile_id = st.profile_id if st else lu.state_id
+
+        return {
+            "profile_id": profile_id,
+            "aid_type": aid_type,
+            "item_id": item_id,
+            "item_number": item_number,
+            "pkv_code": pkv_code,
+            "quantity_cases": quantity_cases,
+            "quantity_layers": quantity_layers,
+            "is_full_pallet": is_full_pallet,
+        }
+
+    # -----------------------------------------------------------------
+    # Corridor Mapping Helper
+    # -----------------------------------------------------------------
+
+    def map_zones_to_corridor(self, source_zone: str, target_zone: str) -> CorridorId:
+        """Deterministically maps source and target zones to one of 5 corridor lanes."""
+        is_repacking_target = target_zone.startswith(("RS-", "REP-")) or target_zone == "REPACKING"
+        is_repacking_source = source_zone.startswith(("RS-", "REP-")) or source_zone == "REPACKING"
+        is_picking_target = target_zone.startswith(("PS-", "PICK-")) or target_zone == "PICKING"
+        is_picking_source = source_zone.startswith(("PS-", "PICK-")) or source_zone == "PICKING"
+
+        if source_zone == "HIGH_BAY_RESERVE" and is_repacking_target:
+            return CorridorId.CORRIDOR_A_FORWARD
+        if is_repacking_source and target_zone == "HIGH_BAY_RESERVE":
+            return CorridorId.CORRIDOR_A_RETURN
+        if is_repacking_source and target_zone == "PICKING_RESERVE":
+            return CorridorId.CORRIDOR_B
+        if source_zone == "PICKING_RESERVE" and is_picking_target:
+            return CorridorId.CORRIDOR_C
+        if is_picking_source and target_zone == "SHIPPING_BUFFER":
+            return CorridorId.CORRIDOR_D
+
+        raise ValueError(f"Cannot map route '{source_zone}' -> '{target_zone}' to CorridorId")
+
+    # -----------------------------------------------------------------
+    # Interval Logging Methods
+    # -----------------------------------------------------------------
+
+    def record_lu_storage_enter(
+        self,
+        uow: any,
+        lu: LoadingUnit,
+        area_type: StorageAreaType | str,
+        sim_time: float,
+        order_number: Optional[str] = None,
+    ) -> MovementLog:
+        """Closes prior open interval and logs entry into a storage area."""
+        self._close_open_interval(uow, lu.state_id, lu.id, sim_time)
+
+        area_val = area_type.value if hasattr(area_type, "value") else str(area_type)
+        attrs = self._extract_lu_attributes(uow, lu)
+
+        log = MovementLog(
+            id=uuid4(),
+            profile_id=attrs["profile_id"],
+            state_id=lu.state_id,
+            lu_id=lu.id,
+            lu_barcode=lu.lu_barcode,
+            loading_aid_type=attrs["aid_type"],
+            item_id=attrs["item_id"],
+            item_number=attrs["item_number"],
+            pkv_code=attrs["pkv_code"],
+            quantity_cases=attrs["quantity_cases"],
+            quantity_layers=attrs["quantity_layers"],
+            is_full_pallet=attrs["is_full_pallet"],
+            is_homogeneous=lu.is_homogeneous,
+            is_robot_compatible=lu.is_robot_compatible,
+            state_type=LUStateType.IN_STORAGE,
+            location_or_source=area_val,
+            target_location=None,
+            corridor_id=None,
+            enter_sim_time=sim_time,
+            exit_sim_time=None,
+            order_id=None,
+            order_number=order_number,
+        )
+        uow.replay.add_movement_log(log)
+        uow.session.flush()
+        return log
+
+    def record_lu_transit_start(
+        self,
+        uow: any,
+        lu: LoadingUnit,
+        tpo: TransportOrder,
+        corridor_id: CorridorId,
+        start_sim_time: float,
+        end_sim_time: float,
+    ) -> MovementLog:
+        """Closes prior open interval and logs start of corridor transit."""
+        self._close_open_interval(uow, lu.state_id, lu.id, start_sim_time)
+
+        attrs = self._extract_lu_attributes(uow, lu)
+
+        log = MovementLog(
+            id=uuid4(),
+            profile_id=attrs["profile_id"],
+            state_id=lu.state_id,
+            lu_id=lu.id,
+            lu_barcode=lu.lu_barcode,
+            loading_aid_type=attrs["aid_type"],
+            item_id=attrs["item_id"],
+            item_number=attrs["item_number"],
+            pkv_code=attrs["pkv_code"],
+            quantity_cases=attrs["quantity_cases"],
+            quantity_layers=attrs["quantity_layers"],
+            is_full_pallet=attrs["is_full_pallet"],
+            is_homogeneous=lu.is_homogeneous,
+            is_robot_compatible=lu.is_robot_compatible,
+            state_type=LUStateType.IN_TRANSIT,
+            location_or_source=tpo.source_zone,
+            target_location=tpo.target_zone,
+            corridor_id=corridor_id,
+            enter_sim_time=start_sim_time,
+            exit_sim_time=end_sim_time,
+            order_id=tpo.id,
+            order_number=tpo.tpo_number,
+        )
+        uow.replay.add_movement_log(log)
+        uow.session.flush()
+        return log
+
+    def record_lu_station_enter(
+        self,
+        uow: any,
+        lu: LoadingUnit,
+        station: RepackingStation | any,
+        order_number: Optional[str],
+        sim_time: float,
+    ) -> MovementLog:
+        """Closes prior open interval and logs arrival at a processing station."""
+        self._close_open_interval(uow, lu.state_id, lu.id, sim_time)
+
+        station_code = station.station_code if hasattr(station, "station_code") else str(station)
+        active_order_id = getattr(station, "active_order_id", None)
+        attrs = self._extract_lu_attributes(uow, lu)
+
+        log = MovementLog(
+            id=uuid4(),
+            profile_id=attrs["profile_id"],
+            state_id=lu.state_id,
+            lu_id=lu.id,
+            lu_barcode=lu.lu_barcode,
+            loading_aid_type=attrs["aid_type"],
+            item_id=attrs["item_id"],
+            item_number=attrs["item_number"],
+            pkv_code=attrs["pkv_code"],
+            quantity_cases=attrs["quantity_cases"],
+            quantity_layers=attrs["quantity_layers"],
+            is_full_pallet=attrs["is_full_pallet"],
+            is_homogeneous=lu.is_homogeneous,
+            is_robot_compatible=lu.is_robot_compatible,
+            state_type=LUStateType.AT_STATION,
+            location_or_source=station_code,
+            target_location=None,
+            corridor_id=None,
+            enter_sim_time=sim_time,
+            exit_sim_time=None,
+            order_id=active_order_id,
+            order_number=order_number,
+        )
+        uow.replay.add_movement_log(log)
+        uow.session.flush()
+        return log
+
+    def record_lu_decommissioned(
+        self,
+        uow: any,
+        lu_id: UUID,
+        sim_time: float,
+    ) -> None:
+        """Closes active MovementLog interval for a decommissioned/consumed loading unit."""
+        stmt = (
+            select(MovementLog)
+            .where(MovementLog.lu_id == lu_id)
+            .where(
+                (MovementLog.exit_sim_time.is_(None)) | (MovementLog.exit_sim_time >= sim_time)
+            )
+        )
+        open_logs = list(uow.session.exec(stmt).all())
+        for log in open_logs:
+            log.exit_sim_time = sim_time
+            uow.session.add(log)
+        if open_logs:
+            uow.session.flush()
+
+    def record_telemetry_sample(
+        self,
+        uow: any,
+        state: SimulationState,
+        sim_time: float,
+    ) -> TelemetrySample:
+        """Inserts or updates a TelemetrySample row with current warehouse metrics."""
+        # 1. Storage counts
+        sa_stmt = select(StorageArea).where(StorageArea.state_id == state.id)
+        areas = {sa.area_type: sa for sa in uow.session.exec(sa_stmt).all()}
+
+        hb_area = areas.get(StorageAreaType.HIGH_BAY_RESERVE)
+        hb_pallets = hb_area.current_units_count if hb_area else 0
+
+        pr_area = areas.get(StorageAreaType.PICKING_RESERVE)
+        pr_trays = pr_area.current_units_count if pr_area else 0
+        pr_max = pr_area.max_capacity_units or 0 if pr_area else 0
+        pr_util = round(100.0 * pr_trays / pr_max, 2) if pr_max > 0 else 0.0
+
+        sb_area = areas.get(StorageAreaType.SHIPPING_BUFFER)
+        sb_pallets = sb_area.current_units_count if sb_area else 0
+
+        # 2. Corridor flow rates over trailing 60s
+        t_start = max(0.0, sim_time - 60.0)
+        t_end = sim_time
+
+        def _count_flow(cid: CorridorId) -> float:
+            c_stmt = (
+                select(MovementLog)
+                .where(
+                    MovementLog.state_id == state.id,
+                    MovementLog.corridor_id == cid,
+                    MovementLog.enter_sim_time <= t_end,
+                )
+                .where(
+                    (MovementLog.exit_sim_time.is_(None))
+                    | (MovementLog.exit_sim_time >= t_start)
+                )
+            )
+            return float(len(list(uow.session.exec(c_stmt).all())))
+
+        flow_a_fwd = _count_flow(CorridorId.CORRIDOR_A_FORWARD)
+        flow_a_ret = _count_flow(CorridorId.CORRIDOR_A_RETURN)
+        flow_b = _count_flow(CorridorId.CORRIDOR_B)
+        flow_c = _count_flow(CorridorId.CORRIDOR_C)
+        flow_d = _count_flow(CorridorId.CORRIDOR_D)
+
+        # 3. Check for existing sample at (state.id, sim_time) to avoid duplicate key error
+        existing_stmt = select(TelemetrySample).where(
+            TelemetrySample.state_id == state.id,
+            TelemetrySample.sim_time == sim_time,
+        )
+        sample = uow.session.exec(existing_stmt).first()
+        if sample:
+            sample.high_bay_pallets = hb_pallets
+            sample.scp_reserve_trays = pr_trays
+            sample.scp_reserve_max_trays = pr_max
+            sample.scp_reserve_utilization_pct = pr_util
+            sample.hours_of_supply = state.hours_of_supply
+            sample.shipping_buffer_pallets = sb_pallets
+            sample.corridor_a_fwd_lus_per_min = flow_a_fwd
+            sample.corridor_a_ret_lus_per_min = flow_a_ret
+            sample.corridor_b_lus_per_min = flow_b
+            sample.corridor_c_lus_per_min = flow_c
+            sample.corridor_d_lus_per_min = flow_d
+            uow.session.add(sample)
+        else:
+            sample = TelemetrySample(
+                id=uuid4(),
+                profile_id=state.profile_id,
+                state_id=state.id,
+                sim_time=sim_time,
+                high_bay_pallets=hb_pallets,
+                scp_reserve_trays=pr_trays,
+                scp_reserve_max_trays=pr_max,
+                scp_reserve_utilization_pct=pr_util,
+                hours_of_supply=state.hours_of_supply,
+                shipping_buffer_pallets=sb_pallets,
+                corridor_a_fwd_lus_per_min=flow_a_fwd,
+                corridor_a_ret_lus_per_min=flow_a_ret,
+                corridor_b_lus_per_min=flow_b,
+                corridor_c_lus_per_min=flow_c,
+                corridor_d_lus_per_min=flow_d,
+            )
+            uow.replay.add_telemetry_sample(sample)
+
+        uow.session.flush()
+        return sample
+
+    # -----------------------------------------------------------------
+    # Rewind Pruning
+    # -----------------------------------------------------------------
+
+    def prune_after_rewind(
+        self,
+        uow: any,
+        state_id: UUID,
+        target_sim_time: float,
+    ) -> None:
+        """Deletes movement and telemetry rows beyond target_sim_time and reopens spanning intervals."""
+        if target_sim_time < 0.0:
+            raise InvalidRewindTargetError(f"Rewind target {target_sim_time} cannot be negative")
+
+        # 1. Delete MovementLog rows with enter_sim_time > target_sim_time
+        del_ml_stmt = select(MovementLog).where(
+            MovementLog.state_id == state_id,
+            MovementLog.enter_sim_time > target_sim_time,
+        )
+        for ml in list(uow.session.exec(del_ml_stmt).all()):
+            uow.session.delete(ml)
+
+        # 2. Delete TelemetrySample rows with sim_time > target_sim_time
+        del_ts_stmt = select(TelemetrySample).where(
+            TelemetrySample.state_id == state_id,
+            TelemetrySample.sim_time > target_sim_time,
+        )
+        for ts in list(uow.session.exec(del_ts_stmt).all()):
+            uow.session.delete(ts)
+
+        # 3. If target_sim_time == 0.0 (Genesis reset), delete non-storage rows
+        if target_sim_time == 0.0:
+            del_non_storage = select(MovementLog).where(
+                MovementLog.state_id == state_id,
+                MovementLog.state_type != LUStateType.IN_STORAGE,
+            )
+            for ml in list(uow.session.exec(del_non_storage).all()):
+                uow.session.delete(ml)
+
+        # 4. Reopen intervals spanning target_sim_time (enter_sim_time <= target_sim_time < exit_sim_time)
+        reopen_stmt = select(MovementLog).where(
+            MovementLog.state_id == state_id,
+            MovementLog.enter_sim_time <= target_sim_time,
+            MovementLog.exit_sim_time > target_sim_time,
+        )
+        for ml in list(uow.session.exec(reopen_stmt).all()):
+            ml.exit_sim_time = None
+            uow.session.add(ml)
+
+        uow.session.flush()
+
+    # -----------------------------------------------------------------
+    # Snapshot Reconstruction
+    # -----------------------------------------------------------------
+
+    def reconstruct_snapshot_at(
+        self,
+        uow: any,
+        state_id: UUID,
+        target_sim_time: float,
+        mode: Literal["LIVE", "REPLAY"] = "REPLAY",
+    ) -> WarehouseSnapshotPayload:
+        """Reconstructs the complete warehouse state snapshot at an arbitrary timestamp T."""
+        if target_sim_time < 0.0:
+            raise InvalidRewindTargetError(f"Rewind target {target_sim_time} cannot be negative")
+
+        state = uow.states.get_by_id(state_id)
+        if not state:
+            raise ValueError(f"SimulationState '{state_id}' not found")
+
+        # Clamp T to [0.0, state.sim_time]
+        T = min(float(target_sim_time), float(state.sim_time))
+
+        hours = int(T // 3600)
+        minutes = int((T % 3600) // 60)
+        seconds = int(T % 60)
+        sim_time_formatted = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+        profile = uow.profiles.get_by_id(state.profile_id)
+        profile_name = profile.profile_name if profile else "default"
+        profile_id_str = str(state.profile_id)
+
+        # Load profile config defaults
+        target_hos = 2.0
+        max_trays_config = 500
+        if profile and profile.config_yaml:
+            try:
+                cfg_dict = yaml.safe_load(profile.config_yaml) or {}
+                storage_cfg = cfg_dict.get("storage", {})
+                target_hos = float(storage_cfg.get("target_hours_of_supply", 2.0))
+                max_trays_config = int(storage_cfg.get("picking_reserve_max_trays", 500))
+            except Exception:
+                pass
+
+        # Query storage areas for capacity
+        sa_stmt = select(StorageArea).where(StorageArea.state_id == state_id)
+        areas = {sa.area_type: sa for sa in uow.session.exec(sa_stmt).all()}
+        pr_area = areas.get(StorageAreaType.PICKING_RESERVE)
+        max_trays = pr_area.max_capacity_units if (pr_area and pr_area.max_capacity_units) else max_trays_config
+
+        # Query active MovementLog rows at timestamp T
+        ml_stmt = (
+            select(MovementLog)
+            .where(
+                MovementLog.state_id == state_id,
+                MovementLog.enter_sim_time <= T,
+            )
+            .where(
+                (MovementLog.exit_sim_time.is_(None)) | (MovementLog.exit_sim_time >= T)
+            )
+        )
+        raw_logs = list(uow.session.exec(ml_stmt).all())
+
+        # Deduplicate at boundary transitions (group by lu_id and take latest enter_sim_time)
+        by_lu: dict[UUID, MovementLog] = {}
+        for ml in raw_logs:
+            if ml.lu_id not in by_lu:
+                by_lu[ml.lu_id] = ml
+            else:
+                existing = by_lu[ml.lu_id]
+                if ml.enter_sim_time > existing.enter_sim_time:
+                    by_lu[ml.lu_id] = ml
+                elif ml.enter_sim_time == existing.enter_sim_time:
+                    # Prefer open / non-closing state over closing transit
+                    if existing.exit_sim_time == T and ml.exit_sim_time != T:
+                        by_lu[ml.lu_id] = ml
+
+        active_logs = list(by_lu.values())
+
+        # Categorize into zones
+        high_bay_logs = [
+            ml for ml in active_logs
+            if ml.state_type == LUStateType.IN_STORAGE and ml.location_or_source == StorageAreaType.HIGH_BAY_RESERVE.value
+        ]
+        reserve_logs = [
+            ml for ml in active_logs
+            if ml.state_type == LUStateType.IN_STORAGE and ml.location_or_source == StorageAreaType.PICKING_RESERVE.value
+        ]
+        shipping_logs = [
+            ml for ml in active_logs
+            if ml.state_type == LUStateType.IN_STORAGE and ml.location_or_source == StorageAreaType.SHIPPING_BUFFER.value
+        ]
+        station_logs = [
+            ml for ml in active_logs if ml.state_type == LUStateType.AT_STATION
+        ]
+        transit_logs = [
+            ml for ml in active_logs if ml.state_type == LUStateType.IN_TRANSIT
+        ]
+
+        # -------------------------------------------------------------
+        # 1. Zone 1: High Bay Zone State
+        # -------------------------------------------------------------
+        hb_total_pallets = len(high_bay_logs)
+        hb_full_pallets = sum(1 for ml in high_bay_logs if ml.is_full_pallet)
+        hb_partial_pallets = sum(1 for ml in high_bay_logs if not ml.is_full_pallet)
+        hb_total_cases = sum(ml.quantity_cases for ml in high_bay_logs)
+
+        # SKU Breakdown: query catalog items
+        item_stmt = select(Item).where(Item.state_id == state_id).order_by(Item.item_number)
+        catalog_items = list(uow.session.exec(item_stmt).all())
+
+        sku_breakdown: List[SKUBreakdownItem] = []
+        if catalog_items:
+            for item in catalog_items:
+                sk_logs = [ml for ml in high_bay_logs if ml.item_id == item.id or ml.item_number == item.item_number]
+                sku_breakdown.append(
+                    SKUBreakdownItem(
+                        item_id=item.id,
+                        item_number=item.item_number,
+                        item_name=item.name,
+                        abc_class=item.abc_class,
+                        pallet_count=len(sk_logs),
+                        full_pallet_count=sum(1 for ml in sk_logs if ml.is_full_pallet),
+                        partial_pallet_count=sum(1 for ml in sk_logs if not ml.is_full_pallet),
+                        total_cases=sum(ml.quantity_cases for ml in sk_logs),
+                    )
+                )
+        else:
+            # Aggregate from high_bay_logs directly
+            item_groups: dict[str, list[MovementLog]] = {}
+            for ml in high_bay_logs:
+                item_groups.setdefault(ml.item_number, []).append(ml)
+            for item_num, sk_logs in sorted(item_groups.items()):
+                first = sk_logs[0]
+                sku_breakdown.append(
+                    SKUBreakdownItem(
+                        item_id=first.item_id or first.lu_id,
+                        item_number=item_num,
+                        item_name=item_num,
+                        abc_class="A",
+                        pallet_count=len(sk_logs),
+                        full_pallet_count=sum(1 for ml in sk_logs if ml.is_full_pallet),
+                        partial_pallet_count=sum(1 for ml in sk_logs if not ml.is_full_pallet),
+                        total_cases=sum(ml.quantity_cases for ml in sk_logs),
+                    )
+                )
+
+        # Sample LUs: Top 100 sorted by partial status first (is_full_pallet ASC, then barcode)
+        sorted_hb_logs = sorted(high_bay_logs, key=lambda ml: (ml.is_full_pallet, ml.lu_barcode))[:100]
+        hb_sample_lus = [
+            StationaryLUSummary(
+                lu_id=ml.lu_id,
+                lu_barcode=ml.lu_barcode,
+                loading_aid_type="PALLET" if ml.loading_aid_type == LoadingAidType.PALLET else "TRAY",
+                is_full_pallet=ml.is_full_pallet,
+                is_homogeneous=ml.is_homogeneous,
+                is_robot_compatible=ml.is_robot_compatible,
+                item_number=ml.item_number,
+                pkv_code=ml.pkv_code,
+                cubature_name="STANDARD_PALLET",
+                quantity_cases=ml.quantity_cases,
+                quantity_layers=ml.quantity_layers,
+                current_load_volume_m3=0.0,
+                max_load_volume_m3=1.5,
+                allocated_order_number=ml.order_number,
+                enter_sim_time=ml.enter_sim_time,
+            )
+            for ml in sorted_hb_logs
+        ]
+
+        high_bay_zone = HighBayZoneState(
+            total_pallets=hb_total_pallets,
+            full_pallets_count=hb_full_pallets,
+            partial_pallets_count=hb_partial_pallets,
+            total_cases=hb_total_cases,
+            sku_breakdown=sku_breakdown,
+            sample_lus=hb_sample_lus,
+        )
+
+        # -------------------------------------------------------------
+        # 2. Zone 3: SCP Reserve Zone State
+        # -------------------------------------------------------------
+        current_trays = len(reserve_logs)
+        inbound_reserved = sum(1 for ml in transit_logs if ml.corridor_id == CorridorId.CORRIDOR_B)
+        utilization_pct = round(100.0 * current_trays / max_trays, 2) if max_trays > 0 else 0.0
+
+        # Hours of supply from TelemetrySample at or before T
+        ts_stmt = (
+            select(TelemetrySample)
+            .where(TelemetrySample.state_id == state_id, TelemetrySample.sim_time <= T)
+            .order_by(TelemetrySample.sim_time.desc())
+        )
+        latest_sample = uow.session.exec(ts_stmt).first()
+        hours_of_supply = latest_sample.hours_of_supply if latest_sample else state.hours_of_supply
+
+        # Active PIO demand check
+        pio_demand_stmt = select(PickingOrder).where(
+            PickingOrder.state_id == state_id,
+            PickingOrder.status != OrderStatus.COMPLETED,
+        )
+        active_pios = list(uow.session.exec(pio_demand_stmt).all())
+        has_active_pio_demand = len(active_pios) > 0
+
+        # Health Level Derivation
+        if utilization_pct >= 95.0 or (hours_of_supply < 0.25 * target_hos and has_active_pio_demand):
+            health_level = "CRIMSON"
+        elif (80.0 <= utilization_pct < 95.0) or (0.25 * target_hos <= hours_of_supply < 0.60 * target_hos):
+            health_level = "AMBER"
+        else:
+            health_level = "EMERALD"
+
+        sku_tray_counts: dict[str, int] = {}
+        for ml in reserve_logs:
+            sku_tray_counts[ml.item_number] = sku_tray_counts.get(ml.item_number, 0) + 1
+
+        sorted_res_logs = sorted(reserve_logs, key=lambda ml: ml.lu_barcode)[:100]
+        sample_trays = [
+            StationaryLUSummary(
+                lu_id=ml.lu_id,
+                lu_barcode=ml.lu_barcode,
+                loading_aid_type="TRAY",
+                is_full_pallet=False,
+                is_homogeneous=ml.is_homogeneous,
+                is_robot_compatible=ml.is_robot_compatible,
+                item_number=ml.item_number,
+                pkv_code=ml.pkv_code,
+                cubature_name="STANDARD_TRAY",
+                quantity_cases=ml.quantity_cases,
+                quantity_layers=ml.quantity_layers,
+                current_load_volume_m3=0.0,
+                max_load_volume_m3=0.05,
+                allocated_order_number=ml.order_number,
+                enter_sim_time=ml.enter_sim_time,
+            )
+            for ml in sorted_res_logs
+        ]
+
+        scp_reserve_zone = SCPReserveZoneState(
+            current_trays=current_trays,
+            inbound_reserved_trays=inbound_reserved,
+            max_trays=max_trays,
+            utilization_pct=utilization_pct,
+            hours_of_supply=hours_of_supply,
+            target_hours_of_supply=target_hos,
+            health_level=health_level,
+            sku_tray_counts=sku_tray_counts,
+            sample_trays=sample_trays,
+        )
+
+        # -------------------------------------------------------------
+        # 3. Zone 5: Shipping Buffer Zone State
+        # -------------------------------------------------------------
+        completed_pallets_count = len(shipping_logs)
+        total_cases_shipped = sum(ml.quantity_cases for ml in shipping_logs)
+
+        # On-time %
+        completed_pios_stmt = select(PickingOrder).where(
+            PickingOrder.state_id == state_id,
+            PickingOrder.actual_finish_time.is_not(None),
+            PickingOrder.actual_finish_time <= T,
+        )
+        completed_pios = list(uow.session.exec(completed_pios_stmt).all())
+        if completed_pios:
+            on_time_count = sum(1 for p in completed_pios if p.actual_finish_time <= p.latest_finish_time)
+            on_time_pct = round(100.0 * on_time_count / len(completed_pios), 2)
+        else:
+            on_time_pct = 100.0
+
+        sorted_ship_logs = sorted(shipping_logs, key=lambda ml: ml.lu_barcode)[:100]
+        outbound_pallets = [
+            StationaryLUSummary(
+                lu_id=ml.lu_id,
+                lu_barcode=ml.lu_barcode,
+                loading_aid_type="PALLET",
+                is_full_pallet=ml.is_full_pallet,
+                is_homogeneous=ml.is_homogeneous,
+                is_robot_compatible=ml.is_robot_compatible,
+                item_number=ml.item_number,
+                pkv_code=ml.pkv_code,
+                cubature_name="OUTBOUND_PALLET",
+                quantity_cases=ml.quantity_cases,
+                quantity_layers=ml.quantity_layers,
+                current_load_volume_m3=0.0,
+                max_load_volume_m3=1.5,
+                allocated_order_number=ml.order_number,
+                enter_sim_time=ml.enter_sim_time,
+            )
+            for ml in sorted_ship_logs
+        ]
+
+        shipping_buffer_zone = ShippingBufferZoneState(
+            completed_pallets_count=completed_pallets_count,
+            total_cases_shipped=total_cases_shipped,
+            on_time_pct=on_time_pct,
+            outbound_pallets=outbound_pallets,
+        )
+
+        # -------------------------------------------------------------
+        # 4. Zone 2 & Zone 4: Station Cards State
+        # -------------------------------------------------------------
+        sta_stmt = select(RepackingStation).where(RepackingStation.state_id == state_id).order_by(RepackingStation.station_code)
+        stations = list(uow.session.exec(sta_stmt).all())
+
+        repacking_stations: List[StationCardState] = []
+        picking_stations: List[StationCardState] = []
+
+        for st in stations:
+            # Active LU at station
+            lu_at_station = next((ml for ml in station_logs if ml.location_or_source == st.station_code), None)
+
+            # Inbound LU in transit to this station
+            inbound_lu = next(
+                (ml for ml in transit_logs if ml.target_location == st.station_code),
+                None
+            )
+
+            # Active order assigned to station
+            rpo: Optional[RepackingOrder] = None
+            pio: Optional[PickingOrder] = None
+            if st.station_type == StationType.REPACKING:
+                if st.active_order_id:
+                    rpo = uow.session.get(RepackingOrder, st.active_order_id)
+                if not rpo:
+                    # Look up by assigned station
+                    rpo_stmt = select(RepackingOrder).where(
+                        RepackingOrder.state_id == state_id,
+                        RepackingOrder.target_station_id == st.id,
+                        RepackingOrder.status.in_([OrderStatus.WAITING_FOR_TRANSPORT, OrderStatus.IN_PROGRESS, OrderStatus.BLOCKED]),
+                    )
+                    rpo = uow.session.exec(rpo_stmt).first()
+            else:
+                if st.active_order_id:
+                    pio = uow.session.get(PickingOrder, st.active_order_id)
+                if not pio:
+                    pio_stmt = select(PickingOrder).where(
+                        PickingOrder.state_id == state_id,
+                        PickingOrder.target_station_id == st.id,
+                        PickingOrder.status.in_([OrderStatus.WAITING_FOR_TRANSPORT, OrderStatus.IN_PROGRESS]),
+                    )
+                    pio = uow.session.exec(pio_stmt).first()
+
+            # 5 Visual Status Rules
+            # Rule 1: BLOCKED_BY_RESERVE_CAPACITY
+            is_blocked = False
+            if st.station_type == StationType.REPACKING and rpo:
+                if rpo.status == OrderStatus.BLOCKED:
+                    is_blocked = True
+                elif (current_trays + inbound_reserved >= max_trays) and (lu_at_station is not None or st.is_busy):
+                    is_blocked = True
+
+            # Rule 2: WAITING_FOR_LU
+            is_waiting = False
+            if not is_blocked:
+                if inbound_lu is not None and lu_at_station is None:
+                    is_waiting = True
+                elif rpo and rpo.status == OrderStatus.WAITING_FOR_TRANSPORT and lu_at_station is None:
+                    is_waiting = True
+                elif pio and pio.status == OrderStatus.WAITING_FOR_TRANSPORT and lu_at_station is None:
+                    is_waiting = True
+
+            # Derive visual status
+            if is_blocked:
+                v_status = StationVisualStatus.BLOCKED_BY_RESERVE_CAPACITY
+            elif is_waiting:
+                v_status = StationVisualStatus.WAITING_FOR_LU
+            elif (lu_at_station is not None or st.is_busy) and st.station_type == StationType.REPACKING:
+                v_status = StationVisualStatus.REPACKING
+            elif (lu_at_station is not None or st.is_busy) and st.station_type == StationType.PICKING:
+                v_status = StationVisualStatus.PICKING
+            else:
+                v_status = StationVisualStatus.IDLE
+
+            # Progress & Order fields
+            active_order_id: Optional[UUID] = None
+            active_order_number: Optional[str] = None
+            progress_completed = 0
+            progress_total = 0
+            progress_pct = 0.0
+            planned_start: Optional[float] = None
+            latest_finish: Optional[float] = None
+            staging_countdown: Optional[float] = None
+
+            if rpo:
+                active_order_id = rpo.id
+                active_order_number = rpo.rpo_number
+                progress_completed = rpo.layers_completed
+                progress_total = max(1, rpo.layers_to_repack)
+                progress_pct = min(100.0, max(0.0, round(100.0 * progress_completed / progress_total, 2)))
+                planned_start = rpo.planned_start_time
+                latest_finish = rpo.latest_finish_time
+                if latest_finish is not None:
+                    staging_countdown = max(0.0, latest_finish - T)
+            elif pio:
+                active_order_id = pio.id
+                active_order_number = pio.pio_number
+                lines = uow.orders.get_picking_order_lines(pio.id)
+                progress_completed = sum(line.cases_picked for line in lines)
+                progress_total = max(1, sum(line.cases_needed for line in lines))
+                progress_pct = min(100.0, max(0.0, round(100.0 * progress_completed / progress_total, 2)))
+                planned_start = pio.planned_start_time
+                latest_finish = pio.latest_finish_time
+                if latest_finish is not None:
+                    staging_countdown = max(0.0, latest_finish - T)
+
+            card = StationCardState(
+                station_id=st.id,
+                station_code=st.station_code,
+                station_type="REPACKING" if st.station_type == StationType.REPACKING else "PICKING",
+                operator_type="ROBOT" if st.operator_type.value == "ROBOT" else "WORKER",
+                status=v_status,
+                active_order_id=active_order_id,
+                active_order_number=active_order_number,
+                current_lu_id=lu_at_station.lu_id if lu_at_station else None,
+                current_lu_barcode=lu_at_station.lu_barcode if lu_at_station else None,
+                progress_completed=progress_completed,
+                progress_total=progress_total,
+                progress_pct=progress_pct,
+                planned_start_time=planned_start,
+                latest_finish_time=latest_finish,
+                staging_countdown_s=staging_countdown,
+            )
+
+            if st.station_type == StationType.REPACKING:
+                repacking_stations.append(card)
+            else:
+                picking_stations.append(card)
+
+        # -------------------------------------------------------------
+        # 5. Corridors Telemetry
+        # -------------------------------------------------------------
+        corridor_definitions = [
+            (
+                CorridorId.CORRIDOR_A_FORWARD,
+                "ZONE_1_HIGH_BAY",
+                "ZONE_2_REPACKING",
+                "FORWARD",
+                "PALLET",
+            ),
+            (
+                CorridorId.CORRIDOR_A_RETURN,
+                "ZONE_2_REPACKING",
+                "ZONE_1_HIGH_BAY",
+                "RETURN",
+                "PALLET",
+            ),
+            (
+                CorridorId.CORRIDOR_B,
+                "ZONE_2_REPACKING",
+                "ZONE_3_SCP_RESERVE",
+                "UNIDIRECTIONAL",
+                "TRAY",
+            ),
+            (
+                CorridorId.CORRIDOR_C,
+                "ZONE_3_SCP_RESERVE",
+                "ZONE_4_PICKING",
+                "UNIDIRECTIONAL",
+                "TRAY",
+            ),
+            (
+                CorridorId.CORRIDOR_D,
+                "ZONE_4_PICKING",
+                "ZONE_5_SHIPPING_BUFFER",
+                "UNIDIRECTIONAL",
+                "PALLET",
+            ),
+        ]
+
+        high_speed_aggregation = (mode == "LIVE" and state.speed_multiplier >= 1000.0)
+        t_flow_start = max(0.0, T - 60.0)
+        corridors_map: Dict[CorridorId, CorridorTelemetry] = {}
+
+        for cid, src_z, tgt_z, direction, aid_t in corridor_definitions:
+            c_logs = [ml for ml in transit_logs if ml.corridor_id == cid]
+            active_count = len(c_logs)
+
+            # Flow rate query
+            f_stmt = (
+                select(MovementLog)
+                .where(
+                    MovementLog.state_id == state_id,
+                    MovementLog.corridor_id == cid,
+                    MovementLog.enter_sim_time <= T,
+                )
+                .where(
+                    (MovementLog.exit_sim_time.is_(None)) | (MovementLog.exit_sim_time >= t_flow_start)
+                )
+            )
+            flow_count = float(len(list(uow.session.exec(f_stmt).all())))
+
+            # InTransitLU objects
+            in_transit_list: List[InTransitLU] = []
+            for ml in c_logs:
+                st_time = ml.enter_sim_time
+                if ml.exit_sim_time is not None:
+                    en_time = ml.exit_sim_time
+                elif ml.order_id:
+                    tpo = uow.session.get(TransportOrder, ml.order_id)
+                    en_time = tpo.arrival_time if (tpo and tpo.arrival_time) else st_time + 10.0
+                else:
+                    en_time = st_time + 10.0
+
+                dur = max(1e-6, en_time - st_time)
+                progress = min(1.0, max(0.0, (T - st_time) / dur))
+
+                in_transit_list.append(
+                    InTransitLU(
+                        lu_id=ml.lu_id,
+                        lu_barcode=ml.lu_barcode,
+                        tpo_id=ml.order_id or ml.id,
+                        tpo_number=ml.order_number or f"TPO-{str(ml.id)[:8]}",
+                        related_order_number=None,
+                        loading_aid_type="PALLET" if ml.loading_aid_type == LoadingAidType.PALLET else "TRAY",
+                        is_full_pallet=ml.is_full_pallet,
+                        is_homogeneous=ml.is_homogeneous,
+                        item_number=ml.item_number,
+                        pkv_code=ml.pkv_code,
+                        quantity_cases=ml.quantity_cases,
+                        quantity_layers=ml.quantity_layers,
+                        corridor_id=cid,
+                        source_zone=ml.location_or_source,
+                        target_zone=ml.target_location or tgt_z,
+                        start_sim_time=st_time,
+                        end_sim_time=en_time,
+                        progress=round(progress, 6),
+                    )
+                )
+
+            # High-speed aggregation cap
+            if high_speed_aggregation and len(in_transit_list) > 50:
+                in_transit_list = in_transit_list[:50]
+
+            corridors_map[cid] = CorridorTelemetry(
+                corridor_id=cid,
+                source_zone=src_z,
+                target_zone=tgt_z,
+                direction=direction,
+                loading_aid_type=aid_t,
+                active_transit_count=active_count,
+                flow_rate_lus_per_min=flow_count,
+                high_speed_aggregated_mode=high_speed_aggregation,
+                in_transit_lus=in_transit_list,
+            )
+
+        return WarehouseSnapshotPayload(
+            profile_id=profile_id_str,
+            profile_name=profile_name,
+            state_id=state_id,
+            state_name=state.state_name,
+            mode=mode,
+            run_status=state.status,
+            sim_time=T,
+            sim_time_formatted=sim_time_formatted,
+            speed_multiplier=state.speed_multiplier,
+            high_speed_aggregation_active=high_speed_aggregation,
+            high_bay_zone=high_bay_zone,
+            repacking_stations=repacking_stations,
+            scp_reserve_zone=scp_reserve_zone,
+            picking_stations=picking_stations,
+            shipping_buffer_zone=shipping_buffer_zone,
+            corridors=corridors_map,
+        )
+
+    # -------------------------------------------------------------
+    # Timeline Query
+    # -------------------------------------------------------------
+
+    def get_timeline_response(
+        self,
+        uow: any,
+        state_id: UUID,
+        max_points: int = 500,
+    ) -> TimelineResponse:
+        """Returns timeline time-series sparkline data and discrete event markers."""
+        state = uow.states.get_by_id(state_id)
+        if not state:
+            raise ValueError(f"SimulationState '{state_id}' not found")
+
+        samples = uow.replay.get_telemetry_samples(state_id)
+
+        target_hos = 2.0
+        max_trays_config = 500
+        profile = uow.profiles.get_by_id(state.profile_id)
+        if profile and profile.config_yaml:
+            try:
+                cfg_dict = yaml.safe_load(profile.config_yaml) or {}
+                storage_cfg = cfg_dict.get("storage", {})
+                target_hos = float(storage_cfg.get("target_hours_of_supply", 2.0))
+                max_trays_config = int(storage_cfg.get("picking_reserve_max_trays", 500))
+            except Exception:
+                pass
+
+        sa_stmt = select(StorageArea).where(StorageArea.state_id == state_id)
+        areas = {sa.area_type: sa for sa in uow.session.exec(sa_stmt).all()}
+        pr_area = areas.get(StorageAreaType.PICKING_RESERVE)
+        max_trays = pr_area.max_capacity_units if (pr_area and pr_area.max_capacity_units) else max_trays_config
+
+        if not samples:
+            min_sim_time = 0.0
+            max_sim_time = state.sim_time
+            series = []
+        else:
+            min_sim_time = samples[0].sim_time
+            max_sim_time = samples[-1].sim_time
+            if len(samples) > max_points:
+                step = len(samples) / float(max_points)
+                sampled_raw = [samples[int(i * step)] for i in range(max_points)]
+                if sampled_raw[-1] != samples[-1]:
+                    sampled_raw[-1] = samples[-1]
+            else:
+                sampled_raw = samples
+
+            series = [
+                TimelinePoint(
+                    sim_time=s.sim_time,
+                    scp_reserve_trays=s.scp_reserve_trays,
+                    scp_reserve_utilization_pct=s.scp_reserve_utilization_pct,
+                    hours_of_supply=s.hours_of_supply,
+                )
+                for s in sampled_raw
+            ]
+
+        # Markers from checkpoints
+        checkpoints = uow.states.list_checkpoints(state_id)
+        markers = [
+            TimelineEventMarker(
+                sim_time=c.sim_time,
+                marker_type="CHECKPOINT",
+                label=c.checkpoint_name or f"Checkpoint @ {c.sim_time:.1f}s",
+            )
+            for c in checkpoints
+        ]
+
+        return TimelineResponse(
+            profile_id=str(state.profile_id),
+            state_id=state_id,
+            min_sim_time=min_sim_time,
+            max_sim_time=max_sim_time,
+            current_sim_time=state.sim_time,
+            max_trays=max_trays,
+            target_hours_of_supply=target_hos,
+            series=series,
+            markers=markers,
+        )
