@@ -423,7 +423,13 @@ class SimulationManager:
         self._config = config
         return config
 
-    def create_state(self, profile_name: str, state_name: str) -> StateSummaryDTO:
+    def create_state(
+        self,
+        profile_name: str,
+        state_name: str,
+        master_seed: Optional[int] = None,
+        state_id: Optional[UUID] = None,
+    ) -> StateSummaryDTO:
         """Initializes a fresh SimulationState, seeds deterministic inventory, and records GENESIS checkpoint at t=0.0."""
         if self.is_running:
             self.pause()
@@ -439,21 +445,23 @@ class SimulationManager:
                     profile_name=profile_name,
                     state_name=state_name,
                     config=config,
+                    master_seed=master_seed,
+                    state_id=state_id,
                 )
-                state_id = state.id
+                active_sid = state.id
                 speed_multiplier = state.speed_multiplier
                 status = state.status
 
-            self._active_state_id = state_id
+            self._active_state_id = active_sid
             self._active_profile_name = profile_name
             self._config = config
 
-            self._engine = SCPEngine(state_id, config, self.db)
+            self._engine = SCPEngine(active_sid, config, self.db)
             self._engine.clock.set_speed(speed_multiplier)
             self._engine.clock.status = status
 
             with self.db.unit_of_work() as uow:
-                st = uow.states.get_by_id(state_id)
+                st = uow.states.get_by_id(active_sid)
                 self._cached_metrics = self._build_metrics_snapshot_in_uow(
                     uow, st, config, self._engine.clock.status, self._engine.clock.speed_multiplier
                 )
