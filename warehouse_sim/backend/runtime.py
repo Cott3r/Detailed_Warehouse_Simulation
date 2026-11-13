@@ -172,18 +172,20 @@ class ProfileRunner:
 
                 items_list: list[dict[str, Any]] = []
                 primary_pkv: Optional[PackagingVersion] = None
+                primary_item: Optional[Item] = None
                 for line in items_lines:
                     item_obj = uow.session.get(Item, line.item_id)
                     pkv_obj = uow.session.get(PackagingVersion, line.pkv_id)
                     if primary_pkv is None and pkv_obj is not None:
                         primary_pkv = pkv_obj
+                        primary_item = item_obj
                     items_list.append(
                         {
                             "item_id": str(line.item_id),
                             "item_number": item_obj.item_number if item_obj else "UNKNOWN",
-                            "description": item_obj.description if item_obj else "",
+                            "description": item_obj.description if item_obj and item_obj.description else (item_obj.name if item_obj else ""),
                             "pkv_id": str(line.pkv_id),
-                            "pkv_code": pkv_obj.pkv_code if pkv_obj else "UNKNOWN",
+                            "pkv_code": pkv_obj.version_code if pkv_obj else "UNKNOWN",
                             "case_quantity": line.case_quantity,
                             "layer_quantity": line.layer_quantity,
                         }
@@ -191,12 +193,12 @@ class ProfileRunner:
 
                 pkv_dict = (
                     {
-                        "pkv_code": primary_pkv.pkv_code,
-                        "description": primary_pkv.description,
+                        "pkv_code": primary_pkv.version_code,
+                        "description": primary_item.description if primary_item and primary_item.description else (primary_item.name if primary_item else ""),
                         "cases_per_layer": primary_pkv.cases_per_layer,
                         "layers_per_pallet": primary_pkv.layers_per_pallet,
-                        "total_cases_per_pallet": primary_pkv.total_cases_per_pallet,
-                        "case_weight_kg": primary_pkv.case_weight_kg,
+                        "total_cases_per_pallet": primary_pkv.cases_per_pallet,
+                        "case_weight_kg": primary_item.weight_kg_per_case if primary_item else 0.0,
                         "case_length_m": primary_pkv.case_length_m,
                         "case_width_m": primary_pkv.case_width_m,
                         "case_height_m": primary_pkv.case_height_m,
@@ -208,8 +210,8 @@ class ProfileRunner:
 
                 cub_dict = (
                     {
-                        "cubature_code": cubature.cubature_code,
-                        "description": cubature.description,
+                        "cubature_code": cubature.name,
+                        "description": cubature.name,
                         "max_load_volume_m3": cubature.max_load_volume_m3,
                         "max_total_volume_m3": cubature.max_total_volume_m3,
                         "max_weight_kg": cubature.max_weight_kg,
@@ -248,7 +250,7 @@ class ProfileRunner:
 
                 general_info: dict[str, Any] = {
                     "barcode": lu.lu_barcode,
-                    "loading_aid_name": loading_aid.name if loading_aid else None,
+                    "loading_aid_name": loading_aid.code if loading_aid else None,
                     "loading_aid_type": loading_aid.aid_type.value if loading_aid else None,
                     "current_area": lu.current_area_type.value if lu.current_area_type else None,
                     "current_station_id": str(lu.current_station_id) if lu.current_station_id else None,
@@ -387,8 +389,8 @@ class ProfileRunner:
                             "line_sequence": l.line_sequence,
                             "item_id": str(l.item_id),
                             "item_number": it.item_number if it else "UNKNOWN",
-                            "description": it.description if it else "",
-                            "pkv_code": pkv.pkv_code if pkv else "UNKNOWN",
+                            "description": it.description if it and it.description else (it.name if it else ""),
+                            "pkv_code": pkv.version_code if pkv else "UNKNOWN",
                             "cases_required": l.cases_required,
                             "cases_allocated_in_reserve": l.cases_allocated_in_reserve,
                             "cases_picked": l.cases_picked,
@@ -398,8 +400,8 @@ class ProfileRunner:
                 target_cub = uow.session.get(LoadingUnitCubature, pio_obj.target_cubature_id)
                 cub_dict = (
                     {
-                        "cubature_code": target_cub.cubature_code,
-                        "description": target_cub.description,
+                        "cubature_code": target_cub.name,
+                        "description": target_cub.name,
                         "max_load_volume_m3": target_cub.max_load_volume_m3,
                         "max_total_volume_m3": target_cub.max_total_volume_m3,
                         "max_weight_kg": target_cub.max_weight_kg,
@@ -475,12 +477,12 @@ class ProfileRunner:
 
                 pkv_dict = (
                     {
-                        "pkv_code": pkv.pkv_code,
-                        "description": pkv.description,
+                        "pkv_code": pkv.version_code,
+                        "description": it.description if it and it.description else (it.name if it else ""),
                         "cases_per_layer": pkv.cases_per_layer,
                         "layers_per_pallet": pkv.layers_per_pallet,
-                        "total_cases_per_pallet": pkv.total_cases_per_pallet,
-                        "case_weight_kg": pkv.case_weight_kg,
+                        "total_cases_per_pallet": pkv.cases_per_pallet,
+                        "case_weight_kg": it.weight_kg_per_case if it else 0.0,
                         "case_volume_m3": pkv.case_volume_m3,
                     }
                     if pkv
@@ -664,6 +666,7 @@ class RunnerRegistry:
     ) -> None:
         self.db_url = normalize_db_url(db_url)
         self.db = DatabaseManager(self.db_url)
+        self.db.create_db_and_tables()
         if config_dir is not None:
             self.config_dir = Path(config_dir).resolve()
         else:
@@ -681,8 +684,8 @@ class RunnerRegistry:
             p_uuid = UUID(profile_id)
             with self.db.unit_of_work() as uow:
                 prof = uow.profiles.get_by_id(p_uuid)
-                if prof and prof.name in self._runners:
-                    return self._runners[prof.name]
+                if prof and prof.profile_name in self._runners:
+                    return self._runners[prof.profile_name]
         except (ValueError, AttributeError):
             pass
 
@@ -748,11 +751,11 @@ class RunnerRegistry:
                 )
 
         with self.db.unit_of_work() as uow:
-            db_profiles = uow.profiles.list_profiles()
+            db_profiles = uow.profiles.list_all()
             for db_p in db_profiles:
-                if db_p.name not in profiles_map:
-                    profiles_map[db_p.name] = ProfileWithStatesDTO(
-                        profile_name=db_p.name,
+                if db_p.profile_name not in profiles_map:
+                    profiles_map[db_p.profile_name] = ProfileWithStatesDTO(
+                        profile_name=db_p.profile_name,
                         config_yaml=db_p.config_yaml,
                         saved_states=[],
                     )
@@ -779,7 +782,7 @@ class RunnerRegistry:
                             checkpoints=ckpts,
                         )
                     )
-                profiles_map[db_p.name].saved_states = saved_state_items
+                profiles_map[db_p.profile_name].saved_states = saved_state_items
 
         return list(profiles_map.values())
 
