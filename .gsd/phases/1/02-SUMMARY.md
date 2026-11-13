@@ -25,3 +25,4 @@ None.
 
 ## Next Steps
 Proceed to Plan 1.3: Simulation Engine & Service Layer Historical Recording Hooks (`.gsd/phases/1/03-PLAN.md`).
+
