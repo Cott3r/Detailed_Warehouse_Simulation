@@ -58,4 +58,20 @@
 - All `SimEvent` timestamps must be quantized with `round(sim_time, 6)` and ordered strictly by `(sim_time, priority, sequence_id)` using monotonic `SimulationState.next_event_seq`.
 - Pending heap events must be persisted in `SimulationEventRecord` on checkpoints, `pause()`, `run_slice()` batch commits, and restored identically on `rewind_to_time()` and `restart_from_genesis()`.
 
+## Phase 4 Decisions
+
+**Date:** 2026-11-13
+
+### Scope
+- Implement `SimulationManager` and Pydantic DTOs in `warehouse_sim/src/services/sim_service.py`, `warehouse_sim/main.py` CLI (`--config`, `--speed`, `--duration`, `--db`, `--demo-multi-state`, `SIGINT`/`SIGTERM` pause-and-save), and end-to-end `pytest` verification (`REQ-09`, `REQ-10`).
+
+### Approach
+- **Default Database Resolution (ADR-06):** `SimulationManager` and `main.py --db` default to `warehouse_sim/data/warehouse_sim.db` resolved cleanly regardless of CWD, while accepting both filesystem paths and `sqlite:///...` URLs.
+- **Background Thread & Lock Granularity:** `SimulationManager.start()` runs a daemon background thread acquiring `threading.RLock` only per committed `engine.run_slice(...)` batch, immediately updating an immutable cached `WarehouseMetricsSnapshot` for $O(1)$ lock-free/non-blocking `get_metrics()`, and sleeping remaining wall-clock budget outside the lock so `pause()`, `set_speed()`, `save_state()`, and `rewind_to_time()` stay responsive.
+- **Interface & Telemetry Formulas:** Keep `trigger_pio_batch(count) -> list[PickingOrder]` per the explicit interface contract; compute `sla_on_time_pct = 100.0` when `0` PIOs are completed (otherwise `100.0 * on_time_completed / total_completed` using `actual_finish_time <= latest_finish_time`) and format `sim_time_formatted` as `HH:MM:SS` (or `Xd HH:MM:SS` when `>= 24h`).
+- **Normal CLI Mode:** When `--demo-multi-state` is not passed, `main.py` loads `--config`, initializes/runs a simulation state at `--speed` for `--duration` simulated seconds, renders a `rich` summary telemetry table, and pauses+saves on completion or `SIGINT`/`SIGTERM`.
+
+### Constraints
+- Calling `rewind_to_time()`, `revert_to_checkpoint()`, or `restart_state()` while `RUNNING` must pause the background loop cleanly before restoring state; calling `step()` while `RUNNING` raises `SimulationStateConflictError`.
+
 
