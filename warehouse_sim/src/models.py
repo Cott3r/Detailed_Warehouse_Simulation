@@ -86,6 +86,28 @@ class CheckpointType(str, Enum):
     MANUAL = "MANUAL"
 
 
+class LUStateType(str, Enum):
+    IN_STORAGE = "IN_STORAGE"
+    IN_TRANSIT = "IN_TRANSIT"
+    AT_STATION = "AT_STATION"
+
+
+class StationVisualStatus(str, Enum):
+    IDLE = "IDLE"
+    WAITING_FOR_LU = "WAITING_FOR_LU"
+    REPACKING = "REPACKING"
+    PICKING = "PICKING"
+    BLOCKED_BY_RESERVE_CAPACITY = "BLOCKED_BY_RESERVE_CAPACITY"
+
+
+class CorridorId(str, Enum):
+    CORRIDOR_A_FORWARD = "CORRIDOR_A_FORWARD"
+    CORRIDOR_A_RETURN = "CORRIDOR_A_RETURN"
+    CORRIDOR_B = "CORRIDOR_B"
+    CORRIDOR_C = "CORRIDOR_C"
+    CORRIDOR_D = "CORRIDOR_D"
+
+
 # =====================================================================
 # SQLModel Entities
 # =====================================================================
@@ -409,6 +431,63 @@ class TransportOrder(SQLModel, table=True):
     release_time: float = Field(default=0.0, ge=0.0)
     start_time: Optional[float] = Field(default=None)
     arrival_time: Optional[float] = Field(default=None)
+
+
+class MovementLog(SQLModel, table=True):
+    """Historical interval log recording loading unit state, location, and corridor transitions."""
+
+    __table_args__ = (
+        Index("ix_movement_state_time", "state_id", "enter_sim_time", "exit_sim_time"),
+        Index("ix_movement_lu", "state_id", "lu_id"),
+    )
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    profile_id: UUID = Field(foreign_key="simulationprofile.id", ondelete="CASCADE", index=True)
+    state_id: UUID = Field(foreign_key="simulationstate.id", ondelete="CASCADE", index=True)
+    lu_id: UUID = Field(index=True)
+    lu_barcode: str
+    loading_aid_type: LoadingAidType
+    item_id: Optional[UUID] = Field(default=None)
+    item_number: str
+    pkv_code: str
+    quantity_cases: int
+    quantity_layers: float
+    is_full_pallet: bool
+    is_homogeneous: bool
+    is_robot_compatible: bool
+    state_type: LUStateType
+    location_or_source: str
+    target_location: Optional[str] = Field(default=None)
+    corridor_id: Optional[CorridorId] = Field(default=None)
+    enter_sim_time: float
+    exit_sim_time: Optional[float] = Field(default=None)
+    order_id: Optional[UUID] = Field(default=None)
+    order_number: Optional[str] = Field(default=None)
+
+
+class TelemetrySample(SQLModel, table=True):
+    """Periodic system-wide inventory and throughput telemetry sample."""
+
+    __table_args__ = (
+        UniqueConstraint("state_id", "sim_time", name="uq_telemetry_state_sim_time"),
+        Index("ix_telemetry_state_time", "state_id", "sim_time"),
+    )
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    profile_id: UUID = Field(foreign_key="simulationprofile.id", ondelete="CASCADE", index=True)
+    state_id: UUID = Field(foreign_key="simulationstate.id", ondelete="CASCADE", index=True)
+    sim_time: float
+    high_bay_pallets: int
+    scp_reserve_trays: int
+    scp_reserve_max_trays: int
+    scp_reserve_utilization_pct: float
+    hours_of_supply: float
+    shipping_buffer_pallets: int
+    corridor_a_fwd_lus_per_min: float
+    corridor_a_ret_lus_per_min: float
+    corridor_b_lus_per_min: float
+    corridor_c_lus_per_min: float
+    corridor_d_lus_per_min: float
 
 
 # =====================================================================
