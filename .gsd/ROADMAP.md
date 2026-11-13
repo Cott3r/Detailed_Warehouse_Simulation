@@ -1,12 +1,12 @@
 # ROADMAP.md
 
-> **Current Phase**: Phase 2 — Picking Order Generator
+> **Current Phase**: Phase 3 — Simulation Clock, Scheduler & Engine
 > **Milestone**: v1.0
 
 ## Must-Haves (from SPEC)
 - [x] `warehouse_sim/` package layout with Python 3.13 `.venv` and `pytest`
 - [x] Validated YAML profiles (`default_warehouse.yaml`, `high_throughput_warehouse.yaml`) and SQLite multi-state persistence (`warehouse_sim/data/warehouse_sim.db`)
-- [ ] Deterministic `PickingOrderGenerator` with `PCG64` + `uuid5` + `PIOStrategyRegistry`
+- [x] Deterministic `PickingOrderGenerator` with `PCG64` + `uuid5` + `PIOStrategyRegistry`
 - [ ] Continuous-time `SimulationClock` (`1x`–`10,000x`), `SCPScheduler`, and `SCPEngine` with bit-for-bit determinism, `rewind_to_time`, and `restart_from_genesis`
 - [ ] Thread-safe `SimulationManager` and `main.py` CLI (`--demo-multi-state`)
 
@@ -18,7 +18,7 @@
 **Requirements**: REQ-01, REQ-02, REQ-03, REQ-04
 
 ### Phase 2: Picking Order Generator
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 **Objective**: Implement `generators/pio_generator.py` with `PIOStrategyRegistry`, statistical distributions (`POISSON`, `UNIFORM`, `NORMAL`, `FIXED`), canonical SKU/PKV sorting, cubature checks, density-based `PickingOrderLine` ordering, and PRNG state export/restore tests.
 **Requirements**: REQ-04, REQ-05
 

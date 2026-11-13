@@ -1,20 +1,20 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-13 14:40
+> **Last Updated**: 2026-11-13 15:01
 > **Milestone**: v1.0
 
 ## Current Position
-- **Phase**: Phase 2 — Picking Order Generator
-- **Task**: Completed Plan 2.01 (Wave 1); ready for Plan 2.02 (Wave 2)
-- **Status**: Active
+- **Phase**: Phase 2 — Picking Order Generator (completed)
+- **Task**: All tasks complete (2 plans, 6 tasks executed)
+- **Status**: Verified
 
 ## Last Session Summary
-- Planned Phase 2 across 2 waves (`01-PLAN.md`, `02-PLAN.md`).
-- Executed Plan 2.01: Core PIO Strategy architecture, `StatisticalMultiSKUStrategy`, `PIOStrategyRegistry`, pack-pattern sorting, distribution sampling, single-case cubature validation, and unit tests (32/32 tests passing).
+- Phase 1 planned, executed, and verified across 3 waves (`11/11` must-haves verified in `.gsd/phases/1/VERIFICATION.md`).
+- Phase 2 executed cleanly across 2 waves (`01-PLAN.md`, `02-PLAN.md`; 6 tasks total) and verified (`11/11` must-haves PASS in `.gsd/phases/2/VERIFICATION.md`).
 
 ## In-Progress Work
-- Files modified: `warehouse_sim/src/models.py`, `warehouse_sim/src/generators/pio_generator.py`, `warehouse_sim/tests/test_pio_generator.py`
-- Tests status: All 32 tests passing (`warehouse_sim/.venv/bin/pytest`)
+- Files completed in Phase 2: `warehouse_sim/src/models.py`, `warehouse_sim/src/generators/pio_generator.py`, `warehouse_sim/tests/test_pio_generator.py`
+- Tests status: Verified by `gsd-verifier` (`11/11` must-haves passing)
 
 ## Blockers
 - None
@@ -32,12 +32,11 @@
 
 ### Files of Interest
 - `.gsd/SPEC.md`: Finalized v1.0 specification
-- `.gsd/ROADMAP.md`: 4-phase roadmap (Phase 1 complete, Phase 2 next)
+- `.gsd/ROADMAP.md`: 4-phase roadmap (Phases 1 & 2 complete, Phase 3 next)
 - `.gsd/DECISIONS.md`: ADRs + Phase 1 & Phase 2 decisions
-- `.gsd/phases/2/01-PLAN.md`, `.gsd/phases/2/02-PLAN.md`: Phase 2 execution plans
+- `.gsd/phases/2/01-PLAN.md`, `.gsd/phases/2/02-PLAN.md`, `.gsd/phases/2/VERIFICATION.md`: Phase 2 execution & verification
 - `Documentation/03_Picking_Order_Generator.md`: Phase 2 technical spec
 
 ## Next Steps
-1. Execute Plan 2.02 (`.gsd/phases/2/02-PLAN.md`): `PickingOrderGenerator` coordinator with persistence, `ABCVelocityWeightedStrategy`, cubature overflow splitting/capping.
-2. Run `/verify 2` to verify Phase 2 against requirements `REQ-04`, `REQ-05`.
-3. Proceed to Phase 3 (Simulation Clock, Scheduler & Engine).
+1. Proceed to Phase 3 (`Simulation Clock, Scheduler & Engine`) via `/plan 3` (or `/discuss-phase 3`).
+2. Run `/execute 3` and `/verify 3` after planning.
