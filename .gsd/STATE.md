@@ -5,9 +5,9 @@
 
 ## Current Position
 - **Milestone**: `v2.0`
-- **Phase**: 1 (completed)
-- **Task**: All tasks complete
-- **Status**: Verified (19/19 must-haves, 149 tests passing)
+- **Phase**: 2
+- **Task**: Planning complete (01-PLAN.md – 03-PLAN.md)
+- **Status**: Ready for execution
 
 ## Last Session Summary
 Phase 1 executed: 5 plans (incl. gap-closure 05: `cases_needed`→`cases_required` in recorder.py). Verified PASS after PC crash recovery.
@@ -41,5 +41,6 @@ Phase 1 executed: 5 plans (incl. gap-closure 05: `cases_needed`→`cases_require
 - `.gsd/phases/1/01-PLAN.md` – `04-PLAN.md`: Phase 1 executable wave plans
 
 ## Next Steps
-1. Run `/plan 2` for the FastAPI REST & WebSocket backend (`warehouse_sim/backend/`).
-2. Run `/execute 2`.
+1. Run `/execute 2`.
+2. Run `/verify 2`.
+3. Run `/plan 3` (React frontend).
