@@ -11,10 +11,11 @@ from typing import Any, Generator, List, Optional
 from uuid import UUID, uuid4, uuid5
 
 import numpy as np
-from sqlalchemy import event, text
+from sqlalchemy import delete, event, text
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from warehouse_sim.src.models import (
+    CheckpointType,
     Item,
     LoadingAid,
     LoadingUnit,
@@ -29,6 +30,7 @@ from warehouse_sim.src.models import (
     SimulationCheckpoint,
     SimulationEventRecord,
     SimulationProfile,
+    SimulationRunStatus,
     SimulationState,
     StationType,
     StorageArea,
@@ -213,6 +215,726 @@ class StateRepository:
         if rng_state_json and rng_state_json != "{}":
             bit_gen.state = json.loads(rng_state_json)
         return np.random.Generator(bit_gen)
+
+    def _copy_child_entities(
+        self,
+        source_state_id: UUID,
+        target_state_id: UUID,
+        target_id_override_map: dict[str, str],
+        is_checkpoint_snapshot: bool,
+    ) -> dict[UUID, UUID]:
+        """Clones all child entities belonging to source_state_id into target_state_id."""
+        storage_areas = list(self.session.exec(select(StorageArea).where(StorageArea.state_id == source_state_id)).all())
+        stations = list(self.session.exec(select(RepackingStation).where(RepackingStation.state_id == source_state_id)).all())
+        loading_aids = list(self.session.exec(select(LoadingAid).where(LoadingAid.state_id == source_state_id)).all())
+        cubatures = list(self.session.exec(select(LoadingUnitCubature).where(LoadingUnitCubature.state_id == source_state_id)).all())
+        items = list(self.session.exec(select(Item).where(Item.state_id == source_state_id)).all())
+        pkvs = list(self.session.exec(select(PackagingVersion).where(PackagingVersion.state_id == source_state_id)).all())
+        lus = list(self.session.exec(select(LoadingUnit).where(LoadingUnit.state_id == source_state_id)).all())
+        lu_items = list(self.session.exec(select(LoadingUnitItem).where(LoadingUnitItem.state_id == source_state_id)).all())
+        rpos = list(self.session.exec(select(RepackingOrder).where(RepackingOrder.state_id == source_state_id)).all())
+        pios = list(self.session.exec(select(PickingOrder).where(PickingOrder.state_id == source_state_id)).all())
+        pio_lines = list(self.session.exec(select(PickingOrderLine).where(PickingOrderLine.state_id == source_state_id)).all())
+        tpos = list(self.session.exec(select(TransportOrder).where(TransportOrder.state_id == source_state_id)).all())
+        events = list(self.session.exec(select(SimulationEventRecord).where(SimulationEventRecord.state_id == source_state_id)).all())
+
+        id_map: dict[UUID, UUID] = {}
+        reverse_id_map: dict[str, str] = {}
+
+        all_entities = (
+            storage_areas + stations + loading_aids + cubatures +
+            items + pkvs + lus + lu_items + rpos + pios + pio_lines + tpos + events
+        )
+
+        for entity in all_entities:
+            old_id = entity.id
+            if str(old_id) in target_id_override_map:
+                new_id = UUID(target_id_override_map[str(old_id)])
+            else:
+                new_id = uuid5(target_state_id, str(old_id))
+            id_map[old_id] = new_id
+            reverse_id_map[str(new_id)] = str(old_id)
+
+        def remap(val: Optional[UUID]) -> Optional[UUID]:
+            if val is None:
+                return None
+            if val in id_map:
+                return id_map[val]
+            return uuid5(target_state_id, str(val))
+
+        for sa in storage_areas:
+            self.session.add(StorageArea(
+                id=remap(sa.id),
+                state_id=target_state_id,
+                area_type=sa.area_type,
+                name=sa.name,
+                max_capacity_units=sa.max_capacity_units,
+                current_units_count=sa.current_units_count,
+                reserved_inbound_count=sa.reserved_inbound_count,
+            ))
+
+        for st in stations:
+            self.session.add(RepackingStation(
+                id=remap(st.id),
+                state_id=target_state_id,
+                station_code=st.station_code,
+                station_type=st.station_type,
+                operator_type=st.operator_type,
+                processing_time_per_unit_s=st.processing_time_per_unit_s,
+                is_busy=st.is_busy,
+                active_order_id=remap(st.active_order_id),
+                available_at_sim_time=st.available_at_sim_time,
+            ))
+
+        for la in loading_aids:
+            self.session.add(LoadingAid(
+                id=remap(la.id),
+                state_id=target_state_id,
+                code=la.code,
+                aid_type=la.aid_type,
+                tare_weight_kg=la.tare_weight_kg,
+                own_volume_m3=la.own_volume_m3,
+            ))
+
+        for cub in cubatures:
+            self.session.add(LoadingUnitCubature(
+                id=remap(cub.id),
+                state_id=target_state_id,
+                loading_aid_id=remap(cub.loading_aid_id),
+                name=cub.name,
+                max_base_area_m2=cub.max_base_area_m2,
+                max_height_m=cub.max_height_m,
+                max_total_volume_m3=cub.max_total_volume_m3,
+                max_load_volume_m3=cub.max_load_volume_m3,
+                max_weight_kg=cub.max_weight_kg,
+            ))
+
+        for it in items:
+            self.session.add(Item(
+                id=remap(it.id),
+                state_id=target_state_id,
+                item_number=it.item_number,
+                name=it.name,
+                description=it.description,
+                weight_kg_per_case=it.weight_kg_per_case,
+                abc_class=it.abc_class,
+                default_pkv_id=remap(it.default_pkv_id),
+            ))
+
+        for pkv in pkvs:
+            self.session.add(PackagingVersion(
+                id=remap(pkv.id),
+                state_id=target_state_id,
+                item_id=remap(pkv.item_id),
+                version_code=pkv.version_code,
+                layers_per_pallet=pkv.layers_per_pallet,
+                cases_per_layer=pkv.cases_per_layer,
+                cases_per_pallet=pkv.cases_per_pallet,
+                case_length_m=pkv.case_length_m,
+                case_width_m=pkv.case_width_m,
+                case_height_m=pkv.case_height_m,
+                case_volume_m3=pkv.case_volume_m3,
+                robot_depalletizable=pkv.robot_depalletizable,
+                robot_palletizable=pkv.robot_palletizable,
+            ))
+
+        for lu in lus:
+            self.session.add(LoadingUnit(
+                id=remap(lu.id),
+                state_id=target_state_id,
+                lu_barcode=lu.lu_barcode,
+                loading_aid_id=remap(lu.loading_aid_id),
+                cubature_id=remap(lu.cubature_id),
+                current_area_type=lu.current_area_type,
+                current_station_id=remap(lu.current_station_id),
+                in_transit_tpo_id=remap(lu.in_transit_tpo_id),
+                is_homogeneous=lu.is_homogeneous,
+                is_robot_compatible=lu.is_robot_compatible,
+                current_load_volume_m3=lu.current_load_volume_m3,
+                current_total_volume_m3=lu.current_total_volume_m3,
+                allocated_to_order_id=remap(lu.allocated_to_order_id),
+            ))
+
+        for lui in lu_items:
+            self.session.add(LoadingUnitItem(
+                id=remap(lui.id),
+                state_id=target_state_id,
+                lu_id=remap(lui.lu_id),
+                item_id=remap(lui.item_id),
+                pkv_id=remap(lui.pkv_id),
+                case_quantity=lui.case_quantity,
+                layer_quantity=lui.layer_quantity,
+            ))
+
+        for rpo in rpos:
+            self.session.add(RepackingOrder(
+                id=remap(rpo.id),
+                state_id=target_state_id,
+                rpo_number=rpo.rpo_number,
+                item_id=remap(rpo.item_id),
+                pkv_id=remap(rpo.pkv_id),
+                source_lu_id=remap(rpo.source_lu_id),
+                target_station_id=remap(rpo.target_station_id),
+                target_loading_aid_id=remap(rpo.target_loading_aid_id),
+                target_cubature_id=remap(rpo.target_cubature_id),
+                layers_to_repack=rpo.layers_to_repack,
+                cases_to_yield=rpo.cases_to_yield,
+                layers_completed=rpo.layers_completed,
+                status=rpo.status,
+                planned_start_time=rpo.planned_start_time,
+                estimated_duration=rpo.estimated_duration,
+                planned_finish_time=rpo.planned_finish_time,
+                latest_finish_time=rpo.latest_finish_time,
+                actual_start_time=rpo.actual_start_time,
+                actual_finish_time=rpo.actual_finish_time,
+            ))
+
+        for pio in pios:
+            self.session.add(PickingOrder(
+                id=remap(pio.id),
+                state_id=target_state_id,
+                pio_number=pio.pio_number,
+                target_station_id=remap(pio.target_station_id),
+                outbound_lu_id=remap(pio.outbound_lu_id),
+                target_cubature_id=remap(pio.target_cubature_id),
+                status=pio.status,
+                total_cases_required=pio.total_cases_required,
+                total_cases_picked=pio.total_cases_picked,
+                planned_start_time=pio.planned_start_time,
+                estimated_duration=pio.estimated_duration,
+                planned_finish_time=pio.planned_finish_time,
+                latest_finish_time=pio.latest_finish_time,
+                actual_start_time=pio.actual_start_time,
+                actual_finish_time=pio.actual_finish_time,
+            ))
+
+        for pol in pio_lines:
+            self.session.add(PickingOrderLine(
+                id=remap(pol.id),
+                state_id=target_state_id,
+                pio_id=remap(pol.pio_id),
+                item_id=remap(pol.item_id),
+                pkv_id=remap(pol.pkv_id),
+                cases_required=pol.cases_required,
+                cases_allocated_in_reserve=pol.cases_allocated_in_reserve,
+                cases_picked=pol.cases_picked,
+                sequence_index=pol.sequence_index,
+            ))
+
+        for tpo in tpos:
+            self.session.add(TransportOrder(
+                id=remap(tpo.id),
+                state_id=target_state_id,
+                tpo_number=tpo.tpo_number,
+                lu_id=remap(tpo.lu_id),
+                related_rpo_id=remap(tpo.related_rpo_id),
+                related_pio_id=remap(tpo.related_pio_id),
+                source_zone=tpo.source_zone,
+                target_zone=tpo.target_zone,
+                priority=tpo.priority,
+                transit_duration_s=tpo.transit_duration_s,
+                status=tpo.status,
+                release_time=tpo.release_time,
+                start_time=tpo.start_time,
+                arrival_time=tpo.arrival_time,
+            ))
+
+        for ev in events:
+            if ev.event_type == "_CHECKPOINT_ID_MAP":
+                continue
+            self.session.add(SimulationEventRecord(
+                id=remap(ev.id),
+                state_id=target_state_id,
+                sequence_id=ev.sequence_id,
+                sim_time=ev.sim_time,
+                priority=ev.priority,
+                event_type=ev.event_type,
+                entity_id=remap(ev.entity_id),
+                payload_json=ev.payload_json,
+            ))
+
+        if is_checkpoint_snapshot:
+            self.session.add(SimulationEventRecord(
+                id=uuid4(),
+                state_id=target_state_id,
+                sequence_id=0,
+                sim_time=0.0,
+                priority=0,
+                event_type="_CHECKPOINT_ID_MAP",
+                payload_json=json.dumps(reverse_id_map),
+            ))
+
+        self.session.flush()
+        return id_map
+
+    def clone_state_as_checkpoint(
+        self,
+        source_state_id: UUID,
+        new_state_name: str,
+        is_checkpoint_snapshot: bool = True,
+    ) -> SimulationState:
+        """Clones source state and its child entities using Option A deterministic uuid5 remapping."""
+        source_state = self.get_by_id(source_state_id)
+        if not source_state:
+            raise ValueError(f"Source state {source_state_id} not found")
+
+        target_state = SimulationState(
+            profile_id=source_state.profile_id,
+            genesis_checkpoint_id=source_state.genesis_checkpoint_id,
+            state_name=new_state_name,
+            is_checkpoint_snapshot=is_checkpoint_snapshot,
+            sim_time=source_state.sim_time,
+            speed_multiplier=source_state.speed_multiplier,
+            status=source_state.status,
+            hours_of_supply=source_state.hours_of_supply,
+            master_seed=source_state.master_seed,
+            rng_state_json=source_state.rng_state_json,
+            next_entity_seq=source_state.next_entity_seq,
+            next_event_seq=source_state.next_event_seq,
+            state_digest=source_state.state_digest,
+        )
+        self.session.add(target_state)
+        self.session.flush()
+
+        self._copy_child_entities(
+            source_state_id=source_state.id,
+            target_state_id=target_state.id,
+            target_id_override_map={},
+            is_checkpoint_snapshot=is_checkpoint_snapshot,
+        )
+        return target_state
+
+    def create_checkpoint(
+        self,
+        active_state_id: UUID,
+        checkpoint_name: str,
+        checkpoint_type: CheckpointType,
+    ) -> SimulationCheckpoint:
+        """Creates an immutable snapshot checkpoint and records SimulationCheckpoint."""
+        active_state = self.get_by_id(active_state_id)
+        if not active_state:
+            raise ValueError(f"Active state {active_state_id} not found")
+
+        digest = self.compute_state_digest(active_state_id)
+        active_state.state_digest = digest
+
+        snapshot = self.clone_state_as_checkpoint(
+            active_state_id,
+            f"{checkpoint_name}_snapshot",
+            is_checkpoint_snapshot=True,
+        )
+        snapshot.state_digest = digest
+        self.session.flush()
+
+        checkpoint = SimulationCheckpoint(
+            active_state_id=active_state_id,
+            snapshot_state_id=snapshot.id,
+            checkpoint_name=checkpoint_name,
+            checkpoint_type=checkpoint_type,
+            sim_time=active_state.sim_time,
+            event_seq_at_snapshot=active_state.next_event_seq,
+            state_digest=digest,
+        )
+        self.session.add(checkpoint)
+        self.session.flush()
+
+        if checkpoint_type == CheckpointType.GENESIS:
+            active_state.genesis_checkpoint_id = checkpoint.id
+            self.session.flush()
+
+        return checkpoint
+
+    def restore_checkpoint_into_active(
+        self,
+        active_state_id: UUID,
+        checkpoint_id: UUID,
+        prune_future_checkpoints: bool = True,
+    ) -> SimulationState:
+        """Atomically restores checkpoint snapshot into active_state_id preserving original active entity UUIDs."""
+        checkpoint = self.get_checkpoint(checkpoint_id)
+        if not checkpoint:
+            raise ValueError(f"Checkpoint {checkpoint_id} not found")
+
+        active_state = self.get_by_id(active_state_id)
+        if not active_state:
+            raise ValueError(f"Active state {active_state_id} not found")
+
+        snapshot_state = self.get_by_id(checkpoint.snapshot_state_id)
+        if not snapshot_state:
+            raise ValueError(f"Snapshot state {checkpoint.snapshot_state_id} not found")
+
+        # 1. Delete all existing child rows belonging to active_state_id in reverse foreign key order
+        self.session.exec(delete(SimulationEventRecord).where(SimulationEventRecord.state_id == active_state_id))
+        self.session.exec(delete(TransportOrder).where(TransportOrder.state_id == active_state_id))
+        self.session.exec(delete(PickingOrderLine).where(PickingOrderLine.state_id == active_state_id))
+        self.session.exec(delete(PickingOrder).where(PickingOrder.state_id == active_state_id))
+        self.session.exec(delete(RepackingOrder).where(RepackingOrder.state_id == active_state_id))
+        self.session.exec(delete(LoadingUnitItem).where(LoadingUnitItem.state_id == active_state_id))
+        self.session.exec(delete(LoadingUnit).where(LoadingUnit.state_id == active_state_id))
+        self.session.exec(delete(PackagingVersion).where(PackagingVersion.state_id == active_state_id))
+        self.session.exec(delete(Item).where(Item.state_id == active_state_id))
+        self.session.exec(delete(LoadingUnitCubature).where(LoadingUnitCubature.state_id == active_state_id))
+        self.session.exec(delete(LoadingAid).where(LoadingAid.state_id == active_state_id))
+        self.session.exec(delete(RepackingStation).where(RepackingStation.state_id == active_state_id))
+        self.session.exec(delete(StorageArea).where(StorageArea.state_id == active_state_id))
+        self.session.flush()
+
+        # 2. Retrieve reverse entity mapping if saved
+        map_event = self.session.exec(
+            select(SimulationEventRecord)
+            .where(
+                SimulationEventRecord.state_id == checkpoint.snapshot_state_id,
+                SimulationEventRecord.event_type == "_CHECKPOINT_ID_MAP",
+            )
+        ).first()
+        target_id_override_map = json.loads(map_event.payload_json) if map_event else {}
+
+        # 3. Copy snapshot child rows into active state
+        self._copy_child_entities(
+            source_state_id=checkpoint.snapshot_state_id,
+            target_state_id=active_state_id,
+            target_id_override_map=target_id_override_map,
+            is_checkpoint_snapshot=False,
+        )
+
+        # 4. Restore scalars
+        active_state.sim_time = snapshot_state.sim_time
+        active_state.speed_multiplier = snapshot_state.speed_multiplier
+        active_state.hours_of_supply = snapshot_state.hours_of_supply
+        active_state.master_seed = snapshot_state.master_seed
+        active_state.rng_state_json = snapshot_state.rng_state_json
+        active_state.next_entity_seq = snapshot_state.next_entity_seq
+        active_state.next_event_seq = snapshot_state.next_event_seq
+        active_state.state_digest = snapshot_state.state_digest
+        active_state.status = SimulationRunStatus.PAUSED
+        self.session.flush()
+
+        # 5. Prune future checkpoints if requested
+        if prune_future_checkpoints:
+            future_ckpts = list(
+                self.session.exec(
+                    select(SimulationCheckpoint)
+                    .where(
+                        SimulationCheckpoint.active_state_id == active_state_id,
+                        SimulationCheckpoint.sim_time > checkpoint.sim_time,
+                        SimulationCheckpoint.checkpoint_type != CheckpointType.GENESIS,
+                    )
+                ).all()
+            )
+            for fc in future_ckpts:
+                snap_id = fc.snapshot_state_id
+                self.session.delete(fc)
+                self.session.flush()
+                snap_state = self.get_by_id(snap_id)
+                if snap_state:
+                    self.session.delete(snap_state)
+                    self.session.flush()
+
+        return active_state
+
+    def find_nearest_checkpoint_before(
+        self,
+        active_state_id: UUID,
+        target_sim_time: float,
+    ) -> Optional[SimulationCheckpoint]:
+        """Finds latest checkpoint at or before target_sim_time."""
+        stmt = (
+            select(SimulationCheckpoint)
+            .where(
+                SimulationCheckpoint.active_state_id == active_state_id,
+                SimulationCheckpoint.sim_time <= target_sim_time,
+            )
+            .order_by(
+                SimulationCheckpoint.sim_time.desc(),
+                SimulationCheckpoint.created_at.desc(),
+            )
+        )
+        return self.session.exec(stmt).first()
+
+    def reset_to_genesis(self, active_state_id: UUID) -> SimulationState:
+        """Restores state to genesis checkpoint (t=0.0) and prunes all post-genesis checkpoints."""
+        active_state = self.get_by_id(active_state_id)
+        if not active_state:
+            raise ValueError(f"Active state {active_state_id} not found")
+        if not active_state.genesis_checkpoint_id:
+            raise ValueError(f"Active state {active_state_id} has no genesis checkpoint registered")
+
+        return self.restore_checkpoint_into_active(
+            active_state_id=active_state_id,
+            checkpoint_id=active_state.genesis_checkpoint_id,
+            prune_future_checkpoints=True,
+        )
+
+    def compute_state_digest(self, state_id: UUID) -> str:
+        """Computes deterministic canonical SHA-256 digest of simulation state without PK UUIDs or state_id."""
+        self.session.flush()
+        state = self.get_by_id(state_id)
+        if not state:
+            raise ValueError(f"State {state_id} not found")
+
+        storage_areas = list(self.session.exec(select(StorageArea).where(StorageArea.state_id == state_id)).all())
+        stations = list(self.session.exec(select(RepackingStation).where(RepackingStation.state_id == state_id)).all())
+        loading_aids = list(self.session.exec(select(LoadingAid).where(LoadingAid.state_id == state_id)).all())
+        cubatures = list(self.session.exec(select(LoadingUnitCubature).where(LoadingUnitCubature.state_id == state_id)).all())
+        items = list(self.session.exec(select(Item).where(Item.state_id == state_id)).all())
+        pkvs = list(self.session.exec(select(PackagingVersion).where(PackagingVersion.state_id == state_id)).all())
+        lus = list(self.session.exec(select(LoadingUnit).where(LoadingUnit.state_id == state_id)).all())
+        lu_items = list(self.session.exec(select(LoadingUnitItem).where(LoadingUnitItem.state_id == state_id)).all())
+        rpos = list(self.session.exec(select(RepackingOrder).where(RepackingOrder.state_id == state_id)).all())
+        pios = list(self.session.exec(select(PickingOrder).where(PickingOrder.state_id == state_id)).all())
+        pio_lines = list(self.session.exec(select(PickingOrderLine).where(PickingOrderLine.state_id == state_id)).all())
+        tpos = list(self.session.exec(select(TransportOrder).where(TransportOrder.state_id == state_id)).all())
+        events = list(
+            self.session.exec(
+                select(SimulationEventRecord)
+                .where(
+                    SimulationEventRecord.state_id == state_id,
+                    SimulationEventRecord.event_type != "_CHECKPOINT_ID_MAP",
+                )
+            ).all()
+        )
+
+        aid_map = {la.id: la.code for la in loading_aids}
+        cub_map = {cub.id: cub.name for cub in cubatures}
+        item_map = {it.id: it.item_number for it in items}
+        pkv_map = {pkv.id: pkv.version_code for pkv in pkvs}
+        station_map = {st.id: st.station_code for st in stations}
+        lu_map = {lu.id: lu.lu_barcode for lu in lus}
+        rpo_map = {rpo.id: rpo.rpo_number for rpo in rpos}
+        pio_map = {pio.id: pio.pio_number for pio in pios}
+        tpo_map = {tpo.id: tpo.tpo_number for tpo in tpos}
+        order_map = {**rpo_map, **pio_map}
+        entity_natural_map = {
+            **aid_map,
+            **cub_map,
+            **item_map,
+            **pkv_map,
+            **station_map,
+            **lu_map,
+            **rpo_map,
+            **pio_map,
+            **tpo_map,
+        }
+
+        sa_list = []
+        for sa in storage_areas:
+            sa_list.append({
+                "area_type": sa.area_type.value if hasattr(sa.area_type, "value") else str(sa.area_type),
+                "name": sa.name,
+                "max_capacity_units": sa.max_capacity_units,
+                "current_units_count": sa.current_units_count,
+                "reserved_inbound_count": sa.reserved_inbound_count,
+            })
+        sa_list.sort(key=lambda x: (x["area_type"], x["name"]))
+
+        st_list = []
+        for st in stations:
+            st_list.append({
+                "station_code": st.station_code,
+                "station_type": st.station_type.value if hasattr(st.station_type, "value") else str(st.station_type),
+                "operator_type": st.operator_type.value if hasattr(st.operator_type, "value") else str(st.operator_type),
+                "processing_time_per_unit_s": round(st.processing_time_per_unit_s, 6),
+                "is_busy": st.is_busy,
+                "active_order_number": order_map.get(st.active_order_id),
+                "available_at_sim_time": round(st.available_at_sim_time, 6),
+            })
+        st_list.sort(key=lambda x: x["station_code"])
+
+        aid_list = []
+        for la in loading_aids:
+            aid_list.append({
+                "code": la.code,
+                "aid_type": la.aid_type.value if hasattr(la.aid_type, "value") else str(la.aid_type),
+                "tare_weight_kg": round(la.tare_weight_kg, 6),
+                "own_volume_m3": round(la.own_volume_m3, 6),
+            })
+        aid_list.sort(key=lambda x: x["code"])
+
+        cub_list = []
+        for cub in cubatures:
+            cub_list.append({
+                "name": cub.name,
+                "loading_aid_code": aid_map.get(cub.loading_aid_id),
+                "max_base_area_m2": round(cub.max_base_area_m2, 6),
+                "max_height_m": round(cub.max_height_m, 6),
+                "max_total_volume_m3": round(cub.max_total_volume_m3, 6),
+                "max_load_volume_m3": round(cub.max_load_volume_m3, 6),
+                "max_weight_kg": round(cub.max_weight_kg, 6),
+            })
+        cub_list.sort(key=lambda x: x["name"])
+
+        item_list = []
+        for it in items:
+            item_list.append({
+                "item_number": it.item_number,
+                "name": it.name,
+                "description": it.description,
+                "weight_kg_per_case": round(it.weight_kg_per_case, 6),
+                "abc_class": it.abc_class,
+                "default_pkv_code": pkv_map.get(it.default_pkv_id),
+            })
+        item_list.sort(key=lambda x: x["item_number"])
+
+        pkv_list = []
+        for pkv in pkvs:
+            pkv_list.append({
+                "item_number": item_map.get(pkv.item_id),
+                "version_code": pkv.version_code,
+                "layers_per_pallet": pkv.layers_per_pallet,
+                "cases_per_layer": pkv.cases_per_layer,
+                "cases_per_pallet": pkv.cases_per_pallet,
+                "case_length_m": round(pkv.case_length_m, 6),
+                "case_width_m": round(pkv.case_width_m, 6),
+                "case_height_m": round(pkv.case_height_m, 6),
+                "case_volume_m3": round(pkv.case_volume_m3, 6),
+                "robot_depalletizable": pkv.robot_depalletizable,
+                "robot_palletizable": pkv.robot_palletizable,
+            })
+        pkv_list.sort(key=lambda x: (x["item_number"] or "", x["version_code"]))
+
+        lu_list = []
+        for lu in lus:
+            current_area_str = (
+                lu.current_area_type.value
+                if hasattr(lu.current_area_type, "value")
+                else (str(lu.current_area_type) if lu.current_area_type else None)
+            )
+            lu_list.append({
+                "lu_barcode": lu.lu_barcode,
+                "loading_aid_code": aid_map.get(lu.loading_aid_id),
+                "cubature_name": cub_map.get(lu.cubature_id),
+                "current_area_type": current_area_str,
+                "current_station_code": station_map.get(lu.current_station_id),
+                "in_transit_tpo_number": tpo_map.get(lu.in_transit_tpo_id),
+                "is_homogeneous": lu.is_homogeneous,
+                "is_robot_compatible": lu.is_robot_compatible,
+                "current_load_volume_m3": round(lu.current_load_volume_m3, 6),
+                "current_total_volume_m3": round(lu.current_total_volume_m3, 6),
+                "allocated_to_order_number": order_map.get(lu.allocated_to_order_id),
+            })
+        lu_list.sort(key=lambda x: x["lu_barcode"])
+
+        lui_list = []
+        for lui in lu_items:
+            lui_list.append({
+                "lu_barcode": lu_map.get(lui.lu_id),
+                "item_number": item_map.get(lui.item_id),
+                "pkv_version_code": pkv_map.get(lui.pkv_id),
+                "case_quantity": lui.case_quantity,
+                "layer_quantity": round(lui.layer_quantity, 6),
+            })
+        lui_list.sort(key=lambda x: (x["lu_barcode"] or "", x["item_number"] or "", x["pkv_version_code"] or ""))
+
+        rpo_list = []
+        for rpo in rpos:
+            rpo_list.append({
+                "rpo_number": rpo.rpo_number,
+                "item_number": item_map.get(rpo.item_id),
+                "pkv_version_code": pkv_map.get(rpo.pkv_id),
+                "source_lu_barcode": lu_map.get(rpo.source_lu_id),
+                "target_station_code": station_map.get(rpo.target_station_id),
+                "target_loading_aid_code": aid_map.get(rpo.target_loading_aid_id),
+                "target_cubature_name": cub_map.get(rpo.target_cubature_id),
+                "layers_to_repack": rpo.layers_to_repack,
+                "cases_to_yield": rpo.cases_to_yield,
+                "layers_completed": rpo.layers_completed,
+                "status": rpo.status.value if hasattr(rpo.status, "value") else str(rpo.status),
+                "planned_start_time": round(rpo.planned_start_time, 6),
+                "estimated_duration": round(rpo.estimated_duration, 6),
+                "planned_finish_time": round(rpo.planned_finish_time, 6),
+                "latest_finish_time": round(rpo.latest_finish_time, 6),
+                "actual_start_time": round(rpo.actual_start_time, 6) if rpo.actual_start_time is not None else None,
+                "actual_finish_time": round(rpo.actual_finish_time, 6) if rpo.actual_finish_time is not None else None,
+            })
+        rpo_list.sort(key=lambda x: x["rpo_number"])
+
+        pio_list = []
+        for pio in pios:
+            pio_list.append({
+                "pio_number": pio.pio_number,
+                "target_station_code": station_map.get(pio.target_station_id),
+                "outbound_lu_barcode": lu_map.get(pio.outbound_lu_id),
+                "target_cubature_name": cub_map.get(pio.target_cubature_id),
+                "status": pio.status.value if hasattr(pio.status, "value") else str(pio.status),
+                "total_cases_required": pio.total_cases_required,
+                "total_cases_picked": pio.total_cases_picked,
+                "planned_start_time": round(pio.planned_start_time, 6),
+                "estimated_duration": round(pio.estimated_duration, 6),
+                "planned_finish_time": round(pio.planned_finish_time, 6),
+                "latest_finish_time": round(pio.latest_finish_time, 6),
+                "actual_start_time": round(pio.actual_start_time, 6) if pio.actual_start_time is not None else None,
+                "actual_finish_time": round(pio.actual_finish_time, 6) if pio.actual_finish_time is not None else None,
+            })
+        pio_list.sort(key=lambda x: x["pio_number"])
+
+        pol_list = []
+        for pol in pio_lines:
+            pol_list.append({
+                "pio_number": pio_map.get(pol.pio_id),
+                "item_number": item_map.get(pol.item_id),
+                "pkv_version_code": pkv_map.get(pol.pkv_id),
+                "cases_required": pol.cases_required,
+                "cases_allocated_in_reserve": pol.cases_allocated_in_reserve,
+                "cases_picked": pol.cases_picked,
+                "sequence_index": pol.sequence_index,
+            })
+        pol_list.sort(key=lambda x: (x["pio_number"] or "", x["sequence_index"]))
+
+        tpo_list = []
+        for tpo in tpos:
+            tpo_list.append({
+                "tpo_number": tpo.tpo_number,
+                "lu_barcode": lu_map.get(tpo.lu_id),
+                "related_rpo_number": rpo_map.get(tpo.related_rpo_id),
+                "related_pio_number": pio_map.get(tpo.related_pio_id),
+                "source_zone": tpo.source_zone,
+                "target_zone": tpo.target_zone,
+                "priority": tpo.priority,
+                "transit_duration_s": round(tpo.transit_duration_s, 6),
+                "status": tpo.status.value if hasattr(tpo.status, "value") else str(tpo.status),
+                "release_time": round(tpo.release_time, 6),
+                "start_time": round(tpo.start_time, 6) if tpo.start_time is not None else None,
+                "arrival_time": round(tpo.arrival_time, 6) if tpo.arrival_time is not None else None,
+            })
+        tpo_list.sort(key=lambda x: x["tpo_number"])
+
+        ev_list = []
+        for ev in events:
+            ev_list.append({
+                "sequence_id": ev.sequence_id,
+                "sim_time": round(ev.sim_time, 6),
+                "priority": ev.priority,
+                "event_type": ev.event_type,
+                "entity_natural_id": entity_natural_map.get(ev.entity_id),
+                "payload_json": ev.payload_json,
+            })
+        ev_list.sort(key=lambda x: (x["sim_time"], x["priority"], x["sequence_id"]))
+
+        canonical_obj = {
+            "sim_time": round(state.sim_time, 6),
+            "speed_multiplier": round(state.speed_multiplier, 6),
+            "status": state.status.value if hasattr(state.status, "value") else str(state.status),
+            "hours_of_supply": round(state.hours_of_supply, 6),
+            "master_seed": state.master_seed,
+            "rng_state_json": state.rng_state_json,
+            "next_entity_seq": state.next_entity_seq,
+            "next_event_seq": state.next_event_seq,
+            "storage_areas": sa_list,
+            "repacking_stations": st_list,
+            "loading_aids": aid_list,
+            "cubatures": cub_list,
+            "items": item_list,
+            "packaging_versions": pkv_list,
+            "loading_units": lu_list,
+            "loading_unit_items": lui_list,
+            "repacking_orders": rpo_list,
+            "picking_orders": pio_list,
+            "picking_order_lines": pol_list,
+            "transport_orders": tpo_list,
+            "simulation_events": ev_list,
+        }
+        canonical_json = json.dumps(canonical_obj, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
 
 
 class InventoryRepository:
