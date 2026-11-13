@@ -25,6 +25,14 @@ class InvalidPickingReserveTrayError(DomainError):
     """Raised when a loading unit does not meet the picking reserve tray constraints."""
 
 
+class UnknownPIOStrategyError(DomainError):
+    """Raised when an unknown PIO generation strategy name is requested."""
+
+
+class IncompatibleCubatureError(DomainError):
+    """Raised when an item's packaging version cannot fit into the target outbound cubature."""
+
+
 # =====================================================================
 # Enumerations
 # =====================================================================
@@ -371,6 +379,15 @@ class PickingOrderLine(SQLModel, table=True):
     sequence_index: int = Field(default=0, ge=0)
 
     order: Optional[PickingOrder] = Relationship(back_populates="lines")
+
+    @property
+    def line_sequence(self) -> int:
+        """1-based line sequence index for human/WMS reading."""
+        return self.sequence_index + 1
+
+    @line_sequence.setter
+    def line_sequence(self, value: int) -> None:
+        self.sequence_index = max(0, value - 1)
 
 
 class TransportOrder(SQLModel, table=True):
