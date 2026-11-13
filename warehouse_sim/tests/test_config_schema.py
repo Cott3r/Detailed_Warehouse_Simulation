@@ -199,3 +199,30 @@ def test_zero_workers_with_non_robot_depalletizable_pkv_raises():
 def test_load_warehouse_config_missing_file():
     with pytest.raises(FileNotFoundError):
         load_warehouse_config("non_existent_file.yaml")
+
+
+def test_reference_profiles_default_warehouse():
+    cfg = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    assert cfg.profile_name == "default_warehouse"
+    assert cfg.clock.initial_speed_multiplier == 1.0
+    assert cfg.storage.picking_reserve_max_trays == 500
+    assert cfg.stations.repacking_robot.count == 2
+    assert cfg.stations.repacking_worker.count == 1
+    assert cfg.stations.picking_robot.count == 2
+    assert len(cfg.items) == 8
+    # Verify initial reserve sum <= max trays
+    assert sum(item.initial_picking_reserve_cases for item in cfg.items) <= cfg.storage.picking_reserve_max_trays
+
+
+def test_reference_profiles_high_throughput_warehouse():
+    cfg = load_warehouse_config("warehouse_sim/config/high_throughput_warehouse.yaml")
+    assert cfg.profile_name == "high_throughput_warehouse"
+    assert cfg.clock.initial_speed_multiplier == 100.0
+    assert cfg.storage.picking_reserve_max_trays == 5000
+    assert cfg.stations.repacking_robot.count == 8
+    assert cfg.stations.repacking_worker.count == 3
+    assert cfg.stations.picking_robot.count == 10
+    assert len(cfg.items) == 18
+    # Verify initial reserve sum <= max trays
+    assert sum(item.initial_picking_reserve_cases for item in cfg.items) <= cfg.storage.picking_reserve_max_trays
+

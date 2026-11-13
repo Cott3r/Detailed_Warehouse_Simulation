@@ -1,0 +1,214 @@
+profile_name: default_warehouse
+description: Baseline warehouse configuration profile with 8 realistic SKUs
+
+clock:
+  initial_speed_multiplier: 1.0
+  scheduler_tick_interval_sim_s: 5.0
+  max_batch_window_wall_ms: 50.0
+  checkpoint_interval_sim_s: 300.0
+  max_retained_auto_checkpoints: 64
+
+storage:
+  picking_reserve_max_trays: 500
+  high_bay_infinite: true
+  shipping_buffer_infinite: true
+  target_hours_of_supply: 2.0
+
+stations:
+  repacking_robot:
+    count: 2
+    operator_type: ROBOT
+    time_per_layer_s: 25.0
+  repacking_worker:
+    count: 1
+    operator_type: WORKER
+    time_per_layer_s: 45.0
+  picking_robot:
+    count: 2
+    operator_type: ROBOT
+    time_per_case_s: 8.0
+  global_robot_compatibility_rate: 0.80
+
+transport:
+  high_bay_to_repacking_s: 60.0
+  repacking_to_high_bay_s: 60.0
+  repacking_to_picking_reserve_s: 30.0
+  picking_reserve_to_picking_s: 20.0
+  picking_to_shipping_buffer_s: 45.0
+
+loading_aids:
+  - code: PALLET-EURO
+    aid_type: PALLET
+    tare_weight_kg: 25.0
+    own_volume_m3: 0.045
+  - code: TRAY-STD
+    aid_type: TRAY
+    tare_weight_kg: 2.0
+    own_volume_m3: 0.008
+
+cubatures:
+  - name: CUB-EURO-PALLET-STD
+    loading_aid_code: PALLET-EURO
+    max_base_area_m2: 0.96
+    max_height_m: 1.8
+    max_total_volume_m3: 1.8
+    max_load_volume_m3: 1.75
+    max_weight_kg: 1000.0
+  - name: CUB-TRAY-STD
+    loading_aid_code: TRAY-STD
+    max_base_area_m2: 0.24
+    max_height_m: 0.35
+    max_total_volume_m3: 0.08
+    max_load_volume_m3: 0.07
+    max_weight_kg: 35.0
+
+items:
+  - item_number: SKU-1001
+    name: Premium Olive Oil 1L (12pk)
+    weight_kg_per_case: 12.5
+    abc_class: A
+    initial_high_bay_pallets: 25
+    initial_picking_reserve_cases: 20
+    default_pkv_code: PKV-1001-A
+    packaging_versions:
+      - version_code: PKV-1001-A
+        layers_per_pallet: 5
+        cases_per_layer: 8
+        case_length_m: 0.38
+        case_width_m: 0.28
+        case_height_m: 0.26
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-1002
+    name: Organic Pasta Sauce 500ml (6pk)
+    weight_kg_per_case: 4.8
+    abc_class: A
+    initial_high_bay_pallets: 30
+    initial_picking_reserve_cases: 30
+    default_pkv_code: PKV-1002-A
+    packaging_versions:
+      - version_code: PKV-1002-A
+        layers_per_pallet: 6
+        cases_per_layer: 8
+        case_length_m: 0.30
+        case_width_m: 0.20
+        case_height_m: 0.18
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-1003
+    name: Basmati Rice 5kg (4pk)
+    weight_kg_per_case: 20.5
+    abc_class: A
+    initial_high_bay_pallets: 20
+    initial_picking_reserve_cases: 15
+    default_pkv_code: PKV-1003-A
+    packaging_versions:
+      - version_code: PKV-1003-A
+        layers_per_pallet: 4
+        cases_per_layer: 6
+        case_length_m: 0.40
+        case_width_m: 0.30
+        case_height_m: 0.25
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-2001
+    name: Mineral Water Sparkling 0.5L (24pk)
+    weight_kg_per_case: 13.2
+    abc_class: B
+    initial_high_bay_pallets: 18
+    initial_picking_reserve_cases: 25
+    default_pkv_code: PKV-2001-A
+    packaging_versions:
+      - version_code: PKV-2001-A
+        layers_per_pallet: 5
+        cases_per_layer: 6
+        case_length_m: 0.39
+        case_width_m: 0.26
+        case_height_m: 0.24
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-2002
+    name: Whole Grain Cereal 375g (14pk)
+    weight_kg_per_case: 6.2
+    abc_class: B
+    initial_high_bay_pallets: 15
+    initial_picking_reserve_cases: 20
+    default_pkv_code: PKV-2002-A
+    packaging_versions:
+      - version_code: PKV-2002-A
+        layers_per_pallet: 4
+        cases_per_layer: 6
+        case_length_m: 0.42
+        case_width_m: 0.29
+        case_height_m: 0.32
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-2003
+    name: Artisan Coffee Beans 1kg (6pk)
+    weight_kg_per_case: 6.8
+    abc_class: B
+    initial_high_bay_pallets: 12
+    initial_picking_reserve_cases: 15
+    default_pkv_code: PKV-2003-A
+    packaging_versions:
+      - version_code: PKV-2003-A
+        layers_per_pallet: 5
+        cases_per_layer: 8
+        case_length_m: 0.32
+        case_width_m: 0.22
+        case_height_m: 0.22
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-3001
+    name: Specialty Balsamic Glaze 250ml (12pk)
+    weight_kg_per_case: 4.2
+    abc_class: C
+    initial_high_bay_pallets: 10
+    initial_picking_reserve_cases: 10
+    default_pkv_code: PKV-3001-A
+    packaging_versions:
+      - version_code: PKV-3001-A
+        layers_per_pallet: 6
+        cases_per_layer: 8
+        case_length_m: 0.28
+        case_width_m: 0.20
+        case_height_m: 0.16
+        robot_depalletizable: null
+        robot_palletizable: true
+
+  - item_number: SKU-3002
+    name: Herbal Infusion Tea Boxes (24pk)
+    weight_kg_per_case: 2.4
+    abc_class: C
+    initial_high_bay_pallets: 10
+    initial_picking_reserve_cases: 10
+    default_pkv_code: PKV-3002-A
+    packaging_versions:
+      - version_code: PKV-3002-A
+        layers_per_pallet: 5
+        cases_per_layer: 8
+        case_length_m: 0.30
+        case_width_m: 0.25
+        case_height_m: 0.20
+        robot_depalletizable: false
+        robot_palletizable: true
+
+pio_generator:
+  strategy_name: statistical_multi_sku
+  random_seed: 42
+  avg_items_needed_per_order: 4.0
+  sku_count_distribution: POISSON
+  avg_cases_per_item: 3.0
+  cases_per_item_distribution: POISSON
+  simultaneous_items_picked: 2
+  order_arrival_interval_s: 180.0
+  planned_start_lead_time_s: 600.0
+  staging_slack_time_s: 1800.0
+  target_outbound_cubature: CUB-EURO-PALLET-STD
+  custom_options: {}
