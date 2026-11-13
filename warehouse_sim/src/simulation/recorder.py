@@ -1048,7 +1048,7 @@ class MovementRecorder:
                 active_order_number = pio.pio_number
                 lines = uow.orders.get_picking_order_lines(pio.id)
                 progress_completed = sum(line.cases_picked for line in lines)
-                progress_total = max(1, sum(line.cases_needed for line in lines))
+                progress_total = max(1, sum(line.cases_required for line in lines))
                 progress_pct = min(100.0, max(0.0, round(100.0 * progress_completed / progress_total, 2)))
                 planned_start = pio.planned_start_time
                 latest_finish = pio.latest_finish_time
