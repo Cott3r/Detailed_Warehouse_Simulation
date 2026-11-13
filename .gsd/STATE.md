@@ -1,20 +1,21 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-13 16:09
+> **Last Updated**: 2026-11-13 17:13
 > **Milestone**: v1.0
 
 ## Current Position
-- **Phase**: Phase 3 — Simulation Clock, Scheduler & Engine (Planned, ready for `/execute 3`)
-- **Task**: Planning complete (4 plans across 4 waves, 8 tasks total; plan-checker PASS)
-- **Status**: Ready for execution
+- **Phase**: Phase 3 — Simulation Clock, Scheduler & Engine (completed)
+- **Task**: All tasks complete (4 plans, 8 tasks executed)
+- **Status**: Verified
 
 ## Last Session Summary
 - Phase 1 planned, executed, and verified across 3 waves (`11/11` must-haves verified in `.gsd/phases/1/VERIFICATION.md`).
-- Phase 2 executed cleanly across 2 waves (`01-PLAN.md`, `02-PLAN.md`; 6 tasks total) and verified (`11/11` must-haves PASS in `.gsd/phases/2/VERIFICATION.md`).
+- Phase 2 executed cleanly across 2 waves (`11/11` must-haves PASS in `.gsd/phases/2/VERIFICATION.md`).
+- Phase 3 executed cleanly across 4 waves (`01-PLAN.md`..`04-PLAN.md`; 8 tasks total) and verified (`27/27` must-haves PASS in `.gsd/phases/3/VERIFICATION.md`).
 
 ## In-Progress Work
-- Files completed in Phase 2: `warehouse_sim/src/models.py`, `warehouse_sim/src/generators/pio_generator.py`, `warehouse_sim/tests/test_pio_generator.py`
-- Tests status: Verified by `gsd-verifier` (`11/11` must-haves passing)
+- Files completed in Phase 3: `warehouse_sim/src/simulation/clock.py`, `warehouse_sim/src/simulation/bootstrap.py`, `warehouse_sim/src/simulation/scheduler.py`, `warehouse_sim/src/simulation/engine.py`, `warehouse_sim/src/models.py`, `warehouse_sim/src/database.py`, `warehouse_sim/tests/test_clock_bootstrap.py`, `warehouse_sim/tests/test_scheduler.py`, `warehouse_sim/tests/test_engine_material_flow.py`, `warehouse_sim/tests/test_engine_rewind_determinism.py`
+- Tests status: Verified by `gsd-verifier` (`27/27` must-haves passing)
 
 ## Blockers
 - None
@@ -32,11 +33,11 @@
 
 ### Files of Interest
 - `.gsd/SPEC.md`: Finalized v1.0 specification
-- `.gsd/ROADMAP.md`: 4-phase roadmap (Phases 1 & 2 complete, Phase 3 next)
+- `.gsd/ROADMAP.md`: 4-phase roadmap (Phases 1, 2 & 3 complete, Phase 4 next)
 - `.gsd/DECISIONS.md`: ADRs + Phase 1, 2 & 3 decisions
-- `.gsd/phases/3/RESEARCH.md`, `.gsd/phases/3/01-PLAN.md`..`04-PLAN.md`: Phase 3 research & execution plans
-- `Documentation/04_Simulation_Clock_and_Engine.md`: Phase 3 technical spec
+- `.gsd/phases/3/RESEARCH.md`, `.gsd/phases/3/01-PLAN.md`..`04-PLAN.md`, `.gsd/phases/3/VERIFICATION.md`: Phase 3 execution & verification
+- `Documentation/05_Service_Layer_and_CLI.md`: Phase 4 technical spec
 
 ## Next Steps
-1. Run `/execute 3` to execute Phase 3 plans (`01-PLAN.md`..`04-PLAN.md` across 4 waves).
-2. Run `/verify 3` to verify Phase 3 against `REQ-06`, `REQ-07`, `REQ-08`.
+1. Proceed to Phase 4 (`Service Facade, CLI & End-to-End Verification`) via `/discuss-phase 4` or `/plan 4`.
+2. Run `/execute 4` and `/verify 4` to complete v1.0 milestone.

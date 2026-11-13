@@ -1,13 +1,13 @@
 # ROADMAP.md
 
-> **Current Phase**: Phase 3 — Simulation Clock, Scheduler & Engine
+> **Current Phase**: Phase 4 — Service Facade, CLI & End-to-End Verification
 > **Milestone**: v1.0
 
 ## Must-Haves (from SPEC)
 - [x] `warehouse_sim/` package layout with Python 3.13 `.venv` and `pytest`
 - [x] Validated YAML profiles (`default_warehouse.yaml`, `high_throughput_warehouse.yaml`) and SQLite multi-state persistence (`warehouse_sim/data/warehouse_sim.db`)
 - [x] Deterministic `PickingOrderGenerator` with `PCG64` + `uuid5` + `PIOStrategyRegistry`
-- [ ] Continuous-time `SimulationClock` (`1x`–`10,000x`), `SCPScheduler`, and `SCPEngine` with bit-for-bit determinism, `rewind_to_time`, and `restart_from_genesis`
+- [x] Continuous-time `SimulationClock` (`1x`–`10,000x`), `SCPScheduler`, and `SCPEngine` with bit-for-bit determinism, `rewind_to_time`, and `restart_from_genesis`
 - [ ] Thread-safe `SimulationManager` and `main.py` CLI (`--demo-multi-state`)
 
 ## Phases
@@ -23,7 +23,7 @@
 **Requirements**: REQ-04, REQ-05
 
 ### Phase 3: Simulation Clock, Scheduler & Engine
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 **Objective**: Implement `simulation/clock.py`, `simulation/scheduler.py`, and `simulation/engine.py` supporting `1x`–`10,000x` batched execution, `ROBOT` station preference, layer-quantized `RPO`s, finite `PICKING_RESERVE` capacity & EDD deadlock prevention, `Hours of Supply`, `HIGH_BAY_STOCKOUT` -> `BLOCKED`, `rewind_to_time()`, and `restart_from_genesis()`.
 **Requirements**: REQ-06, REQ-07, REQ-08
 
