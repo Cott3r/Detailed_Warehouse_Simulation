@@ -208,6 +208,14 @@ class SCPEngine:
                             entity_id=tpo.id,
                         )
                     )
+                    lu = uow.session.get(LoadingUnit, tpo.lu_id)
+                    if lu:
+                        cid = self.recorder.resolve_corridor_id(tpo.source_zone, tpo.target_zone)
+                        self.recorder.record_lu_transit_start(
+                            uow, lu, tpo, cid, event.sim_time, arrival_time
+                        )
+
+        self.recorder.record_telemetry_sample(uow, state, event.sim_time)
 
         next_tick = round(event.sim_time + self.config.clock.scheduler_tick_interval_sim_s, 6)
         seq = uow.states.next_event_sequence_id(state)
@@ -294,6 +302,11 @@ class SCPEngine:
                     )
                 )
 
+            if pallet:
+                self.recorder.record_lu_station_enter(
+                    uow, pallet, station, rpo.rpo_number if rpo else tpo.tpo_number, event.sim_time
+                )
+
         # Case 2: TPO arriving at PICKING_RESERVE
         elif tpo.target_zone == StorageAreaType.PICKING_RESERVE.value:
             tray = uow.session.get(LoadingUnit, tpo.lu_id)
@@ -313,6 +326,16 @@ class SCPEngine:
                 )
                 uow.inventory.save_storage_area(picking_reserve)
 
+            rpo = (
+                uow.session.get(RepackingOrder, tpo.related_rpo_id)
+                if tpo.related_rpo_id
+                else None
+            )
+            if tray:
+                self.recorder.record_lu_storage_enter(
+                    uow, tray, StorageAreaType.PICKING_RESERVE, event.sim_time, order_number=rpo.rpo_number if rpo else None
+                )
+
         # Case 3: TPO arriving at HIGH_BAY_RESERVE (partial pallet return)
         elif tpo.target_zone == StorageAreaType.HIGH_BAY_RESERVE.value:
             pallet = uow.session.get(LoadingUnit, tpo.lu_id)
@@ -328,6 +351,16 @@ class SCPEngine:
             if high_bay:
                 high_bay.current_units_count += 1
                 uow.inventory.save_storage_area(high_bay)
+
+            rpo = (
+                uow.session.get(RepackingOrder, tpo.related_rpo_id)
+                if tpo.related_rpo_id
+                else None
+            )
+            if pallet:
+                self.recorder.record_lu_storage_enter(
+                    uow, pallet, StorageAreaType.HIGH_BAY_RESERVE, event.sim_time, order_number=rpo.rpo_number if rpo else None
+                )
 
         # Case 4: TPO arriving at Picking Station
         elif station and station.station_type == StationType.PICKING:
@@ -352,6 +385,16 @@ class SCPEngine:
                 )
             )
 
+            pio = (
+                uow.session.get(PickingOrder, tpo.related_pio_id)
+                if tpo.related_pio_id
+                else None
+            )
+            if tray:
+                self.recorder.record_lu_station_enter(
+                    uow, tray, station, pio.pio_number if pio else tpo.tpo_number, event.sim_time
+                )
+
         # Case 5: TPO arriving at SHIPPING_BUFFER
         elif tpo.target_zone == StorageAreaType.SHIPPING_BUFFER.value:
             outbound_pallet = uow.session.get(LoadingUnit, tpo.lu_id)
@@ -367,6 +410,16 @@ class SCPEngine:
             if shipping_buffer:
                 shipping_buffer.current_units_count += 1
                 uow.inventory.save_storage_area(shipping_buffer)
+
+            pio = (
+                uow.session.get(PickingOrder, tpo.related_pio_id)
+                if tpo.related_pio_id
+                else None
+            )
+            if outbound_pallet:
+                self.recorder.record_lu_storage_enter(
+                    uow, outbound_pallet, StorageAreaType.SHIPPING_BUFFER, event.sim_time, order_number=pio.pio_number if pio else None
+                )
 
     def _handle_rpo_layer_complete(self, event: SimEvent, uow: UnitOfWork) -> None:
         """Processes layer depalletization, creates single-case trays, and handles source pallet completion/return."""
@@ -453,6 +506,10 @@ class SCPEngine:
             tray.in_transit_tpo_id = tpo.id
             uow.inventory.save_loading_unit(tray)
 
+            self.recorder.record_lu_transit_start(
+                uow, tray, tpo, CorridorId.CORRIDOR_B, event.sim_time, arrival_time
+            )
+
             arr_seq = uow.states.next_event_sequence_id(state)
             self.schedule_event(
                 SimEvent(
@@ -502,6 +559,7 @@ class SCPEngine:
 
             if new_qty <= 0:
                 # Pallet is empty -> delete items and loading unit cleanly
+                self.recorder.record_lu_decommissioned(uow, source_pallet.id, event.sim_time)
                 uow.session.delete(pallet_item)
                 uow.session.delete(source_pallet)
                 uow.session.flush()
@@ -533,6 +591,10 @@ class SCPEngine:
                 source_pallet.current_station_id = None
                 source_pallet.in_transit_tpo_id = tpo.id
                 uow.inventory.save_loading_unit(source_pallet)
+
+                self.recorder.record_lu_transit_start(
+                    uow, source_pallet, tpo, CorridorId.CORRIDOR_A_RETURN, event.sim_time, arrival_time
+                )
 
                 arr_seq = uow.states.next_event_sequence_id(state)
                 self.schedule_event(
@@ -579,6 +641,7 @@ class SCPEngine:
                 item_id = items[0].item_id
                 for itm in items:
                     uow.session.delete(itm)
+            self.recorder.record_lu_decommissioned(uow, tray.id, event.sim_time)
             uow.session.delete(tray)
             uow.session.flush()
 
@@ -649,6 +712,10 @@ class SCPEngine:
                 chosen_tray.current_area_type = None
                 chosen_tray.in_transit_tpo_id = tpo.id
                 uow.inventory.save_loading_unit(chosen_tray)
+
+                self.recorder.record_lu_transit_start(
+                    uow, chosen_tray, tpo, CorridorId.CORRIDOR_C, event.sim_time, arrival_time
+                )
 
                 picking_reserve = uow.inventory.get_storage_area_by_type(
                     self.state_id, StorageAreaType.PICKING_RESERVE
@@ -776,6 +843,10 @@ class SCPEngine:
         outbound_lu.current_station_id = None
         outbound_lu.in_transit_tpo_id = tpo.id
         uow.inventory.save_loading_unit(outbound_lu)
+
+        self.recorder.record_lu_transit_start(
+            uow, outbound_lu, tpo, CorridorId.CORRIDOR_D, event.sim_time, arrival_time
+        )
 
         seq = uow.states.next_event_sequence_id(state)
         self.schedule_event(
@@ -953,6 +1024,7 @@ class SCPEngine:
                 checkpoint_id=checkpoint_id,
                 prune_future_checkpoints=prune_future_checkpoints,
             )
+            self.recorder.prune_after_rewind(uow, self.state_id, state.sim_time)
             self._rebuild_in_memory_state(state, uow)
             return state
 
@@ -960,6 +1032,7 @@ class SCPEngine:
         """Resets active simulation state to t=0.0 GENESIS snapshot and prunes all subsequent checkpoints."""
         with self.db.unit_of_work() as uow:
             state = uow.states.reset_to_genesis(self.state_id)
+            self.recorder.prune_after_rewind(uow, self.state_id, 0.0)
             self._rebuild_in_memory_state(state, uow)
             return state
 
@@ -1003,6 +1076,7 @@ class SCPEngine:
             self.run_slice(target_sim_time)
 
         with self.db.unit_of_work() as uow:
+            self.recorder.prune_after_rewind(uow, self.state_id, target_sim_time)
             state = uow.states.get_by_id(self.state_id)
             if state is None:
                 raise ValueError(f"State {self.state_id} not found")
