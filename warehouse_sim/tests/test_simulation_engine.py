@@ -3,13 +3,27 @@
 from __future__ import annotations
 
 import json
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
 from warehouse_sim.src.config_schema import load_warehouse_config
 from warehouse_sim.src.database import DatabaseManager
-from warehouse_sim.src.models import OrderStatus, SimulationEventRecord
+from warehouse_sim.src.models import (
+    LoadingAidType,
+    LoadingUnit,
+    LoadingUnitItem,
+    OrderStatus,
+    PackagingVersion,
+    PickingOrder,
+    PickingOrderLine,
+    RepackingOrder,
+    RepackingStation,
+    SimulationEventRecord,
+    StationType,
+    StorageAreaType,
+    TransportOrder,
+)
 from warehouse_sim.src.simulation.bootstrap import initialize_state_from_config
 from warehouse_sim.src.simulation.clock import EventType, SimEvent
 from warehouse_sim.src.simulation.engine import EngineBatchSummary, SCPEngine
@@ -201,3 +215,447 @@ def test_recurring_events_scheduler_tick(db: DatabaseManager, default_config):
         if dispatched_tpos:
             tpo_arrival_events = [ev for ev in engine.events if ev.event_type == EventType.TPO_ARRIVAL]
             assert len(tpo_arrival_events) == len(dispatched_tpos)
+
+
+def test_material_flow_1_layer_repacking(db: DatabaseManager, default_config):
+    """Verify 1-layer repacking depalletizes 6 cases into Picking Reserve trays and returns 18-case pallet."""
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="active_test",
+            config=default_config,
+            master_seed=42,
+        )
+        # Find a pallet in High Bay and configure to 24 cases (4 layers of 6)
+        hb_pallets = uow.inventory.get_loading_units(state.id, StorageAreaType.HIGH_BAY_RESERVE)
+        source_pallet = hb_pallets[0]
+        pallet_item = uow.inventory.get_loading_unit_items(source_pallet.id)[0]
+        pkv = uow.session.get(PackagingVersion, pallet_item.pkv_id)
+        pkv.cases_per_layer = 6
+        pkv.layers_per_pallet = 4
+        pkv.cases_per_pallet = 24
+        uow.inventory.save_packaging_version(pkv)
+        pallet_item.case_quantity = 24
+        pallet_item.layer_quantity = 4.0
+        uow.inventory.save_loading_unit_item(pallet_item)
+
+        # Target repacking station
+        stations = uow.stations.get_stations(state.id, StationType.REPACKING)
+        station = stations[0]
+
+        # Tray loading aid and cubature
+        loading_aids = uow.inventory.get_loading_aids(state.id)
+        tray_aid = next(la for la in loading_aids if la.aid_type == LoadingAidType.TRAY)
+        cubatures = uow.inventory.get_cubatures(state.id)
+        tray_cub = next(c for c in cubatures if c.loading_aid_id == tray_aid.id)
+
+        # Create RPO for 1 layer
+        rpo_id, rpo_seq = uow.states.generate_deterministic_id(state, "RPO")
+        rpo = RepackingOrder(
+            id=rpo_id,
+            state_id=state.id,
+            rpo_number=f"RPO-{rpo_seq:06d}",
+            item_id=pallet_item.item_id,
+            pkv_id=pkv.id,
+            source_lu_id=source_pallet.id,
+            target_station_id=station.id,
+            target_loading_aid_id=tray_aid.id,
+            target_cubature_id=tray_cub.id,
+            layers_to_repack=1,
+            cases_to_yield=6,
+            layers_completed=0,
+            status=OrderStatus.RELEASED,
+            planned_start_time=10.0,
+            estimated_duration=40.0,
+            planned_finish_time=50.0,
+            latest_finish_time=100.0,
+        )
+        uow.orders.save_repacking_order(rpo)
+
+        # Dispatch inbound TPO
+        tpo_id, tpo_seq = uow.states.generate_deterministic_id(state, "TPO")
+        tpo = TransportOrder(
+            id=tpo_id,
+            state_id=state.id,
+            tpo_number=f"TPO-{tpo_seq:06d}",
+            lu_id=source_pallet.id,
+            related_rpo_id=rpo.id,
+            source_zone=StorageAreaType.HIGH_BAY_RESERVE.value,
+            target_zone=station.station_code,
+            priority=20,
+            transit_duration_s=15.0,
+            status=OrderStatus.IN_PROGRESS,
+            release_time=0.0,
+            start_time=0.0,
+            arrival_time=15.0,
+        )
+        uow.orders.save_transport_order(tpo)
+        source_pallet.current_area_type = None
+        source_pallet.in_transit_tpo_id = tpo.id
+        uow.inventory.save_loading_unit(source_pallet)
+
+        pr = uow.inventory.get_storage_area_by_type(state.id, StorageAreaType.PICKING_RESERVE)
+        initial_trays = len(uow.inventory.get_loading_units(state.id, StorageAreaType.PICKING_RESERVE))
+        initial_units = pr.current_units_count
+        pr.reserved_inbound_count += 6
+        uow.inventory.save_storage_area(pr)
+
+    engine = SCPEngine(state_id=state.id, config=default_config, db=db, auto_generate_pios=False)
+    # Clear initial bootstrap events to focus strictly on our repacking flow
+    engine.events.clear()
+
+    # Schedule arrival of source pallet at repacking station
+    engine.schedule_event(
+        SimEvent(
+            sim_time=15.0,
+            priority=20,
+            sequence_id=1,
+            event_type=EventType.TPO_ARRIVAL,
+            entity_id=tpo.id,
+        )
+    )
+
+    # Run slice until repacking and all returns complete (15s transit + 25s layer + 15s return = ~55s)
+    summary = engine.run_slice(100.0)
+
+    assert summary.events_processed >= 8  # TPO arrival, RPO layer, 6 tray TPO arrivals, 1 return TPO arrival
+    assert summary.pallets_depalletized == 1
+
+    with db.unit_of_work() as uow:
+        # Verify 6 trays in Picking Reserve
+        trays = uow.inventory.get_loading_units(state.id, StorageAreaType.PICKING_RESERVE)
+        assert len(trays) == initial_trays + 6
+        for t in trays[-6:]:
+            items = uow.inventory.get_loading_unit_items(t.id)
+            assert len(items) == 1
+            assert items[0].case_quantity == 1
+
+        pr = uow.inventory.get_storage_area_by_type(state.id, StorageAreaType.PICKING_RESERVE)
+        assert pr.current_units_count == initial_units + 6
+        assert pr.reserved_inbound_count == 0
+
+        # Verify source pallet returned to High Bay with 18 cases
+        reloaded_pallet = uow.session.get(LoadingUnit, source_pallet.id)
+        assert reloaded_pallet is not None
+        assert reloaded_pallet.current_area_type == StorageAreaType.HIGH_BAY_RESERVE
+        reloaded_items = uow.inventory.get_loading_unit_items(source_pallet.id)
+        assert len(reloaded_items) == 1
+        assert reloaded_items[0].case_quantity == 18
+
+        # Station freed
+        st = uow.session.get(RepackingStation, station.id)
+        assert st.is_busy is False
+        assert st.active_order_id is None
+
+
+def test_material_flow_full_pallet_repacking(db: DatabaseManager, default_config):
+    """Verify repacking last layer decommissions empty source pallet and items cleanly."""
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="active_test",
+            config=default_config,
+            master_seed=42,
+        )
+        hb_pallets = uow.inventory.get_loading_units(state.id, StorageAreaType.HIGH_BAY_RESERVE)
+        source_pallet = hb_pallets[0]
+        pallet_item = uow.inventory.get_loading_unit_items(source_pallet.id)[0]
+        pkv = uow.session.get(PackagingVersion, pallet_item.pkv_id)
+        pkv.cases_per_layer = 6
+        pkv.layers_per_pallet = 1
+        pkv.cases_per_pallet = 6
+        uow.inventory.save_packaging_version(pkv)
+        # Set pallet to exactly 1 layer (6 cases)
+        pallet_item.case_quantity = 6
+        pallet_item.layer_quantity = 1.0
+        uow.inventory.save_loading_unit_item(pallet_item)
+
+        stations = uow.stations.get_stations(state.id, StationType.REPACKING)
+        station = stations[0]
+
+        loading_aids = uow.inventory.get_loading_aids(state.id)
+        tray_aid = next(la for la in loading_aids if la.aid_type == LoadingAidType.TRAY)
+        cubatures = uow.inventory.get_cubatures(state.id)
+        tray_cub = next(c for c in cubatures if c.loading_aid_id == tray_aid.id)
+
+        rpo_id, rpo_seq = uow.states.generate_deterministic_id(state, "RPO")
+        rpo = RepackingOrder(
+            id=rpo_id,
+            state_id=state.id,
+            rpo_number=f"RPO-{rpo_seq:06d}",
+            item_id=pallet_item.item_id,
+            pkv_id=pkv.id,
+            source_lu_id=source_pallet.id,
+            target_station_id=station.id,
+            target_loading_aid_id=tray_aid.id,
+            target_cubature_id=tray_cub.id,
+            layers_to_repack=1,
+            cases_to_yield=6,
+            layers_completed=0,
+            status=OrderStatus.RELEASED,
+            planned_start_time=10.0,
+            estimated_duration=40.0,
+            planned_finish_time=50.0,
+            latest_finish_time=100.0,
+        )
+        uow.orders.save_repacking_order(rpo)
+
+        tpo_id, tpo_seq = uow.states.generate_deterministic_id(state, "TPO")
+        tpo = TransportOrder(
+            id=tpo_id,
+            state_id=state.id,
+            tpo_number=f"TPO-{tpo_seq:06d}",
+            lu_id=source_pallet.id,
+            related_rpo_id=rpo.id,
+            source_zone=StorageAreaType.HIGH_BAY_RESERVE.value,
+            target_zone=station.station_code,
+            priority=20,
+            transit_duration_s=15.0,
+            status=OrderStatus.IN_PROGRESS,
+            release_time=0.0,
+            start_time=0.0,
+            arrival_time=15.0,
+        )
+        uow.orders.save_transport_order(tpo)
+        source_pallet.current_area_type = None
+        source_pallet.in_transit_tpo_id = tpo.id
+        uow.inventory.save_loading_unit(source_pallet)
+
+        pr = uow.inventory.get_storage_area_by_type(state.id, StorageAreaType.PICKING_RESERVE)
+        initial_trays = len(uow.inventory.get_loading_units(state.id, StorageAreaType.PICKING_RESERVE))
+        pr.reserved_inbound_count += 6
+        uow.inventory.save_storage_area(pr)
+
+    engine = SCPEngine(state_id=state.id, config=default_config, db=db, auto_generate_pios=False)
+    engine.events.clear()
+
+    engine.schedule_event(
+        SimEvent(
+            sim_time=15.0,
+            priority=20,
+            sequence_id=1,
+            event_type=EventType.TPO_ARRIVAL,
+            entity_id=tpo.id,
+        )
+    )
+
+    summary = engine.run_slice(100.0)
+
+    assert summary.pallets_depalletized == 1
+
+    with db.unit_of_work() as uow:
+        # Empty pallet and items must be completely deleted
+        deleted_pallet = uow.session.get(LoadingUnit, source_pallet.id)
+        assert deleted_pallet is None
+        remaining_items = uow.inventory.get_loading_unit_items(source_pallet.id)
+        assert len(remaining_items) == 0
+
+        # Trays in Picking Reserve
+        trays = uow.inventory.get_loading_units(state.id, StorageAreaType.PICKING_RESERVE)
+        assert len(trays) == initial_trays + 6
+
+
+def test_material_flow_picking_execution(db: DatabaseManager, default_config):
+    """Verify picking execution transports trays to robot, picks cases, and delivers pallet to Shipping Buffer."""
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="active_test",
+            config=default_config,
+            master_seed=42,
+        )
+        items = uow.inventory.get_items(state.id)
+        target_item = items[0]
+        pkvs = uow.inventory.get_packaging_versions(state.id, target_item.id)
+        target_pkv = pkvs[0]
+
+        # Station for picking
+        picking_stations = uow.stations.get_stations(state.id, StationType.PICKING)
+        picking_robot = picking_stations[0]
+
+        # Tray loading aid and cubature
+        loading_aids = uow.inventory.get_loading_aids(state.id)
+        tray_aid = next(la for la in loading_aids if la.aid_type == LoadingAidType.TRAY)
+        pallet_aid = next(la for la in loading_aids if la.aid_type == LoadingAidType.PALLET)
+        cubatures = uow.inventory.get_cubatures(state.id)
+        tray_cub = next(c for c in cubatures if c.loading_aid_id == tray_aid.id)
+        pallet_cub = next(c for c in cubatures if c.loading_aid_id == pallet_aid.id)
+
+        # Create a PIO requiring 2 cases
+        pio_id, pio_seq = uow.states.generate_deterministic_id(state, "PIO")
+        pio = PickingOrder(
+            id=pio_id,
+            state_id=state.id,
+            pio_number=f"PIO-{pio_seq:06d}",
+            target_station_id=picking_robot.id,
+            target_cubature_id=pallet_cub.id,
+            status=OrderStatus.IN_PROGRESS,
+            total_cases_required=2,
+            total_cases_picked=0,
+            planned_start_time=10.0,
+            estimated_duration=30.0,
+            planned_finish_time=40.0,
+            latest_finish_time=100.0,
+        )
+        uow.orders.save_picking_order(pio)
+
+        line_id, pol_seq = uow.states.generate_deterministic_id(state, "POL")
+        line = PickingOrderLine(
+            id=line_id,
+            state_id=state.id,
+            pio_id=pio.id,
+            item_id=target_item.id,
+            pkv_id=target_pkv.id,
+            cases_required=2,
+            cases_allocated_in_reserve=2,
+            cases_picked=0,
+            sequence_index=0,
+        )
+        uow.orders.save_picking_order_line(line)
+
+        # Create 2 trays in PICKING_RESERVE allocated to pio
+        tray1_id, t1_seq = uow.states.generate_deterministic_id(state, "TRY")
+        tray1 = LoadingUnit(
+            id=tray1_id,
+            state_id=state.id,
+            lu_barcode=f"TRY-{t1_seq:06d}",
+            loading_aid_id=tray_aid.id,
+            cubature_id=tray_cub.id,
+            current_area_type=StorageAreaType.PICKING_RESERVE,
+            allocated_to_order_id=pio.id,
+        )
+        uow.inventory.save_loading_unit(tray1)
+        lui1 = LoadingUnitItem(
+            state_id=state.id,
+            lu_id=tray1.id,
+            item_id=target_item.id,
+            pkv_id=target_pkv.id,
+            case_quantity=1,
+            layer_quantity=0.1,
+        )
+        uow.inventory.save_loading_unit_item(lui1)
+
+        tray2_id, t2_seq = uow.states.generate_deterministic_id(state, "TRY")
+        tray2 = LoadingUnit(
+            id=tray2_id,
+            state_id=state.id,
+            lu_barcode=f"TRY-{t2_seq:06d}",
+            loading_aid_id=tray_aid.id,
+            cubature_id=tray_cub.id,
+            current_area_type=StorageAreaType.PICKING_RESERVE,
+            allocated_to_order_id=pio.id,
+        )
+        uow.inventory.save_loading_unit(tray2)
+        lui2 = LoadingUnitItem(
+            state_id=state.id,
+            lu_id=tray2.id,
+            item_id=target_item.id,
+            pkv_id=target_pkv.id,
+            case_quantity=1,
+            layer_quantity=0.1,
+        )
+        uow.inventory.save_loading_unit_item(lui2)
+
+        pr = uow.inventory.get_storage_area_by_type(state.id, StorageAreaType.PICKING_RESERVE)
+        pr.current_units_count += 2
+        uow.inventory.save_storage_area(pr)
+
+        picking_robot.is_busy = True
+        picking_robot.active_order_id = pio.id
+        uow.stations.save_station(picking_robot)
+
+        # Dispatch first tray from PICKING_RESERVE to picking station
+        tpo_id, tpo_seq = uow.states.generate_deterministic_id(state, "TPO")
+        tpo = TransportOrder(
+            id=tpo_id,
+            state_id=state.id,
+            tpo_number=f"TPO-{tpo_seq:06d}",
+            lu_id=tray1.id,
+            related_pio_id=pio.id,
+            source_zone=StorageAreaType.PICKING_RESERVE.value,
+            target_zone=picking_robot.station_code,
+            priority=30,
+            transit_duration_s=10.0,
+            status=OrderStatus.IN_PROGRESS,
+            release_time=10.0,
+            start_time=10.0,
+            arrival_time=20.0,
+        )
+        uow.orders.save_transport_order(tpo)
+        tray1.current_area_type = None
+        tray1.in_transit_tpo_id = tpo.id
+        uow.inventory.save_loading_unit(tray1)
+        pr.current_units_count -= 1
+        uow.inventory.save_storage_area(pr)
+
+    engine = SCPEngine(state_id=state.id, config=default_config, db=db, auto_generate_pios=False)
+    engine.events.clear()
+
+    # Schedule arrival of tray 1
+    engine.schedule_event(
+        SimEvent(
+            sim_time=20.0,
+            priority=20,
+            sequence_id=1,
+            event_type=EventType.TPO_ARRIVAL,
+            entity_id=tpo.id,
+        )
+    )
+
+    # Run slice until entire order is picked, completed, and shipped (~20s + 1.2s pick + 10s transit + 1.2s pick + 20s transit = ~55s)
+    summary = engine.run_slice(200.0)
+
+    assert summary.cases_picked == 2
+    assert summary.orders_completed == 1
+
+    with db.unit_of_work() as uow:
+        # PIO completed
+        reloaded_pio = uow.session.get(PickingOrder, pio.id)
+        assert reloaded_pio.status == OrderStatus.COMPLETED
+        assert reloaded_pio.total_cases_picked == 2
+        assert reloaded_pio.outbound_lu_id is not None
+
+        # Trays consumed and deleted
+        assert uow.session.get(LoadingUnit, tray1.id) is None
+        assert uow.session.get(LoadingUnit, tray2.id) is None
+
+        # Outbound pallet in Shipping Buffer
+        outbound_pallet = uow.session.get(LoadingUnit, reloaded_pio.outbound_lu_id)
+        assert outbound_pallet is not None
+        assert outbound_pallet.current_area_type == StorageAreaType.SHIPPING_BUFFER
+
+        shipping_buffer = uow.inventory.get_storage_area_by_type(state.id, StorageAreaType.SHIPPING_BUFFER)
+        assert shipping_buffer.current_units_count >= 1
+
+        # Picking robot freed
+        st = uow.session.get(RepackingStation, picking_robot.id)
+        assert st.is_busy is False
+        assert st.active_order_id is None
+
+
+def test_picking_reserve_capacity_bounds(db: DatabaseManager, default_config):
+    """Verify that throughout end-to-end simulation execution, Picking Reserve never breaches max capacity."""
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="active_test",
+            config=default_config,
+            master_seed=42,
+        )
+
+    engine = SCPEngine(state_id=state.id, config=default_config, db=db, auto_generate_pios=True)
+
+    # Run simulation for 300 simulation seconds
+    summary = engine.run_slice(300.0)
+
+    assert summary.events_processed > 0
+
+    with db.unit_of_work() as uow:
+        pr = uow.inventory.get_storage_area_by_type(state.id, StorageAreaType.PICKING_RESERVE)
+        max_trays = default_config.storage.picking_reserve_max_trays
+        assert pr.current_units_count <= max_trays
+        assert pr.current_units_count + pr.reserved_inbound_count <= max_trays

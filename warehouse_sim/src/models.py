@@ -398,7 +398,7 @@ class TransportOrder(SQLModel, table=True):
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     state_id: UUID = Field(foreign_key="simulationstate.id", ondelete="CASCADE", index=True)
     tpo_number: str
-    lu_id: UUID = Field(foreign_key="loadingunit.id", index=True)
+    lu_id: Optional[UUID] = Field(default=None, foreign_key="loadingunit.id", ondelete="SET NULL", index=True)
     related_rpo_id: Optional[UUID] = Field(default=None)
     related_pio_id: Optional[UUID] = Field(default=None)
     source_zone: str

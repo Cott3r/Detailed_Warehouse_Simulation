@@ -54,6 +54,7 @@ class SCPEngine:
     - Persistence of pending events to SimulationEventRecord while preserving audit records
     - PRNG state synchronization between SimulationState and PickingOrderGenerator
     - Periodic wave arrivals (PIO_WAVE_ARRIVAL) and scheduler evaluation (SCHEDULER_TICK)
+    - Discrete material flow transitions (TPO_ARRIVAL, RPO_LAYER_COMPLETE, PIO_CASE_PICKED, PIO_COMPLETE)
     - Continuous virtual time advancement via SimulationClock
     """
 
@@ -70,6 +71,10 @@ class SCPEngine:
 
         self.clock = SimulationClock(speed_multiplier=config.clock.initial_speed_multiplier)
         self.scheduler = SCPScheduler()
+
+        self._orders_completed_in_slice: int = 0
+        self._cases_picked_in_slice: int = 0
+        self._pallets_depalletized_in_slice: int = 0
 
         if auto_generate_pios is None:
             self.auto_generate_pios = bool(
@@ -259,23 +264,552 @@ class SCPEngine:
         )
 
     # =========================================================================
-    # Material Flow Placeholders (Task 2 will implement)
+    # Material Flow Handlers
     # =========================================================================
 
     def _handle_tpo_arrival(self, event: SimEvent, uow: UnitOfWork) -> None:
-        raise NotImplementedError("TPO arrival handler implemented in Task 2")
+        """Completes in-transit transport movement and initiates target station processing or storage placement."""
+        tpo = uow.session.get(TransportOrder, event.entity_id)
+        if tpo is None:
+            raise ValueError(f"TransportOrder {event.entity_id} not found")
+
+        tpo.status = OrderStatus.COMPLETED
+        tpo.arrival_time = event.sim_time
+        uow.orders.save_transport_order(tpo)
+
+        station = uow.stations.get_station_by_code(self.state_id, tpo.target_zone)
+
+        # Case 1: TPO arriving at Repacking Station
+        if station and station.station_type == StationType.REPACKING:
+            pallet = uow.session.get(LoadingUnit, tpo.lu_id)
+            if pallet:
+                pallet.current_station_id = station.id
+                pallet.current_area_type = None
+                pallet.in_transit_tpo_id = None
+                uow.inventory.save_loading_unit(pallet)
+
+            station.is_busy = True
+            station.active_order_id = tpo.related_rpo_id
+            uow.stations.save_station(station)
+
+            rpo = uow.session.get(RepackingOrder, tpo.related_rpo_id)
+            if rpo:
+                rpo.status = OrderStatus.IN_PROGRESS
+                rpo.actual_start_time = event.sim_time
+                uow.orders.save_repacking_order(rpo)
+
+                layer_duration = station.processing_time_per_unit_s
+                finish_sim_time = round(event.sim_time + layer_duration, 6)
+                state = uow.states.get_by_id(self.state_id)
+                seq = uow.states.next_event_sequence_id(state)
+                self.schedule_event(
+                    SimEvent(
+                        sim_time=finish_sim_time,
+                        priority=30,
+                        sequence_id=seq,
+                        event_type=EventType.RPO_LAYER_COMPLETE,
+                        entity_id=rpo.id,
+                        payload={"layer": 1},
+                    )
+                )
+
+        # Case 2: TPO arriving at PICKING_RESERVE
+        elif tpo.target_zone == StorageAreaType.PICKING_RESERVE.value:
+            tray = uow.session.get(LoadingUnit, tpo.lu_id)
+            if tray:
+                tray.current_area_type = StorageAreaType.PICKING_RESERVE
+                tray.current_station_id = None
+                tray.in_transit_tpo_id = None
+                uow.inventory.save_loading_unit(tray)
+
+            picking_reserve = uow.inventory.get_storage_area_by_type(
+                self.state_id, StorageAreaType.PICKING_RESERVE
+            )
+            if picking_reserve:
+                picking_reserve.current_units_count += 1
+                picking_reserve.reserved_inbound_count = max(
+                    0, picking_reserve.reserved_inbound_count - 1
+                )
+                uow.inventory.save_storage_area(picking_reserve)
+
+        # Case 3: TPO arriving at HIGH_BAY_RESERVE (partial pallet return)
+        elif tpo.target_zone == StorageAreaType.HIGH_BAY_RESERVE.value:
+            pallet = uow.session.get(LoadingUnit, tpo.lu_id)
+            if pallet:
+                pallet.current_area_type = StorageAreaType.HIGH_BAY_RESERVE
+                pallet.current_station_id = None
+                pallet.in_transit_tpo_id = None
+                uow.inventory.save_loading_unit(pallet)
+
+            high_bay = uow.inventory.get_storage_area_by_type(
+                self.state_id, StorageAreaType.HIGH_BAY_RESERVE
+            )
+            if high_bay:
+                high_bay.current_units_count += 1
+                uow.inventory.save_storage_area(high_bay)
+
+        # Case 4: TPO arriving at Picking Station
+        elif station and station.station_type == StationType.PICKING:
+            tray = uow.session.get(LoadingUnit, tpo.lu_id)
+            if tray:
+                tray.current_station_id = station.id
+                tray.current_area_type = None
+                tray.in_transit_tpo_id = None
+                uow.inventory.save_loading_unit(tray)
+
+            finish_sim_time = round(event.sim_time + station.processing_time_per_unit_s, 6)
+            state = uow.states.get_by_id(self.state_id)
+            seq = uow.states.next_event_sequence_id(state)
+            self.schedule_event(
+                SimEvent(
+                    sim_time=finish_sim_time,
+                    priority=30,
+                    sequence_id=seq,
+                    event_type=EventType.PIO_CASE_PICKED,
+                    entity_id=tpo.related_pio_id,
+                    payload={"tray_id": str(tray.id) if tray else "", "station_id": str(station.id)},
+                )
+            )
+
+        # Case 5: TPO arriving at SHIPPING_BUFFER
+        elif tpo.target_zone == StorageAreaType.SHIPPING_BUFFER.value:
+            outbound_pallet = uow.session.get(LoadingUnit, tpo.lu_id)
+            if outbound_pallet:
+                outbound_pallet.current_area_type = StorageAreaType.SHIPPING_BUFFER
+                outbound_pallet.current_station_id = None
+                outbound_pallet.in_transit_tpo_id = None
+                uow.inventory.save_loading_unit(outbound_pallet)
+
+            shipping_buffer = uow.inventory.get_storage_area_by_type(
+                self.state_id, StorageAreaType.SHIPPING_BUFFER
+            )
+            if shipping_buffer:
+                shipping_buffer.current_units_count += 1
+                uow.inventory.save_storage_area(shipping_buffer)
 
     def _handle_rpo_layer_complete(self, event: SimEvent, uow: UnitOfWork) -> None:
-        raise NotImplementedError("RPO layer complete handler implemented in Task 2")
+        """Processes layer depalletization, creates single-case trays, and handles source pallet completion/return."""
+        rpo = uow.session.get(RepackingOrder, event.entity_id)
+        if rpo is None:
+            raise ValueError(f"RepackingOrder {event.entity_id} not found")
+
+        state = uow.states.get_by_id(self.state_id)
+        state.sim_time = event.sim_time
+
+        pkv = uow.session.get(PackagingVersion, rpo.pkv_id)
+        if pkv is None:
+            raise ValueError(f"PackagingVersion {rpo.pkv_id} not found")
+        m_cases = pkv.cases_per_layer
+
+        source_pallet = uow.session.get(LoadingUnit, rpo.source_lu_id)
+        if source_pallet is None:
+            raise ValueError(f"Source pallet {rpo.source_lu_id} not found")
+
+        pallet_items = uow.inventory.get_loading_unit_items(source_pallet.id)
+        if not pallet_items:
+            raise ValueError(f"Source pallet {source_pallet.id} has no items")
+        pallet_item = pallet_items[0]
+
+        # Query loading aids and cubatures for target single-case trays
+        loading_aids = uow.inventory.get_loading_aids(self.state_id)
+        tray_aid = next((la for la in loading_aids if la.aid_type == LoadingAidType.TRAY), None)
+        cubatures = uow.inventory.get_cubatures(self.state_id)
+        tray_cub = next(
+            (c for c in cubatures if tray_aid and c.loading_aid_id == tray_aid.id),
+            cubatures[0] if cubatures else None,
+        )
+
+        station = uow.session.get(RepackingStation, rpo.target_station_id)
+
+        # Generate M single-case TRAY loading units and dispatch inbound TPOs to PICKING_RESERVE
+        for _ in range(m_cases):
+            tray_id, tray_seq = uow.states.generate_deterministic_id(state, "TRY")
+            tray = LoadingUnit(
+                id=tray_id,
+                state_id=self.state_id,
+                lu_barcode=f"TRY-{tray_seq:06d}",
+                loading_aid_id=tray_aid.id if tray_aid else source_pallet.loading_aid_id,
+                cubature_id=tray_cub.id if tray_cub else source_pallet.cubature_id,
+                current_area_type=None,
+                current_station_id=station.id if station else None,
+                is_homogeneous=True,
+                is_robot_compatible=True,
+            )
+            uow.inventory.save_loading_unit(tray)
+
+            lui_id, lui_seq = uow.states.generate_deterministic_id(state, "LUI")
+            lui = LoadingUnitItem(
+                id=lui_id,
+                state_id=self.state_id,
+                lu_id=tray.id,
+                item_id=rpo.item_id,
+                pkv_id=rpo.pkv_id,
+                case_quantity=1,
+                layer_quantity=round(1.0 / m_cases, 6),
+            )
+            uow.inventory.save_loading_unit_item(lui)
+
+            tpo_id, tpo_seq = uow.states.generate_deterministic_id(state, "TPO")
+            transit_duration = self.config.transport.repacking_to_picking_reserve_s
+            arrival_time = round(event.sim_time + transit_duration, 6)
+            tpo = TransportOrder(
+                id=tpo_id,
+                state_id=self.state_id,
+                tpo_number=f"TPO-{tpo_seq:06d}",
+                status=OrderStatus.IN_PROGRESS,
+                priority=20,
+                lu_id=tray.id,
+                related_rpo_id=rpo.id,
+                source_zone=station.station_code if station else "REPACKING",
+                target_zone=StorageAreaType.PICKING_RESERVE.value,
+                transit_duration_s=transit_duration,
+                release_time=event.sim_time,
+                start_time=event.sim_time,
+                arrival_time=arrival_time,
+            )
+            uow.orders.save_transport_order(tpo)
+            tray.current_station_id = None
+            tray.in_transit_tpo_id = tpo.id
+            uow.inventory.save_loading_unit(tray)
+
+            arr_seq = uow.states.next_event_sequence_id(state)
+            self.schedule_event(
+                SimEvent(
+                    sim_time=arrival_time,
+                    priority=20,
+                    sequence_id=arr_seq,
+                    event_type=EventType.TPO_ARRIVAL,
+                    entity_id=tpo.id,
+                )
+            )
+
+        layers_done = event.payload.get("layer", 1)
+        rpo.layers_completed = layers_done
+
+        new_qty = pallet_item.case_quantity - m_cases
+        if layers_done < rpo.layers_to_repack and new_qty >= m_cases:
+            pallet_item.case_quantity = new_qty
+            pallet_item.layer_quantity = max(0.0, pallet_item.layer_quantity - 1.0)
+            uow.inventory.save_loading_unit_item(pallet_item)
+            uow.orders.save_repacking_order(rpo)
+
+            finish_sim_time = round(event.sim_time + station.processing_time_per_unit_s, 6)
+            seq = uow.states.next_event_sequence_id(state)
+            self.schedule_event(
+                SimEvent(
+                    sim_time=finish_sim_time,
+                    priority=30,
+                    sequence_id=seq,
+                    event_type=EventType.RPO_LAYER_COMPLETE,
+                    entity_id=rpo.id,
+                    payload={"layer": layers_done + 1},
+                )
+            )
+        else:
+            # RPO Complete
+            rpo.status = OrderStatus.COMPLETED
+            rpo.actual_finish_time = event.sim_time
+            uow.orders.save_repacking_order(rpo)
+
+            if station:
+                station.is_busy = False
+                station.active_order_id = None
+                station.available_at_sim_time = event.sim_time
+                uow.stations.save_station(station)
+
+            self._pallets_depalletized_in_slice += 1
+
+            if new_qty <= 0:
+                # Pallet is empty -> delete items and loading unit cleanly
+                uow.session.delete(pallet_item)
+                uow.session.delete(source_pallet)
+                uow.session.flush()
+            else:
+                pallet_item.case_quantity = new_qty
+                pallet_item.layer_quantity = max(0.0, pallet_item.layer_quantity - 1.0)
+                uow.inventory.save_loading_unit_item(pallet_item)
+
+                # Return partial pallet to HIGH_BAY_RESERVE
+                tpo_id, tpo_seq = uow.states.generate_deterministic_id(state, "TPO")
+                transit_duration = self.config.transport.repacking_to_high_bay_s
+                arrival_time = round(event.sim_time + transit_duration, 6)
+                tpo = TransportOrder(
+                    id=tpo_id,
+                    state_id=self.state_id,
+                    tpo_number=f"TPO-{tpo_seq:06d}",
+                    status=OrderStatus.IN_PROGRESS,
+                    priority=10,
+                    lu_id=source_pallet.id,
+                    related_rpo_id=rpo.id,
+                    source_zone=station.station_code if station else "REPACKING",
+                    target_zone=StorageAreaType.HIGH_BAY_RESERVE.value,
+                    transit_duration_s=transit_duration,
+                    release_time=event.sim_time,
+                    start_time=event.sim_time,
+                    arrival_time=arrival_time,
+                )
+                uow.orders.save_transport_order(tpo)
+                source_pallet.current_station_id = None
+                source_pallet.in_transit_tpo_id = tpo.id
+                uow.inventory.save_loading_unit(source_pallet)
+
+                arr_seq = uow.states.next_event_sequence_id(state)
+                self.schedule_event(
+                    SimEvent(
+                        sim_time=arrival_time,
+                        priority=10,
+                        sequence_id=arr_seq,
+                        event_type=EventType.TPO_ARRIVAL,
+                        entity_id=tpo.id,
+                    )
+                )
+
+        uow.states.save(state)
 
     def _handle_pio_case_picked(self, event: SimEvent, uow: UnitOfWork) -> None:
-        raise NotImplementedError("PIO case picked handler implemented in Task 2")
+        """Picks one case from a single-case tray, decommissions consumed tray, and dispatches next tray."""
+        pio = uow.session.get(PickingOrder, event.entity_id)
+        if pio is None:
+            raise ValueError(f"PickingOrder {event.entity_id} not found")
+
+        state = uow.states.get_by_id(self.state_id)
+        state.sim_time = event.sim_time
+
+        station_id_str = event.payload.get("station_id")
+        station = (
+            uow.session.get(RepackingStation, UUID(station_id_str))
+            if station_id_str
+            else None
+        )
+        if not station and pio.target_station_id:
+            station = uow.session.get(RepackingStation, pio.target_station_id)
+
+        tray_id_str = event.payload.get("tray_id")
+        tray = (
+            uow.session.get(LoadingUnit, UUID(tray_id_str))
+            if tray_id_str
+            else None
+        )
+
+        item_id = None
+        if tray:
+            items = uow.inventory.get_loading_unit_items(tray.id)
+            if items:
+                item_id = items[0].item_id
+                for itm in items:
+                    uow.session.delete(itm)
+            uow.session.delete(tray)
+            uow.session.flush()
+
+        lines = uow.orders.get_picking_order_lines(pio.id)
+        matched_line = None
+        if item_id:
+            matched_line = next(
+                (l for l in lines if l.item_id == item_id and l.cases_picked < l.cases_required),
+                None,
+            )
+        if not matched_line:
+            matched_line = next((l for l in lines if l.cases_picked < l.cases_required), None)
+
+        if matched_line:
+            matched_line.cases_picked += 1
+            uow.orders.save_picking_order_line(matched_line)
+
+        pio.total_cases_picked += 1
+        uow.orders.save_picking_order(pio)
+
+        self._cases_picked_in_slice += 1
+
+        if pio.total_cases_picked < pio.total_cases_required:
+            # Dispatch next allocated tray from PICKING_RESERVE
+            lines = uow.orders.get_picking_order_lines(pio.id)
+            next_line = next((l for l in lines if l.cases_picked < l.cases_required), None)
+
+            allocated_trays = [
+                t
+                for t in uow.inventory.get_loading_units(
+                    self.state_id, StorageAreaType.PICKING_RESERVE
+                )
+                if t.allocated_to_order_id == pio.id and t.in_transit_tpo_id is None
+            ]
+
+            chosen_tray = None
+            if next_line:
+                for t in allocated_trays:
+                    t_items = uow.inventory.get_loading_unit_items(t.id)
+                    if t_items and t_items[0].item_id == next_line.item_id:
+                        chosen_tray = t
+                        break
+
+            if not chosen_tray and allocated_trays:
+                allocated_trays.sort(key=lambda t: t.lu_barcode)
+                chosen_tray = allocated_trays[0]
+
+            if chosen_tray and station:
+                t_id, t_seq = uow.states.generate_deterministic_id(state, "TPO")
+                transit_duration = self.config.transport.picking_reserve_to_picking_s
+                arrival_time = round(event.sim_time + transit_duration, 6)
+                tpo = TransportOrder(
+                    id=t_id,
+                    state_id=self.state_id,
+                    tpo_number=f"TPO-{t_seq:06d}",
+                    status=OrderStatus.IN_PROGRESS,
+                    priority=30,
+                    lu_id=chosen_tray.id,
+                    related_pio_id=pio.id,
+                    source_zone=StorageAreaType.PICKING_RESERVE.value,
+                    target_zone=station.station_code,
+                    transit_duration_s=transit_duration,
+                    release_time=event.sim_time,
+                    start_time=event.sim_time,
+                    arrival_time=arrival_time,
+                )
+                uow.orders.save_transport_order(tpo)
+                chosen_tray.current_area_type = None
+                chosen_tray.in_transit_tpo_id = tpo.id
+                uow.inventory.save_loading_unit(chosen_tray)
+
+                picking_reserve = uow.inventory.get_storage_area_by_type(
+                    self.state_id, StorageAreaType.PICKING_RESERVE
+                )
+                if picking_reserve:
+                    picking_reserve.current_units_count = max(
+                        0, picking_reserve.current_units_count - 1
+                    )
+                    uow.inventory.save_storage_area(picking_reserve)
+
+                seq = uow.states.next_event_sequence_id(state)
+                self.schedule_event(
+                    SimEvent(
+                        sim_time=arrival_time,
+                        priority=20,
+                        sequence_id=seq,
+                        event_type=EventType.TPO_ARRIVAL,
+                        entity_id=tpo.id,
+                    )
+                )
+        else:
+            # All cases picked for this order -> trigger PIO_COMPLETE
+            seq = uow.states.next_event_sequence_id(state)
+            self.schedule_event(
+                SimEvent(
+                    sim_time=event.sim_time,
+                    priority=25,
+                    sequence_id=seq,
+                    event_type=EventType.PIO_COMPLETE,
+                    entity_id=pio.id,
+                    payload={"station_id": str(station.id) if station else ""},
+                )
+            )
+
+        uow.states.save(state)
 
     def _handle_pio_complete(self, event: SimEvent, uow: UnitOfWork) -> None:
-        raise NotImplementedError("PIO complete handler implemented in Task 2")
+        """Completes picking order, frees robot station, and dispatches outbound pallet to SHIPPING_BUFFER."""
+        pio = uow.session.get(PickingOrder, event.entity_id)
+        if pio is None:
+            raise ValueError(f"PickingOrder {event.entity_id} not found")
+
+        state = uow.states.get_by_id(self.state_id)
+        state.sim_time = event.sim_time
+
+        pio.status = OrderStatus.COMPLETED
+        pio.actual_finish_time = event.sim_time
+        uow.orders.save_picking_order(pio)
+
+        self._orders_completed_in_slice += 1
+
+        station_id_str = event.payload.get("station_id")
+        station = (
+            uow.session.get(RepackingStation, UUID(station_id_str))
+            if station_id_str
+            else None
+        )
+        if not station and pio.target_station_id:
+            station = uow.session.get(RepackingStation, pio.target_station_id)
+
+        if station:
+            station.is_busy = False
+            station.active_order_id = None
+            station.available_at_sim_time = event.sim_time
+            uow.stations.save_station(station)
+
+        # Create completed outbound pallet loading unit
+        pallet_aid = next(
+            la
+            for la in uow.inventory.get_loading_aids(self.state_id)
+            if la.aid_type == LoadingAidType.PALLET
+        )
+        outbound_id, out_seq = uow.states.generate_deterministic_id(state, "PAL")
+        outbound_lu = LoadingUnit(
+            id=outbound_id,
+            state_id=self.state_id,
+            lu_barcode=f"PAL-OUT-{out_seq:06d}",
+            loading_aid_id=pallet_aid.id,
+            cubature_id=pio.target_cubature_id,
+            is_homogeneous=False,
+            is_robot_compatible=True,
+            current_area_type=None,
+            current_station_id=station.id if station else None,
+            allocated_to_order_id=pio.id,
+        )
+        uow.inventory.save_loading_unit(outbound_lu)
+
+        lines = uow.orders.get_picking_order_lines(pio.id)
+        for line in lines:
+            lui_id, lui_seq = uow.states.generate_deterministic_id(state, "LUI")
+            lui = LoadingUnitItem(
+                id=lui_id,
+                state_id=self.state_id,
+                lu_id=outbound_lu.id,
+                item_id=line.item_id,
+                pkv_id=line.pkv_id,
+                case_quantity=line.cases_picked,
+                layer_quantity=0.0,
+            )
+            uow.inventory.save_loading_unit_item(lui)
+
+        pio.outbound_lu_id = outbound_lu.id
+        uow.orders.save_picking_order(pio)
+
+        # Dispatch outbound pallet to SHIPPING_BUFFER via TPO
+        tpo_id, tpo_seq = uow.states.generate_deterministic_id(state, "TPO")
+        transit_duration = self.config.transport.picking_to_shipping_buffer_s
+        arrival_time = round(event.sim_time + transit_duration, 6)
+        tpo = TransportOrder(
+            id=tpo_id,
+            state_id=self.state_id,
+            tpo_number=f"TPO-{tpo_seq:06d}",
+            lu_id=outbound_lu.id,
+            related_pio_id=pio.id,
+            source_zone=station.station_code if station else "PICKING",
+            target_zone=StorageAreaType.SHIPPING_BUFFER.value,
+            priority=10,
+            transit_duration_s=transit_duration,
+            status=OrderStatus.IN_PROGRESS,
+            release_time=event.sim_time,
+            start_time=event.sim_time,
+            arrival_time=arrival_time,
+        )
+        uow.orders.save_transport_order(tpo)
+        outbound_lu.current_station_id = None
+        outbound_lu.in_transit_tpo_id = tpo.id
+        uow.inventory.save_loading_unit(outbound_lu)
+
+        seq = uow.states.next_event_sequence_id(state)
+        self.schedule_event(
+            SimEvent(
+                sim_time=arrival_time,
+                priority=10,
+                sequence_id=seq,
+                event_type=EventType.TPO_ARRIVAL,
+                entity_id=tpo.id,
+            )
+        )
+        uow.states.save(state)
 
     # =========================================================================
-    # Dispatcher
+    # Dispatcher & Run Slice Loop
     # =========================================================================
 
     def handle_event(self, event: SimEvent, uow: UnitOfWork) -> None:
@@ -298,5 +832,37 @@ class SCPEngine:
             raise ValueError(f"Unknown or unhandled event type: {event.event_type}")
 
     def run_slice(self, target_sim_time: float) -> EngineBatchSummary:
-        """Runs simulation up to target_sim_time."""
-        raise NotImplementedError("run_slice implemented in Task 2")
+        """Executes all discrete events up to target_sim_time in strict chronological order."""
+        start_wall = time.perf_counter()
+        target_sim_time = round(float(target_sim_time), 6)
+        events_processed = 0
+
+        self._orders_completed_in_slice = 0
+        self._cases_picked_in_slice = 0
+        self._pallets_depalletized_in_slice = 0
+
+        while self.events and self.events[0].sim_time <= target_sim_time:
+            ev = self.pop_event()
+            self.clock.sim_time = ev.sim_time
+            with self.db.unit_of_work() as uow:
+                self.handle_event(ev, uow)
+            events_processed += 1
+
+        self.clock.sim_time = target_sim_time
+        with self.db.unit_of_work() as uow:
+            state = uow.states.get_by_id(self.state_id)
+            if state:
+                state.sim_time = target_sim_time
+                state.rng_state_json = uow.states.export_rng_state(self.rng)
+                uow.states.save(state)
+            self._sync_heap_to_db(uow)
+
+        wall_duration = time.perf_counter() - start_wall
+        return EngineBatchSummary(
+            target_sim_time=target_sim_time,
+            events_processed=events_processed,
+            orders_completed=self._orders_completed_in_slice,
+            cases_picked=self._cases_picked_in_slice,
+            pallets_depalletized=self._pallets_depalletized_in_slice,
+            wall_duration_s=wall_duration,
+        )
