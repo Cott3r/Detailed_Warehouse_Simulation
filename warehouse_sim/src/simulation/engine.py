@@ -14,6 +14,7 @@ from warehouse_sim.src.database import DatabaseManager, UnitOfWork
 from warehouse_sim.src.generators.pio_generator import PickingOrderGenerator
 from warehouse_sim.src.models import (
     CheckpointType,
+    InvalidRewindTargetError,
     LoadingAidType,
     LoadingUnit,
     LoadingUnitItem,
@@ -23,6 +24,7 @@ from warehouse_sim.src.models import (
     PickingOrderLine,
     RepackingOrder,
     RepackingStation,
+    SimulationCheckpoint,
     SimulationEventRecord,
     SimulationState,
     StationType,
@@ -88,27 +90,7 @@ class SCPEngine:
             if state is None:
                 raise ValueError(f"SimulationState {state_id} not found in database.")
 
-            self.clock.sim_time = round(state.sim_time, 6)
-            self.rng = uow.states.create_seeded_rng(state.master_seed, state.rng_state_json)
-            self.generator = PickingOrderGenerator(config.pio_generator, self.rng)
-
-            # Load pending events from database
-            records = uow.states.get_events(state_id)
-            valid_event_types = {e.value for e in EventType}
-            self.events: list[SimEvent] = []
-            for r in records:
-                if r.event_type in valid_event_types:
-                    payload = json.loads(r.payload_json) if r.payload_json else {}
-                    ev = SimEvent(
-                        sim_time=r.sim_time,
-                        priority=r.priority,
-                        sequence_id=r.sequence_id,
-                        event_type=EventType(r.event_type),
-                        entity_id=r.entity_id,
-                        payload=payload,
-                    )
-                    self.events.append(ev)
-            heapq.heapify(self.events)
+            self._rebuild_in_memory_state(state, uow)
 
     # =========================================================================
     # Heap Operations
@@ -236,22 +218,12 @@ class SCPEngine:
         )
 
     def _handle_auto_save_checkpoint(self, event: SimEvent, uow: UnitOfWork) -> None:
-        """Creates an auto checkpoint and schedules the next auto checkpoint."""
+        """Creates an auto checkpoint, enforces retention limit, and schedules the next auto checkpoint."""
         state = uow.states.get_by_id(self.state_id)
         if state is None:
             raise ValueError(f"State {self.state_id} not found")
 
-        state.sim_time = event.sim_time
-        state.rng_state_json = uow.states.export_rng_state(self.rng)
-        uow.states.save(state)
-
-        self._sync_heap_to_db(uow)
-        uow.states.create_checkpoint(
-            active_state_id=self.state_id,
-            checkpoint_name=f"auto_{int(event.sim_time)}",
-            checkpoint_type=CheckpointType.AUTO,
-        )
-
+        # Schedule next AUTO_SAVE_CHECKPOINT so it is preserved in event queue and snapshot
         next_time = round(event.sim_time + self.config.clock.checkpoint_interval_sim_s, 6)
         seq = uow.states.next_event_sequence_id(state)
         self.schedule_event(
@@ -261,6 +233,12 @@ class SCPEngine:
                 sequence_id=seq,
                 event_type=EventType.AUTO_SAVE_CHECKPOINT,
             )
+        )
+
+        self.create_checkpoint(
+            checkpoint_name=f"AUTO-{int(event.sim_time)}",
+            checkpoint_type=CheckpointType.AUTO,
+            uow=uow,
         )
 
     # =========================================================================
@@ -866,3 +844,152 @@ class SCPEngine:
             pallets_depalletized=self._pallets_depalletized_in_slice,
             wall_duration_s=wall_duration,
         )
+
+    # =========================================================================
+    # Checkpointing, Rewind & Genesis Restart
+    # =========================================================================
+
+    def _rebuild_in_memory_state(self, state: SimulationState, uow: UnitOfWork) -> None:
+        """Re-initializes in-memory engine state (clock, RNG, PIO generator, min-heap) from DB state."""
+        self.clock.sim_time = round(state.sim_time, 6)
+        self.clock.status = state.status
+        self.rng = uow.states.create_seeded_rng(state.master_seed, state.rng_state_json)
+        self.generator = PickingOrderGenerator(self.config.pio_generator, self.rng)
+
+        records = uow.states.get_events(self.state_id)
+        valid_event_types = {e.value for e in EventType}
+        self.events = []
+        for r in records:
+            if r.event_type in valid_event_types:
+                payload = json.loads(r.payload_json) if r.payload_json else {}
+                ev = SimEvent(
+                    sim_time=r.sim_time,
+                    priority=r.priority,
+                    sequence_id=r.sequence_id,
+                    event_type=EventType(r.event_type),
+                    entity_id=r.entity_id,
+                    payload=payload,
+                )
+                self.events.append(ev)
+        heapq.heapify(self.events)
+
+        self._orders_completed_in_slice = 0
+        self._cases_picked_in_slice = 0
+        self._pallets_depalletized_in_slice = 0
+
+    def _prune_auto_checkpoints(self, uow: UnitOfWork) -> None:
+        """Enforces max_retained_auto_checkpoints limit without pruning GENESIS or MANUAL checkpoints."""
+        checkpoints = uow.states.list_checkpoints(self.state_id)
+        auto_ckpts = [c for c in checkpoints if c.checkpoint_type == CheckpointType.AUTO]
+        auto_ckpts.sort(key=lambda c: (c.sim_time, c.created_at))
+        max_retained = self.config.clock.max_retained_auto_checkpoints
+        if len(auto_ckpts) > max_retained:
+            excess = len(auto_ckpts) - max_retained
+            for old_ckpt in auto_ckpts[:excess]:
+                uow.states.delete_checkpoint(old_ckpt)
+
+    def create_checkpoint(
+        self,
+        checkpoint_name: str,
+        checkpoint_type: CheckpointType = CheckpointType.MANUAL,
+        uow: Optional[UnitOfWork] = None,
+    ) -> SimulationCheckpoint:
+        """Creates an immutable snapshot checkpoint and records SimulationCheckpoint."""
+        if uow is not None:
+            return self._create_checkpoint_in_uow(checkpoint_name, checkpoint_type, uow)
+        with self.db.unit_of_work() as work:
+            return self._create_checkpoint_in_uow(checkpoint_name, checkpoint_type, work)
+
+    def _create_checkpoint_in_uow(
+        self,
+        checkpoint_name: str,
+        checkpoint_type: CheckpointType,
+        uow: UnitOfWork,
+    ) -> SimulationCheckpoint:
+        state = uow.states.get_by_id(self.state_id)
+        if state is None:
+            raise ValueError(f"SimulationState {self.state_id} not found")
+
+        state.sim_time = round(self.clock.sim_time, 6)
+        state.rng_state_json = uow.states.export_rng_state(self.rng)
+        uow.states.save(state)
+
+        self._sync_heap_to_db(uow)
+
+        ckpt = uow.states.create_checkpoint(
+            active_state_id=self.state_id,
+            checkpoint_name=checkpoint_name,
+            checkpoint_type=checkpoint_type,
+        )
+
+        if checkpoint_type == CheckpointType.AUTO:
+            self._prune_auto_checkpoints(uow)
+
+        return ckpt
+
+    def revert_to_checkpoint(
+        self,
+        checkpoint_id: UUID,
+        prune_future_checkpoints: bool = True,
+    ) -> SimulationState:
+        """Reverts active simulation state to a previously saved checkpoint snapshot."""
+        with self.db.unit_of_work() as uow:
+            state = uow.states.restore_checkpoint_into_active(
+                active_state_id=self.state_id,
+                checkpoint_id=checkpoint_id,
+                prune_future_checkpoints=prune_future_checkpoints,
+            )
+            self._rebuild_in_memory_state(state, uow)
+            return state
+
+    def restart_from_genesis(self) -> SimulationState:
+        """Resets active simulation state to t=0.0 GENESIS snapshot and prunes all subsequent checkpoints."""
+        with self.db.unit_of_work() as uow:
+            state = uow.states.reset_to_genesis(self.state_id)
+            self._rebuild_in_memory_state(state, uow)
+            return state
+
+    def rewind_to_time(
+        self,
+        target_sim_time: float,
+        prune_future_checkpoints: bool = True,
+    ) -> SimulationState:
+        """Rewinds active state to an arbitrary historical virtual timestamp via nearest checkpoint rollback and replay."""
+        current_sim_time = round(float(self.clock.sim_time), 6)
+        target_sim_time = round(float(target_sim_time), 6)
+        if target_sim_time < 0.0 or target_sim_time > current_sim_time:
+            raise InvalidRewindTargetError(
+                f"Target sim_time {target_sim_time} is out of bounds [0.0, {current_sim_time}]"
+            )
+
+        # Fast shortcuts (Doc 04:168-169)
+        if target_sim_time == current_sim_time:
+            with self.db.unit_of_work() as uow:
+                state = uow.states.get_by_id(self.state_id)
+                if state is None:
+                    raise ValueError(f"State {self.state_id} not found")
+                return state
+
+        if target_sim_time == 0.0:
+            return self.restart_from_genesis()
+
+        # Find nearest checkpoint <= target_sim_time
+        with self.db.unit_of_work() as uow:
+            ckpt = uow.states.find_nearest_checkpoint_before(self.state_id, target_sim_time)
+            if ckpt is None:
+                raise InvalidRewindTargetError(f"No checkpoint found <= {target_sim_time}")
+            ckpt_id = ckpt.id
+            ckpt_time = round(ckpt.sim_time, 6)
+
+        # Revert active state to nearest prior checkpoint
+        self.revert_to_checkpoint(ckpt_id, prune_future_checkpoints=prune_future_checkpoints)
+
+        # Deterministically replay events up to target_sim_time if checkpoint was strictly earlier
+        if ckpt_time < target_sim_time:
+            self.run_slice(target_sim_time)
+
+        with self.db.unit_of_work() as uow:
+            state = uow.states.get_by_id(self.state_id)
+            if state is None:
+                raise ValueError(f"State {self.state_id} not found")
+            return state

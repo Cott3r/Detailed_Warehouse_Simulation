@@ -172,8 +172,13 @@ class StateRepository:
         return checkpoint
 
     def delete_checkpoint(self, checkpoint: SimulationCheckpoint) -> None:
+        snap_id = checkpoint.snapshot_state_id
         self.session.delete(checkpoint)
         self.session.flush()
+        snap_state = self.get_by_id(snap_id)
+        if snap_state:
+            self.session.delete(snap_state)
+            self.session.flush()
 
     def get_events(self, state_id: UUID) -> List[SimulationEventRecord]:
         stmt = (
