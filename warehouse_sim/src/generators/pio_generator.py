@@ -33,6 +33,7 @@ __all__ = [
     "BasePIOGenerationStrategy",
     "PIOStrategyRegistry",
     "StatisticalMultiSKUStrategy",
+    "ABCVelocityWeightedStrategy",
     "sample_distribution",
     "UnknownPIOStrategyError",
     "IncompatibleCubatureError",
@@ -191,6 +192,15 @@ class StatisticalMultiSKUStrategy(BasePIOGenerationStrategy):
                         f"({context.target_cubature.max_load_volume_m3:.6f} m3)"
                     )
 
+    def _select_skus(
+        self,
+        sorted_items: list[Item],
+        sku_count: int,
+    ) -> list[Item]:
+        """Selects sku_count distinct items from sorted_items uniformly without replacement."""
+        chosen_indices = self.rng.choice(len(sorted_items), size=sku_count, replace=False)
+        return [sorted_items[i] for i in chosen_indices]
+
     def generate_orders(
         self,
         context: PIOGenerationContext,
@@ -218,12 +228,27 @@ class StatisticalMultiSKUStrategy(BasePIOGenerationStrategy):
         else:
             effective_batch_size = max(1, int(batch_size))
 
+        overflow_mode = str(
+            self.config.custom_options.get("cubature_overflow_mode", "split")
+        ).lower().strip()
+        max_vol = context.target_cubature.max_load_volume_m3
+        max_wt = context.target_cubature.max_weight_kg
+
+        def _pack_pattern_key(cand: tuple[Item, PackagingVersion, int]):
+            cand_item, cand_pkv, _ = cand
+            density = cand_item.weight_kg_per_case / max(1e-9, cand_pkv.case_volume_m3)
+            layer_weight = cand_pkv.cases_per_layer * cand_item.weight_kg_per_case
+            return (
+                -round(density, 6),
+                -round(layer_weight, 6),
+                -round(cand_pkv.case_volume_m3, 6),
+                cand_item.item_number,
+            )
+
         results: list[tuple[PickingOrder, list[PickingOrderLine]]] = []
+        order_counter = order_offset
 
-        for idx in range(1, effective_batch_size + 1):
-            order_idx = order_offset + idx
-            order_id = uuid5(context.state_id, f"PIO:{order_idx}")
-
+        for _ in range(effective_batch_size):
             # Sample distinct SKU count K
             sku_count = sample_distribution(
                 self.rng,
@@ -233,9 +258,8 @@ class StatisticalMultiSKUStrategy(BasePIOGenerationStrategy):
                 max_val=len(sorted_items),
             )
 
-            # Select K distinct items canonically
-            chosen_indices = self.rng.choice(len(sorted_items), size=sku_count, replace=False)
-            chosen_items = [sorted_items[i] for i in chosen_indices]
+            # Select K distinct items
+            chosen_items = self._select_skus(sorted_items, sku_count)
 
             line_candidates: list[tuple[Item, PackagingVersion, int]] = []
             for item in chosen_items:
@@ -260,62 +284,194 @@ class StatisticalMultiSKUStrategy(BasePIOGenerationStrategy):
                 )
                 line_candidates.append((item, resolved_pkv, cases_required))
 
-            # Pack-pattern sorting:
-            # (-round(density, 6), -round(layer_weight, 6), -round(pkv.case_volume_m3, 6), item.item_number)
-            def _pack_pattern_key(cand: tuple[Item, PackagingVersion, int]):
-                cand_item, cand_pkv, _ = cand
-                density = cand_item.weight_kg_per_case / max(1e-9, cand_pkv.case_volume_m3)
-                layer_weight = cand_pkv.cases_per_layer * cand_item.weight_kg_per_case
-                return (
-                    -round(density, 6),
-                    -round(layer_weight, 6),
-                    -round(cand_pkv.case_volume_m3, 6),
-                    cand_item.item_number,
+            # Initial pack-pattern sort of candidates (densest/heaviest first)
+            sorted_candidates = sorted(line_candidates, key=_pack_pattern_key)
+
+            # Partition into pallets based on cubature overflow_mode
+            pallets: list[list[tuple[Item, PackagingVersion, int]]] = []
+            if overflow_mode == "cap":
+                current_vol = 0.0
+                current_wt = 0.0
+                capped_lines: list[tuple[Item, PackagingVersion, int]] = []
+                for cand_item, cand_pkv, cases in sorted_candidates:
+                    rem_vol = max_vol - current_vol
+                    rem_wt = max_wt - current_wt
+                    if rem_vol <= 1e-9 or rem_wt <= 1e-9:
+                        continue
+                    case_vol = cand_pkv.case_volume_m3
+                    case_wt = cand_item.weight_kg_per_case
+                    fit_vol = int((rem_vol + 1e-6) / case_vol)
+                    fit_wt = int((rem_wt + 1e-6) / case_wt)
+                    fit_cases = min(cases, fit_vol, fit_wt)
+                    if fit_cases > 0:
+                        capped_lines.append((cand_item, cand_pkv, fit_cases))
+                        current_vol += fit_cases * case_vol
+                        current_wt += fit_cases * case_wt
+                if capped_lines:
+                    pallets.append(capped_lines)
+            elif overflow_mode == "split":
+                current_vol = 0.0
+                current_wt = 0.0
+                current_pallet_lines: list[tuple[Item, PackagingVersion, int]] = []
+                for cand_item, cand_pkv, cases in sorted_candidates:
+                    cases_remaining = cases
+                    case_vol = cand_pkv.case_volume_m3
+                    case_wt = cand_item.weight_kg_per_case
+                    while cases_remaining > 0:
+                        rem_vol = max_vol - current_vol
+                        rem_wt = max_wt - current_wt
+                        fit_vol = int((rem_vol + 1e-6) / case_vol)
+                        fit_wt = int((rem_wt + 1e-6) / case_wt)
+                        fit_cases = min(cases_remaining, fit_vol, fit_wt)
+                        if fit_cases > 0:
+                            current_pallet_lines.append((cand_item, cand_pkv, fit_cases))
+                            current_vol += fit_cases * case_vol
+                            current_wt += fit_cases * case_wt
+                            cases_remaining -= fit_cases
+                        if cases_remaining > 0:
+                            if current_pallet_lines:
+                                pallets.append(current_pallet_lines)
+                                current_pallet_lines = []
+                                current_vol = 0.0
+                                current_wt = 0.0
+                if current_pallet_lines:
+                    pallets.append(current_pallet_lines)
+            else:
+                raise ValueError(
+                    f"Unsupported cubature_overflow_mode '{overflow_mode}'. Must be 'split' or 'cap'."
                 )
 
-            sorted_lines = sorted(line_candidates, key=_pack_pattern_key)
+            # Build PickingOrder and PickingOrderLine objects for each resulting pallet
+            for pallet_lines in pallets:
+                order_counter += 1
+                order_id = uuid5(context.state_id, f"PIO:{order_counter}")
 
-            # Construct PickingOrderLine objects
-            order_lines: list[PickingOrderLine] = []
-            for seq_idx, (cand_item, cand_pkv, cases) in enumerate(sorted_lines):
-                line_id = uuid5(order_id, f"POL:{seq_idx + 1}")
-                line = PickingOrderLine(
-                    id=line_id,
+                # Ensure strict pack-pattern sort on this pallet
+                sorted_pallet = sorted(pallet_lines, key=_pack_pattern_key)
+                order_lines: list[PickingOrderLine] = []
+                for seq_idx, (cand_item, cand_pkv, cases) in enumerate(sorted_pallet):
+                    line_id = uuid5(order_id, f"POL:{seq_idx + 1}")
+                    line = PickingOrderLine(
+                        id=line_id,
+                        state_id=context.state_id,
+                        pio_id=order_id,
+                        item_id=cand_item.id,
+                        pkv_id=cand_pkv.id,
+                        cases_required=cases,
+                        cases_allocated_in_reserve=0,
+                        cases_picked=0,
+                        sequence_index=seq_idx,
+                    )
+                    order_lines.append(line)
+
+                total_cases = sum(l.cases_required for l in order_lines)
+                planned_start = round(
+                    context.current_sim_time + self.config.planned_start_lead_time_s, 6
+                )
+                est_duration = round(
+                    total_cases * context.fastest_picking_case_time_s
+                    + context.picking_reserve_to_station_transit_s,
+                    6,
+                )
+                planned_finish = round(planned_start + est_duration, 6)
+                latest_finish = round(planned_finish + self.config.staging_slack_time_s, 6)
+
+                order = PickingOrder(
+                    id=order_id,
                     state_id=context.state_id,
-                    pio_id=order_id,
-                    item_id=cand_item.id,
-                    pkv_id=cand_pkv.id,
-                    cases_required=cases,
-                    cases_allocated_in_reserve=0,
-                    cases_picked=0,
-                    sequence_index=seq_idx,
+                    pio_number=f"PIO-{order_counter:06d}",
+                    target_cubature_id=context.target_cubature.id,
+                    status=OrderStatus.PLANNED,
+                    total_cases_required=total_cases,
+                    total_cases_picked=0,
+                    planned_start_time=planned_start,
+                    estimated_duration=est_duration,
+                    planned_finish_time=planned_finish,
+                    latest_finish_time=latest_finish,
+                    lines=order_lines,
                 )
-                order_lines.append(line)
-
-            total_cases = sum(l.cases_required for l in order_lines)
-            planned_start = round(context.current_sim_time + self.config.planned_start_lead_time_s, 6)
-            est_duration = round(
-                total_cases * context.fastest_picking_case_time_s
-                + context.picking_reserve_to_station_transit_s,
-                6,
-            )
-            planned_finish = round(planned_start + est_duration, 6)
-            latest_finish = round(planned_finish + self.config.staging_slack_time_s, 6)
-
-            order = PickingOrder(
-                id=order_id,
-                state_id=context.state_id,
-                pio_number=f"PIO-{order_idx:06d}",
-                target_cubature_id=context.target_cubature.id,
-                status=OrderStatus.PLANNED,
-                total_cases_required=total_cases,
-                total_cases_picked=0,
-                planned_start_time=planned_start,
-                estimated_duration=est_duration,
-                planned_finish_time=planned_finish,
-                latest_finish_time=latest_finish,
-                lines=order_lines,
-            )
-            results.append((order, order_lines))
+                results.append((order, order_lines))
 
         return results
+
+
+@PIOStrategyRegistry.register("abc_velocity_weighted")
+class ABCVelocityWeightedStrategy(StatisticalMultiSKUStrategy):
+    """ABC velocity-weighted multi-SKU PIO generation strategy.
+
+    Biases SKU selection toward high-velocity items according to configured
+    ABC class weights (default: A=70%, B=20%, C=10%) with optional seasonal multipliers.
+    """
+
+    def _compute_item_probabilities(
+        self,
+        sorted_items: list[Item],
+    ) -> np.ndarray:
+        raw_weights_dict = self.config.custom_options.get(
+            "abc_weights", {"A": 0.70, "B": 0.20, "C": 0.10}
+        )
+        class_weights: dict[str, float] = {
+            str(k).upper().strip(): float(v) for k, v in raw_weights_dict.items()
+        }
+
+        # Apply seasonal multiplier if present
+        seasonal_mult = self.config.custom_options.get("seasonal_multiplier", 1.0)
+        if isinstance(seasonal_mult, (int, float)):
+            class_weights["A"] = class_weights.get("A", 0.70) * float(seasonal_mult)
+        elif isinstance(seasonal_mult, dict):
+            for k, v in seasonal_mult.items():
+                class_weights[str(k).upper().strip()] = class_weights.get(
+                    str(k).upper().strip(), 0.0
+                ) * float(v)
+
+        # Count available items per class in sorted_items
+        class_counts: dict[str, int] = {}
+        for it in sorted_items:
+            cls_name = (it.abc_class or "C").upper().strip()
+            class_counts[cls_name] = class_counts.get(cls_name, 0) + 1
+
+        # Keep weights only for classes that have available items
+        available_class_weights: dict[str, float] = {}
+        for cls_name, count in class_counts.items():
+            if count > 0:
+                available_class_weights[cls_name] = max(0.0, class_weights.get(cls_name, 0.0))
+
+        total_weight = sum(available_class_weights.values())
+        if total_weight <= 0:
+            return np.ones(len(sorted_items), dtype=np.float64) / len(sorted_items)
+
+        # Normalized class weights across available classes
+        normalized_class_weights = {
+            cls_name: wt / total_weight for cls_name, wt in available_class_weights.items()
+        }
+
+        # Calculate individual item probability: normalized_class_weight / count_in_class
+        item_probs = np.zeros(len(sorted_items), dtype=np.float64)
+        for idx, it in enumerate(sorted_items):
+            cls_name = (it.abc_class or "C").upper().strip()
+            count = class_counts[cls_name]
+            cls_prob = normalized_class_weights.get(cls_name, 0.0)
+            item_probs[idx] = cls_prob / count
+
+        # Normalize across items to ensure sum == 1.0
+        sum_probs = np.sum(item_probs)
+        if sum_probs > 0:
+            item_probs = item_probs / sum_probs
+        else:
+            item_probs = np.ones(len(sorted_items), dtype=np.float64) / len(sorted_items)
+
+        return item_probs
+
+    def _select_skus(
+        self,
+        sorted_items: list[Item],
+        sku_count: int,
+    ) -> list[Item]:
+        item_probs = self._compute_item_probabilities(sorted_items)
+        chosen_indices = self.rng.choice(
+            len(sorted_items),
+            size=sku_count,
+            replace=False,
+            p=item_probs,
+        )
+        return [sorted_items[i] for i in chosen_indices]
