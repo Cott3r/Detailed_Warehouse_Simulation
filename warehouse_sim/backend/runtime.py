@@ -1,0 +1,791 @@
+"""Runtime manager, execution coordinator, and deep entity inspection for FastAPI."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any, Optional
+from uuid import UUID
+
+import yaml
+from sqlmodel import select
+from starlette.websockets import WebSocket
+
+from warehouse_sim.backend.schemas import (
+    CheckpointSummaryDTO,
+    EntityInspectorDetail,
+    ProfileWithStatesDTO,
+    SavedStateItem,
+    WarehouseSnapshotPayload,
+)
+from warehouse_sim.src.config_schema import load_warehouse_config
+from warehouse_sim.src.database import DatabaseManager
+from warehouse_sim.src.models import (
+    DomainError,
+    Item,
+    LoadingAid,
+    LoadingUnit,
+    LoadingUnitCubature,
+    LoadingUnitItem,
+    MovementLog,
+    PackagingVersion,
+    PickingOrder,
+    PickingOrderLine,
+    RepackingOrder,
+    RepackingStation,
+    SimulationProfile,
+    SimulationState,
+    StorageArea,
+    StorageAreaType,
+    TransportOrder,
+)
+from warehouse_sim.src.services.sim_service import (
+    CheckpointNotFoundError,
+    ProfileNotFoundError,
+    SimulationManager,
+    SimulationStateConflictError,
+    StateNotFoundError,
+    _checkpoint_to_summary_dto,
+    normalize_db_url,
+)
+
+# =============================================================================
+# Custom Domain Exceptions
+# =============================================================================
+
+
+class EntityNotFoundError(DomainError):
+    """Raised when an inspected entity cannot be resolved in the active state."""
+
+
+# =============================================================================
+# Profile Runner
+# =============================================================================
+
+
+class ProfileRunner:
+    """Manages active simulation lifecycle, thread synchronization, and WebSocket clients for a warehouse profile."""
+
+    def __init__(self, profile_name: str, manager: SimulationManager) -> None:
+        self.profile_name = profile_name
+        self.manager = manager
+        self.lock = asyncio.Lock()
+        self.ws_clients: set[WebSocket] = set()
+
+    async def execute_control(
+        self,
+        action: str,
+        speed: Optional[float] = None,
+        step_seconds: Optional[float] = None,
+        checkpoint_name: Optional[str] = None,
+        target_sim_time: Optional[float] = None,
+    ) -> WarehouseSnapshotPayload:
+        """Dispatches simulation lifecycle commands to SimulationManager via worker threads."""
+        async with self.lock:
+            if action == "start":
+                await asyncio.to_thread(self.manager.start)
+            elif action == "pause":
+                await asyncio.to_thread(self.manager.pause)
+            elif action == "resume":
+                await asyncio.to_thread(self.manager.resume)
+            elif action == "step":
+                delta = step_seconds if step_seconds is not None else 10.0
+                await asyncio.to_thread(self.manager.step, delta)
+            elif action == "set_speed":
+                if speed is None:
+                    raise ValueError("Speed parameter is required for 'set_speed' action.")
+                await asyncio.to_thread(self.manager.set_speed, speed)
+            elif action == "save_state":
+                await asyncio.to_thread(self.manager.save_state, checkpoint_name)
+            elif action == "rewind":
+                if target_sim_time is None:
+                    raise ValueError("target_sim_time parameter is required for 'rewind' action.")
+                await asyncio.to_thread(self.manager.rewind_to_time, target_sim_time)
+            elif action == "restart":
+                await asyncio.to_thread(self.manager.restart_state)
+            else:
+                raise ValueError(f"Unknown control action '{action}'.")
+
+            return await asyncio.to_thread(self.manager.get_snapshot)
+
+    async def trigger_pio_batch(
+        self,
+        count: Optional[int] = None,
+        avg_items_needed: Optional[float] = None,
+        simultaneous_items_picked: Optional[int] = None,
+        avg_cases_per_item: Optional[float] = None,
+    ) -> tuple[list[str], WarehouseSnapshotPayload]:
+        """Dispatches dynamic order generation to SimulationManager."""
+        async with self.lock:
+            orders = await asyncio.to_thread(
+                self.manager.trigger_pio_batch,
+                count=count,
+                avg_items_needed=avg_items_needed,
+                simultaneous_items_picked=simultaneous_items_picked,
+                avg_cases_per_item=avg_cases_per_item,
+            )
+            pio_numbers = [o.pio_number for o in orders]
+            snapshot = await asyncio.to_thread(self.manager.get_snapshot)
+            return pio_numbers, snapshot
+
+    async def inspect_entity(
+        self, entity_id: str, sim_time: Optional[float] = None
+    ) -> EntityInspectorDetail:
+        """Resolves deep inspection metadata for Loading Units, Stations, Orders, or Zones."""
+        return await asyncio.to_thread(self._inspect_entity_sync, entity_id, sim_time)
+
+    def _inspect_entity_sync(
+        self, entity_id: str, sim_time: Optional[float] = None
+    ) -> EntityInspectorDetail:
+        state_id = self.manager._active_state_id
+        if state_id is None:
+            raise StateNotFoundError("No active state initialized.")
+
+        parsed_uuid: Optional[UUID] = None
+        try:
+            parsed_uuid = UUID(entity_id)
+        except (ValueError, AttributeError):
+            parsed_uuid = None
+
+        with self.manager.db.unit_of_work() as uow:
+            # 1. LoadingUnit (UUID or lu_barcode)
+            lu: Optional[LoadingUnit] = None
+            if parsed_uuid is not None:
+                lu = uow.session.exec(
+                    select(LoadingUnit).where(
+                        LoadingUnit.state_id == state_id, LoadingUnit.id == parsed_uuid
+                    )
+                ).first()
+            if not lu:
+                lu = uow.session.exec(
+                    select(LoadingUnit).where(
+                        LoadingUnit.state_id == state_id, LoadingUnit.lu_barcode == entity_id
+                    )
+                ).first()
+
+            if lu is not None:
+                loading_aid = uow.session.get(LoadingAid, lu.loading_aid_id)
+                cubature = uow.session.get(LoadingUnitCubature, lu.cubature_id)
+                items_lines = uow.session.exec(
+                    select(LoadingUnitItem).where(LoadingUnitItem.lu_id == lu.id)
+                ).all()
+
+                items_list: list[dict[str, Any]] = []
+                primary_pkv: Optional[PackagingVersion] = None
+                for line in items_lines:
+                    item_obj = uow.session.get(Item, line.item_id)
+                    pkv_obj = uow.session.get(PackagingVersion, line.pkv_id)
+                    if primary_pkv is None and pkv_obj is not None:
+                        primary_pkv = pkv_obj
+                    items_list.append(
+                        {
+                            "item_id": str(line.item_id),
+                            "item_number": item_obj.item_number if item_obj else "UNKNOWN",
+                            "description": item_obj.description if item_obj else "",
+                            "pkv_id": str(line.pkv_id),
+                            "pkv_code": pkv_obj.pkv_code if pkv_obj else "UNKNOWN",
+                            "case_quantity": line.case_quantity,
+                            "layer_quantity": line.layer_quantity,
+                        }
+                    )
+
+                pkv_dict = (
+                    {
+                        "pkv_code": primary_pkv.pkv_code,
+                        "description": primary_pkv.description,
+                        "cases_per_layer": primary_pkv.cases_per_layer,
+                        "layers_per_pallet": primary_pkv.layers_per_pallet,
+                        "total_cases_per_pallet": primary_pkv.total_cases_per_pallet,
+                        "case_weight_kg": primary_pkv.case_weight_kg,
+                        "case_length_m": primary_pkv.case_length_m,
+                        "case_width_m": primary_pkv.case_width_m,
+                        "case_height_m": primary_pkv.case_height_m,
+                        "case_volume_m3": primary_pkv.case_volume_m3,
+                    }
+                    if primary_pkv
+                    else None
+                )
+
+                cub_dict = (
+                    {
+                        "cubature_code": cubature.cubature_code,
+                        "description": cubature.description,
+                        "max_load_volume_m3": cubature.max_load_volume_m3,
+                        "max_total_volume_m3": cubature.max_total_volume_m3,
+                        "max_weight_kg": cubature.max_weight_kg,
+                        "current_load_volume_m3": lu.current_load_volume_m3,
+                        "current_total_volume_m3": lu.current_total_volume_m3,
+                    }
+                    if cubature
+                    else None
+                )
+
+                order_lineage = None
+                if lu.allocated_to_order_id is not None:
+                    pio = uow.session.get(PickingOrder, lu.allocated_to_order_id)
+                    if pio is not None:
+                        order_lineage = {
+                            "order_type": "PIO",
+                            "order_id": str(pio.id),
+                            "order_number": pio.pio_number,
+                            "status": pio.status.value,
+                        }
+                    else:
+                        rpo = uow.session.get(RepackingOrder, lu.allocated_to_order_id)
+                        if rpo is not None:
+                            order_lineage = {
+                                "order_type": "RPO",
+                                "order_id": str(rpo.id),
+                                "order_number": rpo.rpo_number,
+                                "status": rpo.status.value,
+                            }
+
+                status_str = (
+                    lu.current_area_type.value
+                    if lu.current_area_type
+                    else ("IN_TRANSIT" if lu.in_transit_tpo_id else "AT_STATION")
+                )
+
+                general_info: dict[str, Any] = {
+                    "barcode": lu.lu_barcode,
+                    "loading_aid_name": loading_aid.name if loading_aid else None,
+                    "loading_aid_type": loading_aid.aid_type.value if loading_aid else None,
+                    "current_area": lu.current_area_type.value if lu.current_area_type else None,
+                    "current_station_id": str(lu.current_station_id) if lu.current_station_id else None,
+                    "in_transit_tpo_id": str(lu.in_transit_tpo_id) if lu.in_transit_tpo_id else None,
+                    "is_homogeneous": lu.is_homogeneous,
+                    "is_robot_compatible": lu.is_robot_compatible,
+                    "allocated_to_order_id": str(lu.allocated_to_order_id) if lu.allocated_to_order_id else None,
+                }
+
+                if sim_time is not None:
+                    mv_log = uow.session.exec(
+                        select(MovementLog).where(
+                            MovementLog.state_id == state_id,
+                            MovementLog.lu_barcode == lu.lu_barcode,
+                            MovementLog.enter_sim_time <= sim_time,
+                            (MovementLog.exit_sim_time == None) | (MovementLog.exit_sim_time >= sim_time),  # noqa: E711
+                        )
+                    ).first()
+                    if mv_log is not None:
+                        general_info["sim_time"] = sim_time
+                        general_info["location_or_source"] = mv_log.location_or_source
+                        general_info["target_location"] = mv_log.target_location
+                        general_info["state_type"] = mv_log.state_type.value
+                        if mv_log.corridor_id:
+                            general_info["corridor_id"] = mv_log.corridor_id.value
+
+                return EntityInspectorDetail(
+                    entity_id=str(lu.id),
+                    entity_type="LU",
+                    name=lu.lu_barcode,
+                    status=status_str,
+                    general_info=general_info,
+                    packaging_version=pkv_dict,
+                    cubature=cub_dict,
+                    order_lineage=order_lineage,
+                    items=items_list,
+                    raw_data=lu.model_dump(mode="json"),
+                )
+
+            # 2. RepackingStation (UUID or station_code)
+            sta: Optional[RepackingStation] = None
+            if parsed_uuid is not None:
+                sta = uow.session.exec(
+                    select(RepackingStation).where(
+                        RepackingStation.state_id == state_id, RepackingStation.id == parsed_uuid
+                    )
+                ).first()
+            if not sta:
+                sta = uow.session.exec(
+                    select(RepackingStation).where(
+                        RepackingStation.state_id == state_id, RepackingStation.station_code == entity_id
+                    )
+                ).first()
+
+            if sta is not None:
+                lu_at_st = uow.session.exec(
+                    select(LoadingUnit).where(
+                        LoadingUnit.state_id == state_id,
+                        LoadingUnit.current_station_id == sta.id,
+                    )
+                ).first()
+
+                general_info = {
+                    "station_code": sta.station_code,
+                    "station_type": sta.station_type.value,
+                    "operator_type": sta.operator_type.value,
+                    "processing_time_per_unit_s": sta.processing_time_per_unit_s,
+                    "is_busy": sta.is_busy,
+                    "active_order_id": str(sta.active_order_id) if sta.active_order_id else None,
+                    "available_at_sim_time": sta.available_at_sim_time,
+                    "current_lu_barcode": lu_at_st.lu_barcode if lu_at_st else None,
+                    "current_lu_id": str(lu_at_st.id) if lu_at_st else None,
+                }
+
+                order_lineage = None
+                if sta.active_order_id is not None:
+                    rpo = uow.session.get(RepackingOrder, sta.active_order_id)
+                    if rpo is not None:
+                        order_lineage = {
+                            "order_type": "RPO",
+                            "order_id": str(rpo.id),
+                            "rpo_number": rpo.rpo_number,
+                            "status": rpo.status.value,
+                            "cases_to_yield": rpo.cases_to_yield,
+                            "layers_completed": rpo.layers_completed,
+                        }
+                    else:
+                        pio = uow.session.get(PickingOrder, sta.active_order_id)
+                        if pio is not None:
+                            order_lineage = {
+                                "order_type": "PIO",
+                                "order_id": str(pio.id),
+                                "pio_number": pio.pio_number,
+                                "status": pio.status.value,
+                                "cases_required": pio.total_cases_required,
+                                "cases_picked": pio.total_cases_picked,
+                            }
+
+                return EntityInspectorDetail(
+                    entity_id=str(sta.id),
+                    entity_type="STATION",
+                    name=sta.station_code,
+                    status="BUSY" if sta.is_busy else "IDLE",
+                    general_info=general_info,
+                    order_lineage=order_lineage,
+                    raw_data=sta.model_dump(mode="json"),
+                )
+
+            # 3. PickingOrder (UUID or pio_number)
+            pio_obj: Optional[PickingOrder] = None
+            if parsed_uuid is not None:
+                pio_obj = uow.session.exec(
+                    select(PickingOrder).where(
+                        PickingOrder.state_id == state_id, PickingOrder.id == parsed_uuid
+                    )
+                ).first()
+            if not pio_obj:
+                pio_obj = uow.session.exec(
+                    select(PickingOrder).where(
+                        PickingOrder.state_id == state_id, PickingOrder.pio_number == entity_id
+                    )
+                ).first()
+
+            if pio_obj is not None:
+                lines = uow.session.exec(
+                    select(PickingOrderLine)
+                    .where(PickingOrderLine.pio_id == pio_obj.id)
+                    .order_by(PickingOrderLine.sequence_index)
+                ).all()
+                lines_list = []
+                for l in lines:
+                    it = uow.session.get(Item, l.item_id)
+                    pkv = uow.session.get(PackagingVersion, l.pkv_id)
+                    lines_list.append(
+                        {
+                            "line_sequence": l.line_sequence,
+                            "item_id": str(l.item_id),
+                            "item_number": it.item_number if it else "UNKNOWN",
+                            "description": it.description if it else "",
+                            "pkv_code": pkv.pkv_code if pkv else "UNKNOWN",
+                            "cases_required": l.cases_required,
+                            "cases_allocated_in_reserve": l.cases_allocated_in_reserve,
+                            "cases_picked": l.cases_picked,
+                        }
+                    )
+
+                target_cub = uow.session.get(LoadingUnitCubature, pio_obj.target_cubature_id)
+                cub_dict = (
+                    {
+                        "cubature_code": target_cub.cubature_code,
+                        "description": target_cub.description,
+                        "max_load_volume_m3": target_cub.max_load_volume_m3,
+                        "max_total_volume_m3": target_cub.max_total_volume_m3,
+                        "max_weight_kg": target_cub.max_weight_kg,
+                    }
+                    if target_cub
+                    else None
+                )
+
+                outbound_lu = (
+                    uow.session.get(LoadingUnit, pio_obj.outbound_lu_id)
+                    if pio_obj.outbound_lu_id
+                    else None
+                )
+                sta_obj = (
+                    uow.session.get(RepackingStation, pio_obj.target_station_id)
+                    if pio_obj.target_station_id
+                    else None
+                )
+
+                general_info = {
+                    "pio_number": pio_obj.pio_number,
+                    "status": pio_obj.status.value,
+                    "total_cases_required": pio_obj.total_cases_required,
+                    "total_cases_picked": pio_obj.total_cases_picked,
+                    "target_station_code": sta_obj.station_code if sta_obj else None,
+                    "outbound_lu_barcode": outbound_lu.lu_barcode if outbound_lu else None,
+                    "planned_start_time": pio_obj.planned_start_time,
+                    "planned_finish_time": pio_obj.planned_finish_time,
+                    "latest_finish_time": pio_obj.latest_finish_time,
+                    "actual_start_time": pio_obj.actual_start_time,
+                    "actual_finish_time": pio_obj.actual_finish_time,
+                }
+
+                return EntityInspectorDetail(
+                    entity_id=str(pio_obj.id),
+                    entity_type="PIO",
+                    name=pio_obj.pio_number,
+                    status=pio_obj.status.value,
+                    general_info=general_info,
+                    cubature=cub_dict,
+                    items=lines_list,
+                    raw_data=pio_obj.model_dump(mode="json"),
+                )
+
+            # 4. RepackingOrder (UUID or rpo_number)
+            rpo_obj: Optional[RepackingOrder] = None
+            if parsed_uuid is not None:
+                rpo_obj = uow.session.exec(
+                    select(RepackingOrder).where(
+                        RepackingOrder.state_id == state_id, RepackingOrder.id == parsed_uuid
+                    )
+                ).first()
+            if not rpo_obj:
+                rpo_obj = uow.session.exec(
+                    select(RepackingOrder).where(
+                        RepackingOrder.state_id == state_id, RepackingOrder.rpo_number == entity_id
+                    )
+                ).first()
+
+            if rpo_obj is not None:
+                it = uow.session.get(Item, rpo_obj.item_id)
+                pkv = uow.session.get(PackagingVersion, rpo_obj.pkv_id)
+                src_lu = (
+                    uow.session.get(LoadingUnit, rpo_obj.source_lu_id)
+                    if rpo_obj.source_lu_id
+                    else None
+                )
+                tgt_sta = (
+                    uow.session.get(RepackingStation, rpo_obj.target_station_id)
+                    if rpo_obj.target_station_id
+                    else None
+                )
+
+                pkv_dict = (
+                    {
+                        "pkv_code": pkv.pkv_code,
+                        "description": pkv.description,
+                        "cases_per_layer": pkv.cases_per_layer,
+                        "layers_per_pallet": pkv.layers_per_pallet,
+                        "total_cases_per_pallet": pkv.total_cases_per_pallet,
+                        "case_weight_kg": pkv.case_weight_kg,
+                        "case_volume_m3": pkv.case_volume_m3,
+                    }
+                    if pkv
+                    else None
+                )
+
+                general_info = {
+                    "rpo_number": rpo_obj.rpo_number,
+                    "item_number": it.item_number if it else "UNKNOWN",
+                    "item_description": it.description if it else "",
+                    "layers_to_repack": rpo_obj.layers_to_repack,
+                    "cases_to_yield": rpo_obj.cases_to_yield,
+                    "layers_completed": rpo_obj.layers_completed,
+                    "source_lu_barcode": src_lu.lu_barcode if src_lu else None,
+                    "target_station_code": tgt_sta.station_code if tgt_sta else None,
+                    "planned_start_time": rpo_obj.planned_start_time,
+                    "planned_finish_time": rpo_obj.planned_finish_time,
+                    "latest_finish_time": rpo_obj.latest_finish_time,
+                    "actual_start_time": rpo_obj.actual_start_time,
+                    "actual_finish_time": rpo_obj.actual_finish_time,
+                }
+
+                return EntityInspectorDetail(
+                    entity_id=str(rpo_obj.id),
+                    entity_type="RPO",
+                    name=rpo_obj.rpo_number,
+                    status=rpo_obj.status.value,
+                    general_info=general_info,
+                    packaging_version=pkv_dict,
+                    raw_data=rpo_obj.model_dump(mode="json"),
+                )
+
+            # 5. TransportOrder (UUID or tpo_number)
+            tpo_obj: Optional[TransportOrder] = None
+            if parsed_uuid is not None:
+                tpo_obj = uow.session.exec(
+                    select(TransportOrder).where(
+                        TransportOrder.state_id == state_id, TransportOrder.id == parsed_uuid
+                    )
+                ).first()
+            if not tpo_obj:
+                tpo_obj = uow.session.exec(
+                    select(TransportOrder).where(
+                        TransportOrder.state_id == state_id, TransportOrder.tpo_number == entity_id
+                    )
+                ).first()
+
+            if tpo_obj is not None:
+                lu_obj = (
+                    uow.session.get(LoadingUnit, tpo_obj.lu_id)
+                    if tpo_obj.lu_id
+                    else None
+                )
+                general_info = {
+                    "tpo_number": tpo_obj.tpo_number,
+                    "lu_barcode": lu_obj.lu_barcode if lu_obj else None,
+                    "source_zone": tpo_obj.source_zone,
+                    "target_zone": tpo_obj.target_zone,
+                    "priority": tpo_obj.priority,
+                    "transit_duration_s": tpo_obj.transit_duration_s,
+                    "release_time": tpo_obj.release_time,
+                    "start_time": tpo_obj.start_time,
+                    "arrival_time": tpo_obj.arrival_time,
+                    "related_rpo_id": str(tpo_obj.related_rpo_id) if tpo_obj.related_rpo_id else None,
+                    "related_pio_id": str(tpo_obj.related_pio_id) if tpo_obj.related_pio_id else None,
+                }
+
+                return EntityInspectorDetail(
+                    entity_id=str(tpo_obj.id),
+                    entity_type="TPO",
+                    name=tpo_obj.tpo_number,
+                    status=tpo_obj.status.value,
+                    general_info=general_info,
+                    raw_data=tpo_obj.model_dump(mode="json"),
+                )
+
+            # 6. StorageArea (UUID, name, area_type, or Zone alias)
+            area: Optional[StorageArea] = None
+            if parsed_uuid is not None:
+                area = uow.session.exec(
+                    select(StorageArea).where(
+                        StorageArea.state_id == state_id, StorageArea.id == parsed_uuid
+                    )
+                ).first()
+            if not area:
+                zone_alias_map = {
+                    "ZONE_1_HIGH_BAY": StorageAreaType.HIGH_BAY_RESERVE,
+                    "ZONE_3_SCP_RESERVE": StorageAreaType.PICKING_RESERVE,
+                    "ZONE_5_SHIPPING_BUFFER": StorageAreaType.SHIPPING_BUFFER,
+                }
+                alias_type = zone_alias_map.get(entity_id)
+                if alias_type:
+                    area = uow.session.exec(
+                        select(StorageArea).where(
+                            StorageArea.state_id == state_id, StorageArea.area_type == alias_type
+                        )
+                    ).first()
+                else:
+                    area = uow.session.exec(
+                        select(StorageArea).where(
+                            StorageArea.state_id == state_id,
+                            (StorageArea.name == entity_id) | (StorageArea.area_type == entity_id),
+                        )
+                    ).first()
+
+            if area is not None:
+                status_desc = (
+                    f"{area.current_units_count}/{area.max_capacity_units}"
+                    if area.max_capacity_units
+                    else f"{area.current_units_count} units"
+                )
+                general_info = {
+                    "name": area.name,
+                    "area_type": area.area_type.value,
+                    "max_capacity_units": area.max_capacity_units,
+                    "current_units_count": area.current_units_count,
+                    "reserved_inbound_count": area.reserved_inbound_count,
+                }
+                return EntityInspectorDetail(
+                    entity_id=str(area.id),
+                    entity_type="ZONE",
+                    name=area.name,
+                    status=status_desc,
+                    general_info=general_info,
+                    raw_data=area.model_dump(mode="json"),
+                )
+
+            # 7. Check MovementLog for decommissioned LU
+            mv_log = uow.session.exec(
+                select(MovementLog)
+                .where(
+                    MovementLog.state_id == state_id,
+                    (MovementLog.lu_barcode == entity_id)
+                    | (MovementLog.lu_id == parsed_uuid if parsed_uuid else False),
+                )
+                .order_by(MovementLog.enter_sim_time.desc())
+            ).first()
+
+            if mv_log is not None:
+                general_info = {
+                    "barcode": mv_log.lu_barcode,
+                    "loading_aid_type": mv_log.loading_aid_type.value,
+                    "item_number": mv_log.item_number,
+                    "pkv_code": mv_log.pkv_code,
+                    "quantity_cases": mv_log.quantity_cases,
+                    "quantity_layers": mv_log.quantity_layers,
+                    "is_full_pallet": mv_log.is_full_pallet,
+                    "is_homogeneous": mv_log.is_homogeneous,
+                    "is_robot_compatible": mv_log.is_robot_compatible,
+                    "last_location": mv_log.location_or_source,
+                    "last_target": mv_log.target_location,
+                    "last_state_type": mv_log.state_type.value,
+                    "enter_sim_time": mv_log.enter_sim_time,
+                    "exit_sim_time": mv_log.exit_sim_time,
+                    "order_number": mv_log.order_number,
+                }
+                return EntityInspectorDetail(
+                    entity_id=str(mv_log.lu_id),
+                    entity_type="LU",
+                    name=mv_log.lu_barcode,
+                    status="DECOMMISSIONED" if mv_log.exit_sim_time is not None else mv_log.state_type.value,
+                    general_info=general_info,
+                    raw_data=mv_log.model_dump(mode="json"),
+                )
+
+        raise EntityNotFoundError(f"Entity '{entity_id}' not found.")
+
+
+# =============================================================================
+# Runner Registry
+# =============================================================================
+
+
+class RunnerRegistry:
+    """Central registry of ProfileRunner instances across active warehouse profiles."""
+
+    def __init__(
+        self,
+        db_url: str | Path | None = None,
+        config_dir: Path | None = None,
+    ) -> None:
+        self.db_url = normalize_db_url(db_url)
+        self.db = DatabaseManager(self.db_url)
+        if config_dir is not None:
+            self.config_dir = Path(config_dir).resolve()
+        else:
+            default_p = Path("warehouse_sim/config").resolve()
+            self.config_dir = default_p if default_p.exists() else Path("config").resolve()
+        self._runners: dict[str, ProfileRunner] = {}
+
+    def get_runner(self, profile_id: str) -> Optional[ProfileRunner]:
+        """Looks up an active runner by profile_name or profile UUID."""
+        if profile_id in self._runners:
+            return self._runners[profile_id]
+
+        # Try matching by profile UUID in DB
+        try:
+            p_uuid = UUID(profile_id)
+            with self.db.unit_of_work() as uow:
+                prof = uow.profiles.get_by_id(p_uuid)
+                if prof and prof.name in self._runners:
+                    return self._runners[prof.name]
+        except (ValueError, AttributeError):
+            pass
+
+        return None
+
+    def get_or_create_runner(
+        self, profile_name: str, yaml_path: Optional[str] = None
+    ) -> ProfileRunner:
+        """Retrieves or instantiates a ProfileRunner for the given profile name."""
+        if profile_name in self._runners:
+            return self._runners[profile_name]
+
+        # Resolve YAML path
+        candidate_path: Optional[Path] = None
+        if yaml_path:
+            candidate_path = Path(yaml_path).resolve()
+        else:
+            default_yaml = self.config_dir / f"{profile_name}.yaml"
+            if default_yaml.exists():
+                candidate_path = default_yaml
+            else:
+                for yf in list(self.config_dir.glob("*.yaml")) + list(self.config_dir.glob("*.yml")):
+                    try:
+                        content = yaml.safe_load(yf.read_text(encoding="utf-8"))
+                        if content.get("profile", {}).get("name") == profile_name:
+                            candidate_path = yf
+                            break
+                    except Exception:
+                        continue
+
+        manager = SimulationManager(self.db_url)
+        if candidate_path is not None and candidate_path.exists():
+            manager.load_config(candidate_path)
+        else:
+            # Check if profile already exists in DB
+            with self.db.unit_of_work() as uow:
+                prof = uow.profiles.get_by_name(profile_name)
+                if prof is None:
+                    raise ProfileNotFoundError(f"Configuration profile '{profile_name}' not found on disk or DB.")
+
+        runner = ProfileRunner(profile_name, manager)
+        self._runners[profile_name] = runner
+        return runner
+
+    def list_profiles_with_states(self) -> list[ProfileWithStatesDTO]:
+        """Scans YAML configuration files and returns profiles along with saved states and checkpoints."""
+        profiles_map: dict[str, ProfileWithStatesDTO] = {}
+
+        if self.config_dir.exists():
+            yaml_files = sorted(list(self.config_dir.glob("*.yaml")) + list(self.config_dir.glob("*.yml")))
+            for yf in yaml_files:
+                try:
+                    content = yf.read_text(encoding="utf-8")
+                    parsed = yaml.safe_load(content)
+                    pname = parsed.get("profile", {}).get("name", yf.stem)
+                except Exception:
+                    pname = yf.stem
+                    content = ""
+                profiles_map[pname] = ProfileWithStatesDTO(
+                    profile_name=pname,
+                    config_yaml=content,
+                    saved_states=[],
+                )
+
+        with self.db.unit_of_work() as uow:
+            db_profiles = uow.profiles.list_profiles()
+            for db_p in db_profiles:
+                if db_p.name not in profiles_map:
+                    profiles_map[db_p.name] = ProfileWithStatesDTO(
+                        profile_name=db_p.name,
+                        config_yaml=db_p.config_yaml,
+                        saved_states=[],
+                    )
+
+                # Fetch states for this profile (excluding internal checkpoint snapshot states)
+                states = [
+                    s for s in uow.states.list_states_for_profile(db_p.id)
+                    if not s.is_checkpoint_snapshot
+                ]
+                saved_state_items: list[SavedStateItem] = []
+                for st in states:
+                    ckpts = [
+                        _checkpoint_to_summary_dto(c)
+                        for c in uow.states.list_checkpoints(st.id)
+                    ]
+                    saved_state_items.append(
+                        SavedStateItem(
+                            state_id=st.id,
+                            state_name=st.state_name,
+                            sim_time=st.sim_time,
+                            status=st.status,
+                            created_at=st.created_at,
+                            updated_at=st.updated_at,
+                            checkpoints=ckpts,
+                        )
+                    )
+                profiles_map[db_p.name].saved_states = saved_state_items
+
+        return list(profiles_map.values())
+
+    def shutdown(self) -> None:
+        """Pauses and terminates all active simulation background threads."""
+        for runner in self._runners.values():
+            if runner.manager.is_running:
+                runner.manager.pause()
+        self._runners.clear()
