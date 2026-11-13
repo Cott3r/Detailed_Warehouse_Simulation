@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Generator, List, Optional
-from uuid import UUID
+from uuid import UUID, uuid4, uuid5
 
+import numpy as np
 from sqlalchemy import event, text
 from sqlmodel import Session, SQLModel, create_engine, select
 
@@ -185,6 +189,30 @@ class StateRepository:
         self.session.add(event)
         self.session.flush()
         return event
+
+    def generate_deterministic_id(self, state: SimulationState, entity_prefix: str) -> tuple[UUID, int]:
+        """Increments state.next_entity_seq and returns (uuid5(state.id, f'{entity_prefix}:{seq}'), seq)."""
+        seq = state.next_entity_seq
+        state.next_entity_seq += 1
+        deterministic_id = uuid5(state.id, f"{entity_prefix}:{seq}")
+        return deterministic_id, seq
+
+    def next_event_sequence_id(self, state: SimulationState) -> int:
+        """Increments and returns state.next_event_seq."""
+        seq = state.next_event_seq
+        state.next_event_seq += 1
+        return seq
+
+    def export_rng_state(self, rng: np.random.Generator) -> str:
+        """Serializes the exact PCG64 bit_generator state to a JSON string."""
+        return json.dumps(rng.bit_generator.state)
+
+    def create_seeded_rng(self, master_seed: int, rng_state_json: Optional[str] = None) -> np.random.Generator:
+        """Creates a numpy PCG64 Generator, optionally restoring from serialized JSON state."""
+        bit_gen = np.random.PCG64(master_seed)
+        if rng_state_json and rng_state_json != "{}":
+            bit_gen.state = json.loads(rng_state_json)
+        return np.random.Generator(bit_gen)
 
 
 class InventoryRepository:
