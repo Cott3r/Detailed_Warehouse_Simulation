@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import threading
 import time
 from datetime import datetime, timezone
@@ -284,7 +285,7 @@ class SimulationManager:
 
         sku_stmt = (
             select(func.count(distinct(LoadingUnitItem.item_id)))
-            .join(LoadingUnit, LoadingUnitItem.loading_unit_id == LoadingUnit.id)
+            .join(LoadingUnit, LoadingUnitItem.lu_id == LoadingUnit.id)
             .where(
                 LoadingUnit.state_id == state.id,
                 LoadingUnit.current_area_type == StorageAreaType.PICKING_RESERVE,
@@ -403,18 +404,20 @@ class SimulationManager:
             if isinstance(yaml_path, (str, Path)) and Path(yaml_path).exists()
             else yaml.dump(config.model_dump(mode="json"))
         )
+        config_hash = hashlib.sha256(raw_yaml.encode("utf-8")).hexdigest()
 
         with self.db.unit_of_work() as uow:
             profile = uow.profiles.get_by_name(config.profile_name)
             if profile is None:
                 profile = SimulationProfile(
                     profile_name=config.profile_name,
-                    description=config.description,
                     config_yaml=raw_yaml,
+                    config_hash=config_hash,
                 )
             else:
-                profile.description = config.description
                 profile.config_yaml = raw_yaml
+                profile.config_hash = config_hash
+                profile.updated_at = datetime.now(timezone.utc)
             uow.profiles.save(profile)
 
         self._config = config
@@ -437,19 +440,24 @@ class SimulationManager:
                     state_name=state_name,
                     config=config,
                 )
+                state_id = state.id
+                speed_multiplier = state.speed_multiplier
+                status = state.status
 
-                self._active_state_id = state.id
-                self._active_profile_name = profile_name
-                self._config = config
+            self._active_state_id = state_id
+            self._active_profile_name = profile_name
+            self._config = config
 
-                self._engine = SCPEngine(state.id, config, self.db)
-                self._engine.clock.set_speed(state.speed_multiplier)
-                self._engine.clock.status = state.status
+            self._engine = SCPEngine(state_id, config, self.db)
+            self._engine.clock.set_speed(speed_multiplier)
+            self._engine.clock.status = status
 
+            with self.db.unit_of_work() as uow:
+                st = uow.states.get_by_id(state_id)
                 self._cached_metrics = self._build_metrics_snapshot_in_uow(
-                    uow, state, config, self._engine.clock.status, self._engine.clock.speed_multiplier
+                    uow, st, config, self._engine.clock.status, self._engine.clock.speed_multiplier
                 )
-                return _state_to_summary_dto(state, profile_name)
+                return _state_to_summary_dto(st, profile_name)
 
     def save_state(self, checkpoint_name: Optional[str] = None) -> CheckpointSummaryDTO:
         """Flushes current state and creates an isolated MANUAL SimulationCheckpoint snapshot."""
@@ -488,19 +496,24 @@ class SimulationManager:
                     raise ProfileNotFoundError(f"Profile {state.profile_id} not found.")
 
                 config = WarehouseConfig.model_validate(yaml.safe_load(profile.config_yaml))
+                profile_name = profile.profile_name
+                speed_multiplier = state.speed_multiplier
+                status = state.status
 
-                self._active_state_id = state.id
-                self._active_profile_name = profile.profile_name
-                self._config = config
+            self._active_state_id = state_id
+            self._active_profile_name = profile_name
+            self._config = config
 
-                self._engine = SCPEngine(state.id, config, self.db)
-                self._engine.clock.set_speed(state.speed_multiplier)
-                self._engine.clock.status = state.status
+            self._engine = SCPEngine(state_id, config, self.db)
+            self._engine.clock.set_speed(speed_multiplier)
+            self._engine.clock.status = status
 
+            with self.db.unit_of_work() as uow:
+                st = uow.states.get_by_id(state_id)
                 self._cached_metrics = self._build_metrics_snapshot_in_uow(
-                    uow, state, config, self._engine.clock.status, self._engine.clock.speed_multiplier
+                    uow, st, config, self._engine.clock.status, self._engine.clock.speed_multiplier
                 )
-                return _state_to_summary_dto(state, profile.profile_name)
+                return _state_to_summary_dto(st, profile_name)
 
     def list_states(self, profile_name: Optional[str] = None) -> list[StateSummaryDTO]:
         """Lists all active/saved SimulationStates, optionally filtered by profile_name."""
