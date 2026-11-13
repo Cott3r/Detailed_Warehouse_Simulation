@@ -15,7 +15,10 @@ from uuid import UUID, uuid5
 
 import numpy as np
 
-from warehouse_sim.src.config_schema import PIOGeneratorConfig
+from sqlmodel import Session, select
+
+from warehouse_sim.src.config_schema import PIOGeneratorConfig, WarehouseConfig
+from warehouse_sim.src.database import UnitOfWork
 from warehouse_sim.src.models import (
     IncompatibleCubatureError,
     Item,
@@ -25,6 +28,8 @@ from warehouse_sim.src.models import (
     PackagingVersion,
     PickingOrder,
     PickingOrderLine,
+    SimulationEventRecord,
+    SimulationState,
     UnknownPIOStrategyError,
 )
 
@@ -34,6 +39,7 @@ __all__ = [
     "PIOStrategyRegistry",
     "StatisticalMultiSKUStrategy",
     "ABCVelocityWeightedStrategy",
+    "PickingOrderGenerator",
     "sample_distribution",
     "UnknownPIOStrategyError",
     "IncompatibleCubatureError",
@@ -475,3 +481,131 @@ class ABCVelocityWeightedStrategy(StatisticalMultiSKUStrategy):
             p=item_probs,
         )
         return [sorted_items[i] for i in chosen_indices]
+
+
+class PickingOrderGenerator:
+    """Coordinator for generating and persisting picking orders.
+
+    Manages active generation strategies, context assembly from simulation state,
+    deterministic entity ID generation, and simulation event tracking.
+    """
+
+    def __init__(
+        self,
+        config: PIOGeneratorConfig,
+        rng: Optional[np.random.Generator] = None,
+    ) -> None:
+        self.config = config
+        self.strategy: BasePIOGenerationStrategy = PIOStrategyRegistry.create(config, rng)
+
+    def export_rng_state(self) -> str:
+        """Serializes current PRNG state to JSON."""
+        return self.strategy.export_rng_state()
+
+    def restore_rng_state(self, rng_state_json: str) -> None:
+        """Restores PRNG state from JSON."""
+        self.strategy.restore_rng_state(rng_state_json)
+
+    def build_context(
+        self,
+        session: Session,
+        state: SimulationState,
+        config: WarehouseConfig,
+    ) -> PIOGenerationContext:
+        """Constructs an immutable PIOGenerationContext snapshot from database state."""
+        items = list(session.exec(select(Item).where(Item.state_id == state.id)).all())
+        pkvs = list(session.exec(select(PackagingVersion).where(PackagingVersion.state_id == state.id)).all())
+        pkvs_by_item_id: dict[UUID, list[PackagingVersion]] = {}
+        for pkv in pkvs:
+            pkvs_by_item_id.setdefault(pkv.item_id, []).append(pkv)
+
+        target_cub_name = config.pio_generator.target_outbound_cubature
+        target_cubature = session.exec(
+            select(LoadingUnitCubature).where(
+                LoadingUnitCubature.state_id == state.id,
+                LoadingUnitCubature.name == target_cub_name,
+            )
+        ).first()
+        if target_cubature is None:
+            raise ValueError(f"Target cubature '{target_cub_name}' not found for state {state.id}")
+
+        target_loading_aid = session.get(LoadingAid, target_cubature.loading_aid_id)
+        if target_loading_aid is None:
+            raise ValueError(
+                f"Loading aid {target_cubature.loading_aid_id} for cubature '{target_cub_name}' "
+                f"not found for state {state.id}"
+            )
+
+        fastest_picking_case_time_s = config.stations.picking_robot.time_per_case_s
+        picking_reserve_to_station_transit_s = config.transport.picking_reserve_to_picking_s
+
+        return PIOGenerationContext(
+            state_id=state.id,
+            current_sim_time=state.sim_time,
+            config=config.pio_generator,
+            available_items=items,
+            pkvs_by_item_id=pkvs_by_item_id,
+            target_cubature=target_cubature,
+            target_loading_aid=target_loading_aid,
+            fastest_picking_case_time_s=fastest_picking_case_time_s,
+            picking_reserve_to_station_transit_s=picking_reserve_to_station_transit_s,
+        )
+
+    def generate_and_persist(
+        self,
+        uow: UnitOfWork,
+        state_id: UUID,
+        config: WarehouseConfig,
+        batch_size: Optional[int] = None,
+    ) -> list[PickingOrder]:
+        """Generates a wave of PickingOrders and persists them along with lines and event logs."""
+        state = uow.states.get_by_id(state_id)
+        if state is None:
+            raise ValueError(f"SimulationState with id '{state_id}' not found.")
+
+        if state.rng_state_json and state.rng_state_json != "{}":
+            self.restore_rng_state(state.rng_state_json)
+
+        context = self.build_context(uow.session, state, config)
+        generated = self.strategy.generate_orders(context, batch_size=batch_size)
+
+        persisted_orders: list[PickingOrder] = []
+        for order, lines in generated:
+            order_id, pio_seq = uow.states.generate_deterministic_id(state, "PIO")
+            order.id = order_id
+            order.state_id = state.id
+            order.pio_number = f"PIO-{pio_seq:06d}"
+
+            persisted_lines: list[PickingOrderLine] = []
+            for line in lines:
+                line_id, pol_seq = uow.states.generate_deterministic_id(state, "POL")
+                line.id = line_id
+                line.state_id = state.id
+                line.pio_id = order.id
+                uow.orders.save_picking_order_line(line)
+                persisted_lines.append(line)
+
+            order.lines = persisted_lines
+            uow.orders.save_picking_order(order)
+            persisted_orders.append(order)
+
+        state.rng_state_json = self.export_rng_state()
+        uow.states.save(state)
+
+        event_seq = uow.states.next_event_sequence_id(state)
+        event_record = SimulationEventRecord(
+            id=uuid5(state.id, f"EVENT:{event_seq}"),
+            state_id=state.id,
+            sequence_id=event_seq,
+            sim_time=state.sim_time,
+            priority=10,
+            event_type="PIO_BATCH_GENERATED",
+            payload_json=json.dumps({
+                "orders_generated": len(persisted_orders),
+                "order_numbers": [o.pio_number for o in persisted_orders],
+            }),
+        )
+        uow.states.save_event(event_record)
+        uow.session.flush()
+
+        return persisted_orders
