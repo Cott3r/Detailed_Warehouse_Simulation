@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Generator, List, Optional
+from typing import Any, Generator, List, Optional
 from uuid import UUID
 
 from sqlalchemy import event, text
@@ -80,12 +80,12 @@ class DatabaseManager:
 
     def get_session(self) -> Session:
         """Returns a new SQLModel Session."""
-        return Session(self.engine)
+        return Session(self.engine, expire_on_commit=False)
 
     @contextmanager
     def unit_of_work(self) -> Generator[UnitOfWork, None, None]:
         """Provides a transactional UnitOfWork context manager with auto-commit/rollback."""
-        with Session(self.engine) as session:
+        with Session(self.engine, expire_on_commit=False) as session:
             uow = UnitOfWork(session)
             try:
                 yield uow
@@ -193,6 +193,11 @@ class InventoryRepository:
     def __init__(self, session: Session) -> None:
         self.session = session
 
+    def save(self, entity: Any) -> Any:
+        self.session.add(entity)
+        self.session.flush()
+        return entity
+
     # Item
     def get_items(self, state_id: UUID) -> List[Item]:
         stmt = select(Item).where(Item.state_id == state_id)
@@ -298,6 +303,11 @@ class OrderRepository:
     def __init__(self, session: Session) -> None:
         self.session = session
 
+    def save(self, entity: Any) -> Any:
+        self.session.add(entity)
+        self.session.flush()
+        return entity
+
     # RepackingOrder
     def get_repacking_orders(
         self,
@@ -388,6 +398,9 @@ class StationRepository:
         self.session.add(station)
         self.session.flush()
         return station
+
+    def save(self, station: RepackingStation) -> RepackingStation:
+        return self.save_station(station)
 
 
 # =====================================================================
