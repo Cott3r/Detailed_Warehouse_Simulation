@@ -1,19 +1,16 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-13 21:28
+> **Last Updated**: 2026-11-14 00:15
 > **Milestone**: v2.0 — Historical Replay Recorder, FastAPI Backend & React Digital Twin Webpage
 
 ## Current Position
 - **Milestone**: `v2.0`
-- **Phase**: 1 — Historical Replay Persistence & `MovementRecorder` Engine Integration
-- **Task**: Planning complete (`01-PLAN.md` through `04-PLAN.md` created and verified)
-- **Status**: Active (resumed 2026-11-13 21:31) (Ready for `/execute 1`)
+- **Phase**: 1 (completed)
+- **Task**: All tasks complete
+- **Status**: Verified (19/19 must-haves, 149 tests passing)
 
 ## Last Session Summary
-- Created Milestone `v2.0` based on `Documentation/06_Historical_Replay_and_FastAPI_Backend.md` and `Documentation/07_React_Frontend_and_Visualization.md` with a 4-phase roadmap (`Phase 1` through `Phase 4`).
-- Updated `.gsd/SPEC.md`, `.gsd/ROADMAP.md`, and `.gsd/DECISIONS.md` (`ADR-v2-01`).
-- Completed Phase 1 codebase and integration research via `gsd-researcher` (`.gsd/phases/1/RESEARCH.md`).
-- Authored and verified 4 execution plans across 4 waves for Phase 1 via `gsd-planner` (`.gsd/phases/1/01-PLAN.md` – `04-PLAN.md`).
+Phase 1 executed: 5 plans (incl. gap-closure 05: `cases_needed`→`cases_required` in recorder.py). Verified PASS after PC crash recovery.
 
 ## In-Progress Work
 - None (all planning artifacts committed cleanly; no uncommitted changes).
@@ -44,6 +41,5 @@
 - `.gsd/phases/1/01-PLAN.md` – `04-PLAN.md`: Phase 1 executable wave plans
 
 ## Next Steps
-1. Run `/resume` or `/execute 1` to execute Phase 1 plans (`01-PLAN.md` through `04-PLAN.md`).
-2. Run `/verify 1` after Phase 1 execution completes.
-3. Run `/plan 2` for the FastAPI REST & 20–30 Hz WebSocket backend (`warehouse_sim/backend/`).
+1. Run `/plan 2` for the FastAPI REST & WebSocket backend (`warehouse_sim/backend/`).
+2. Run `/execute 2`.

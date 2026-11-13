@@ -19,7 +19,7 @@
 ## Phases
 
 ### Phase 1: Historical Replay Persistence & `MovementRecorder` Engine Integration
-**Status**: 📋 Planned (4 plans across 4 waves)
+**Status**: ✅ Complete (5 plans incl. gap closure; verified 19/19, 149 tests passing)
 **Objective**: Extend `warehouse_sim/src/models.py` and `database.py` with `MovementLog`, `TelemetrySample`, `LUStateType`, `StationVisualStatus`, and `CorridorId` (plus composite time-interval indexes); implement `warehouse_sim/src/simulation/recorder.py` (`MovementRecorder`) and wire it into `SCPEngine` and `SimulationManager` so all storage, corridor transit, and station intervals as well as `SCHEDULER_TICK` telemetry samples are recorded, pruned accurately on `rewind_to_time`, and reconstructed into `WarehouseSnapshotPayload` DTOs at any arbitrary timestamp `T`.
 
 ### Phase 2: FastAPI REST & 20–30 Hz WebSocket Backend (`warehouse_sim/backend/`)
