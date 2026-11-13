@@ -16,11 +16,14 @@ from sqlmodel import Session, SQLModel, create_engine, select
 
 from warehouse_sim.src.models import (
     CheckpointType,
+    CorridorId,
     Item,
     LoadingAid,
     LoadingUnit,
     LoadingUnitCubature,
     LoadingUnitItem,
+    LUStateType,
+    MovementLog,
     OrderStatus,
     PackagingVersion,
     PickingOrder,
@@ -33,8 +36,10 @@ from warehouse_sim.src.models import (
     SimulationRunStatus,
     SimulationState,
     StationType,
+    StationVisualStatus,
     StorageArea,
     StorageAreaType,
+    TelemetrySample,
     TransportOrder,
 )
 
@@ -1169,6 +1174,60 @@ class StationRepository:
         return self.save_station(station)
 
 
+class ReplayRepository:
+    """Persistence and query operations for historical MovementLog and TelemetrySample entities."""
+
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    def add_movement_log(self, movement: MovementLog) -> MovementLog:
+        self.session.add(movement)
+        return movement
+
+    def add_movement_logs(self, movements: List[MovementLog]) -> None:
+        self.session.add_all(movements)
+
+    def add_telemetry_sample(self, sample: TelemetrySample) -> TelemetrySample:
+        self.session.add(sample)
+        return sample
+
+    def add_telemetry_samples(self, samples: List[TelemetrySample]) -> None:
+        self.session.add_all(samples)
+
+    def get_movement_logs(
+        self,
+        state_id: UUID,
+        start_time: Optional[float] = None,
+        end_time: Optional[float] = None,
+        lu_id: Optional[UUID] = None,
+    ) -> List[MovementLog]:
+        stmt = select(MovementLog).where(MovementLog.state_id == state_id)
+        if lu_id is not None:
+            stmt = stmt.where(MovementLog.lu_id == lu_id)
+        if start_time is not None:
+            stmt = stmt.where(
+                (MovementLog.exit_sim_time == None) | (MovementLog.exit_sim_time >= start_time)  # noqa: E711
+            )
+        if end_time is not None:
+            stmt = stmt.where(MovementLog.enter_sim_time <= end_time)
+        stmt = stmt.order_by(MovementLog.enter_sim_time.asc())
+        return list(self.session.exec(stmt).all())
+
+    def get_telemetry_samples(
+        self,
+        state_id: UUID,
+        start_time: Optional[float] = None,
+        end_time: Optional[float] = None,
+    ) -> List[TelemetrySample]:
+        stmt = select(TelemetrySample).where(TelemetrySample.state_id == state_id)
+        if start_time is not None:
+            stmt = stmt.where(TelemetrySample.sim_time >= start_time)
+        if end_time is not None:
+            stmt = stmt.where(TelemetrySample.sim_time <= end_time)
+        stmt = stmt.order_by(TelemetrySample.sim_time.asc())
+        return list(self.session.exec(stmt).all())
+
+
 # =====================================================================
 # Unit Of Work
 # =====================================================================
@@ -1183,6 +1242,7 @@ class UnitOfWork:
         self.inventory = InventoryRepository(session)
         self.orders = OrderRepository(session)
         self.stations = StationRepository(session)
+        self.replay = ReplayRepository(session)
         self.committed = False
 
     def commit(self) -> None:
