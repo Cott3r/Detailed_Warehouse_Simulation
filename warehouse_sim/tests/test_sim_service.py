@@ -608,3 +608,19 @@ class TestConcurrencyAndBackgroundLoop:
         assert not loaded_manager.is_running
         assert restarted.sim_time_s == 0.0
         assert restarted.run_status == SimulationRunStatus.PAUSED
+
+    def test_run_loop_exception_captured(self, loaded_manager: SimulationManager, monkeypatch):
+        def failing_run_slice(*args, **kwargs):
+            raise RuntimeError("Injected sim failure")
+
+        assert loaded_manager.last_error is None
+        monkeypatch.setattr(loaded_manager._engine, "run_slice", failing_run_slice)
+        loaded_manager.start()
+        time.sleep(0.1)
+        assert not loaded_manager.is_running
+        assert isinstance(loaded_manager.last_error, RuntimeError)
+        assert str(loaded_manager.last_error) == "Injected sim failure"
+
+        snapshot = loaded_manager.get_snapshot()
+        assert snapshot.run_status == "PAUSED"
+

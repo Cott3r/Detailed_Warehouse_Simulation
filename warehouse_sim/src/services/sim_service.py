@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import threading
 import time
 from datetime import datetime, timezone
@@ -42,6 +43,8 @@ from warehouse_sim.src.simulation.recorder import (
     TimelineResponse,
     WarehouseSnapshotPayload,
 )
+
+logger = logging.getLogger(__name__)
 
 # =============================================================================
 # Custom Domain & Service Exceptions
@@ -248,6 +251,7 @@ class SimulationManager:
         self._lock = threading.RLock()
         self._bg_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        self._last_error: Optional[Exception] = None
 
         self._active_state_id: Optional[UUID] = None
         self._active_profile_name: Optional[str] = None
@@ -256,6 +260,11 @@ class SimulationManager:
         self._cached_metrics: Optional[WarehouseMetricsSnapshot] = None
         self.recorder = MovementRecorder()
         self._cached_snapshot: Optional[WarehouseSnapshotPayload] = None
+
+    @property
+    def last_error(self) -> Optional[Exception]:
+        """Returns the most recent exception raised in the background execution loop, if any."""
+        return self._last_error
 
     @property
     def is_running(self) -> bool:
@@ -689,6 +698,7 @@ class SimulationManager:
     def start(self) -> StateSummaryDTO:
         """Starts continuous background simulation thread."""
         with self._lock:
+            self._last_error = None
             if self._active_state_id is None or self._engine is None:
                 raise StateNotFoundError("No active state initialized.")
 
@@ -755,6 +765,8 @@ class SimulationManager:
 
     def resume(self) -> StateSummaryDTO:
         """Resumes a paused simulation."""
+        with self._lock:
+            self._last_error = None
         return self.start()
 
     def step(self, delta_sim_seconds: float) -> WarehouseMetricsSnapshot:
@@ -922,7 +934,7 @@ class SimulationManager:
                 if self._stop_event.is_set() or self._engine is None or self._active_state_id is None:
                     break
 
-                wall_slice = 0.05
+                wall_slice = 0.0333
                 speed = self._engine.clock.speed_multiplier
                 sim_delta = wall_slice * speed
                 target_sim_time = self._engine.clock.sim_time + sim_delta
@@ -943,10 +955,28 @@ class SimulationManager:
                             self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
                                 uow, st.id, st.sim_time, mode="LIVE"
                             )
-                except Exception:
+                except Exception as exc:
+                    self._last_error = exc
+                    logger.error("Simulation run_loop encountered exception: %s", exc, exc_info=True)
+                    try:
+                        self._engine.clock.pause()
+                        with self.db.unit_of_work() as uow:
+                            st = uow.states.get_by_id(self._active_state_id)
+                            if st is not None:
+                                st.status = SimulationRunStatus.PAUSED
+                                st.updated_at = datetime.now(timezone.utc)
+                                uow.states.save(st)
+                                self._cached_metrics = self._build_metrics_snapshot_in_uow(
+                                    uow, st, self._config, SimulationRunStatus.PAUSED, speed
+                                )
+                                self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
+                                    uow, st.id, st.sim_time, mode="LIVE"
+                                )
+                    except Exception:
+                        pass
                     break
 
             elapsed = time.perf_counter() - wall_start
-            sleep_time = max(0.005, 0.05 - elapsed)
+            sleep_time = max(0.002, 0.0333 - elapsed)
             # Wake up immediately if stop event is set during sleep
             self._stop_event.wait(timeout=sleep_time)
