@@ -8,3 +8,22 @@
 | ADR-04 | 2026-11-13 | Treat `10,000x` speed as a performance goal rather than a hard pass/fail limit | Ensures determinism and SQLite durability are never compromised for wall-clock timing |
 | ADR-05 | 2026-11-13 | On `HIGH_BAY_STOCKOUT`, transition `PIO` to `OrderStatus.BLOCKED`; skip auto-replenishment in v1.0 | Simplifies v1.0 inventory boundary while preserving explicit stockout state |
 | ADR-06 | 2026-11-13 | Default SQLite database path to `warehouse_sim/data/warehouse_sim.db` | Consistent persistence location for CLI and tests |
+
+## Phase 1 Decisions
+
+**Date:** 2026-11-13
+
+### Scope
+- Include v1.0 domain models in `models.py` (omitting `MovementLog` and `TelemetrySample` until v2.0).
+- Rename `Station` in `models.py` to `RepackingStation` (representing stations where storage gets filled with items from High Bay pallets; supports `station_type` for `REPACKING` / `PICKING`).
+- Populate `default_warehouse.yaml` (5–10 sample SKUs) and `high_throughput_warehouse.yaml` (15–20 sample SKUs) matching `02_Configuration_and_Profiles.md` profile parameters.
+
+### Approach
+- **Chose:** Option A — SQLModel/ORM-driven cloning in `StateRepository` for `create_checkpoint()` and `restore_checkpoint_into_active()` with deterministic `uuid5` remapping inside atomic `BEGIN IMMEDIATE` transactions.
+- **Reason:** Cleanly preserves exact original `active_state_id` UUIDs on restore and keeps foreign-key ordering explicit.
+- **State Digest:** `compute_state_digest(state_id)` hashes a canonical, deterministically sorted JSON serialization (SHA-256) of `sim_time`, `rng_state_json`, sequence counters, and all persistent simulation entities/events.
+
+### Constraints
+- `DatabaseManager` must enable `PRAGMA foreign_keys=ON`, `PRAGMA journal_mode=WAL`, and `PRAGMA busy_timeout=5000` on every SQLite connection so `ON DELETE CASCADE` works reliably.
+- `warehouse_sim/.venv` on Python 3.13 with `pytest` and compatible modern package versions (`numpy>=2.1`, `sqlmodel`, `sqlalchemy>=2.0`, `pydantic>=2.6`, `pyyaml`, `rich`).
+
