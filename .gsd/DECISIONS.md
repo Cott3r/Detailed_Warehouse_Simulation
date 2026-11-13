@@ -27,3 +27,19 @@
 - `DatabaseManager` must enable `PRAGMA foreign_keys=ON`, `PRAGMA journal_mode=WAL`, and `PRAGMA busy_timeout=5000` on every SQLite connection so `ON DELETE CASCADE` works reliably.
 - `warehouse_sim/.venv` on Python 3.13 with `pytest` and compatible modern package versions (`numpy>=2.1`, `sqlmodel`, `sqlalchemy>=2.0`, `pydantic>=2.6`, `pyyaml`, `rich`).
 
+## Phase 2 Decisions
+
+**Date:** 2026-11-13
+
+### Scope
+- Built-in strategy names follow the YAML configuration profiles: `"statistical_multi_sku"` (`StatisticalMultiSKUStrategy`) and `"abc_velocity_weighted"` (`ABCVelocityWeightedStrategy`).
+
+### Approach
+- **Cubature Overflow Default (Option A — Split):** When a sampled order exceeds the target outbound `LoadingUnitCubature` (`max_load_volume_m3` or `max_weight_kg`), default to splitting overflow cases into companion pallet `PIO`s so all sampled case demand is preserved (configurable via `custom_options.cubature_overflow_mode = "split" | "cap"`).
+- **Pack-Pattern Line Sorting & Sequence Indexing:** Keep `sequence_index` (`0..k-1`) as the DB column on `PickingOrderLine`, expose a 1-based `@property line_sequence` (`sequence_index + 1`), and use `(-round(density, 6), -round(layer_weight, 6), -round(case_volume_m3, 6), item_number)` as the canonical pack-pattern sort key.
+- **Wave Sizing from `simultaneous_items_picked` (Option B):** When `generate_orders(context, batch_size=None)` is called without an explicit `batch_size`, compute `batch_size = max(1, round(config.simultaneous_items_picked / config.avg_items_needed_per_order))`.
+
+### Constraints
+- All PRNG draws must use `numpy.random.Generator(numpy.random.PCG64(seed))` after canonically sorting `available_items` by `item_number ASC` and `PackagingVersion`s by `version_code ASC`.
+
+

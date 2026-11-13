@@ -12,7 +12,7 @@ gap_closure: false
 must_haves:
   truths:
     - "BasePIOGenerationStrategy exports and restores PCG64 PRNG state deterministically via JSON"
-    - "PIOStrategyRegistry registers and instantiates strategies with case-insensitive aliases including standard_mixed_pallet and statistical_multi_sku"
+    - "PIOStrategyRegistry registers and instantiates strategies with case-insensitive lookup including statistical_multi_sku"
     - "StatisticalMultiSKUStrategy samples SKU counts and case counts according to POISSON, UNIFORM, NORMAL, and FIXED distributions clamped to valid ranges"
     - "Available items and packaging versions are canonically sorted before PRNG selection to ensure database query order invariance"
     - "PickingOrderLine entries are sorted in descending pack-pattern order (density, layer weight, case volume, lexical item_number) with sequence_index 0..k-1"
@@ -28,7 +28,7 @@ must_haves:
 # Plan 2.01: Core PIO Strategy Architecture, Statistical Distributions & Registry
 
 ## Objective
-Implement the foundational Strategy pattern architecture for Picking Order (`PIO`) generation in `warehouse_sim/src/generators/pio_generator.py`. This includes `PIOGenerationContext`, domain exceptions (`UnknownPIOStrategyError`, `IncompatibleCubatureError`), distribution sampling helpers (`POISSON`, `UNIFORM`, `NORMAL`, `FIXED`), `BasePIOGenerationStrategy` with deterministic `PCG64` PRNG state export/restore, `PIOStrategyRegistry` with plugin registration and case-insensitive resolution, `StatisticalMultiSKUStrategy` (aliases: `"statistical_multi_sku"`, `"standard_mixed_pallet"`, `"STANDARD_MIXED_PALLET"`), canonical SKU/PKV sorting to ensure database query order invariance, single-case cubature validation, and density/weight-based pack-pattern sequence sorting with `sequence_index` (0..k-1) and `line_sequence` (1..k).
+Implement the foundational Strategy pattern architecture for Picking Order (`PIO`) generation in `warehouse_sim/src/generators/pio_generator.py`. This includes `PIOGenerationContext`, domain exceptions (`UnknownPIOStrategyError`, `IncompatibleCubatureError`), distribution sampling helpers (`POISSON`, `UNIFORM`, `NORMAL`, `FIXED`), `BasePIOGenerationStrategy` with deterministic `PCG64` PRNG state export/restore, `PIOStrategyRegistry` with plugin registration and case-insensitive resolution, `StatisticalMultiSKUStrategy` (`"statistical_multi_sku"`), canonical SKU/PKV sorting to ensure database query order invariance, single-case cubature validation, and density/weight-based pack-pattern sequence sorting with `sequence_index` (0..k-1) and `line_sequence` (1..k).
 
 ## Context
 Load these files for context:
@@ -95,10 +95,11 @@ Load these files for context:
        - `@classmethod def get(cls, name: str) -> type[BasePIOGenerationStrategy]`: retrieves strategy class or raises `UnknownPIOStrategyError` listing registered strategies.
        - `@classmethod def create(cls, config: PIOGeneratorConfig, rng: Optional[np.random.Generator] = None) -> BasePIOGenerationStrategy`: creates strategy instance with provided `rng` or new `np.random.Generator(np.random.PCG64(config.random_seed))`.
     2. Implement `StatisticalMultiSKUStrategy(BasePIOGenerationStrategy)`:
-       - Registered under `"statistical_multi_sku"`, `"standard_mixed_pallet"`, `"STANDARD_MIXED_PALLET"`.
+       - Registered under `"statistical_multi_sku"` (primary YAML config strategy name; also support case-insensitive lookup).
        - Single-case cubature check: iterate all `context.available_items` and their default/available PKVs; if any single case volume exceeds `context.target_cubature.max_load_volume_m3 + 1e-6` or weight exceeds `context.target_cubature.max_weight_kg + 1e-6`, raise `IncompatibleCubatureError`.
        - Canonical sorting: sort `context.available_items` by `item.item_number ASC`, and each item's PKVs by `pkv.version_code ASC`.
-       - For each order to generate (batch size defaults to `config.simultaneous_items_picked` if None, or explicit count):
+       - Wave sizing: if `batch_size is None`, compute `effective_batch_size = max(1, int(round(config.simultaneous_items_picked / config.avg_items_needed_per_order)))`; otherwise use `batch_size`.
+       - For each order to generate (`effective_batch_size` orders):
          - Sample distinct SKU count $K$ via `sample_distribution(self.rng, config.sku_count_distribution, config.avg_items_needed_per_order, min_val=1, max_val=len(context.available_items))`.
          - Select $K$ distinct items using `self.rng.choice(len(sorted_items), size=K, replace=False)`.
          - For each chosen item:
@@ -124,7 +125,7 @@ Load these files for context:
     warehouse_sim/.venv/bin/python -c "from warehouse_sim.src.generators.pio_generator import PIOStrategyRegistry; print(list(PIOStrategyRegistry._strategies.keys()))"
   </verify>
   <done>
-    `PIOStrategyRegistry` registers `"statistical_multi_sku"` and `"standard_mixed_pallet"`, and `StatisticalMultiSKUStrategy` executes canonical sorting and pack-pattern line ordering.
+    `PIOStrategyRegistry` registers `"statistical_multi_sku"`, and `StatisticalMultiSKUStrategy` executes canonical sorting, wave sizing, and pack-pattern line ordering.
   </done>
 </task>
 
@@ -158,7 +159,7 @@ Load these files for context:
 ## Must-Haves
 After all tasks complete, verify:
 - [ ] `BasePIOGenerationStrategy` exports and restores PCG64 PRNG state deterministically via JSON
-- [ ] `PIOStrategyRegistry` registers and instantiates strategies with case-insensitive aliases including `standard_mixed_pallet` and `statistical_multi_sku`
+- [ ] `PIOStrategyRegistry` registers and instantiates strategies with case-insensitive lookup including `statistical_multi_sku`
 - [ ] `StatisticalMultiSKUStrategy` samples SKU counts and case counts according to `POISSON`, `UNIFORM`, `NORMAL`, and `FIXED` distributions clamped to valid ranges
 - [ ] Available items and packaging versions are canonically sorted before PRNG selection to ensure database query order invariance
 - [ ] `PickingOrderLine` entries are sorted in descending pack-pattern order (density, layer weight, case volume, lexical item_number) with `sequence_index` 0..k-1
