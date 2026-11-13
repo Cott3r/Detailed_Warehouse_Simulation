@@ -31,3 +31,4 @@
 **Status**: ⬜ Not Started
 **Objective**: Implement thread-safe `SimulationManager` (`services/sim_service.py`), `warehouse_sim/main.py` CLI with `--demo-multi-state` and `SIGINT`/`SIGTERM` graceful shutdown, and run the full `pytest` determinism, rewind, restart, and stress verification suite.
 **Requirements**: REQ-09, REQ-10
+

@@ -33,3 +33,4 @@ Build **Configurable Simulated Warehouse (SCP System)** (`warehouse_sim`), a det
 - [ ] Cross-speed determinism test: running identical seed/profile to `t = 3600.0` at `10x` vs `10,000x` yields identical `compute_state_digest()`, entity UUIDs, and inventory locations.
 - [ ] Rewind & genesis restart test: advancing to `t = 3600.0`, rewinding to `t = 1800.0`, and calling `restart_state()` reproduce bit-for-bit identical `state_digest` values at `t = 1800.0`, `t = 0.0` (`GENESIS`), and replayed `t = 3600.0`.
 - [ ] `python main.py --demo-multi-state` completes cleanly end-to-end and demonstrates all core invariants.
+
