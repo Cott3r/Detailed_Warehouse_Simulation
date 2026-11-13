@@ -6,23 +6,31 @@ from uuid import UUID, uuid4
 import numpy as np
 import pytest
 
-from warehouse_sim.src.config_schema import PIOGeneratorConfig
+from warehouse_sim.src.config_schema import PIOGeneratorConfig, WarehouseConfig, load_warehouse_config
+from warehouse_sim.src.database import DatabaseManager, UnitOfWork
 from warehouse_sim.src.generators.pio_generator import (
+    ABCVelocityWeightedStrategy,
     BasePIOGenerationStrategy,
     PIOGenerationContext,
     PIOStrategyRegistry,
+    PickingOrderGenerator,
     StatisticalMultiSKUStrategy,
     sample_distribution,
 )
 from warehouse_sim.src.models import (
+    CheckpointType,
     IncompatibleCubatureError,
     Item,
     LoadingAid,
     LoadingAidType,
     LoadingUnitCubature,
+    OrderStatus,
     PackagingVersion,
     PickingOrder,
     PickingOrderLine,
+    SimulationEventRecord,
+    SimulationProfile,
+    SimulationState,
     UnknownPIOStrategyError,
 )
 
@@ -450,3 +458,479 @@ def test_prng_state_export_and_restore_pure_strategy():
             assert lo.cases_required == lr.cases_required
             assert lo.sequence_index == lr.sequence_index
             assert lo.line_sequence == lr.line_sequence
+
+
+def _populate_state_from_config(
+    uow: UnitOfWork,
+    config: WarehouseConfig,
+    state_name: str = "test_state",
+    master_seed: int = 42,
+) -> SimulationState:
+    profile = SimulationProfile(
+        profile_name=config.profile_name,
+        config_yaml="",
+        config_hash="test_hash",
+    )
+    uow.profiles.save(profile)
+
+    state = SimulationState(
+        profile_id=profile.id,
+        state_name=state_name,
+        master_seed=master_seed,
+    )
+    uow.states.save(state)
+
+    aid_map = {}
+    for aid_cfg in config.loading_aids:
+        aid = LoadingAid(
+            state_id=state.id,
+            code=aid_cfg.code,
+            aid_type=LoadingAidType(aid_cfg.aid_type),
+            tare_weight_kg=aid_cfg.tare_weight_kg,
+            own_volume_m3=aid_cfg.own_volume_m3,
+        )
+        uow.inventory.save_loading_aid(aid)
+        aid_map[aid_cfg.code] = aid.id
+
+    for cub_cfg in config.cubatures:
+        cub = LoadingUnitCubature(
+            state_id=state.id,
+            loading_aid_id=aid_map[cub_cfg.loading_aid_code],
+            name=cub_cfg.name,
+            max_base_area_m2=cub_cfg.max_base_area_m2,
+            max_height_m=cub_cfg.max_height_m,
+            max_total_volume_m3=cub_cfg.max_total_volume_m3,
+            max_load_volume_m3=cub_cfg.max_load_volume_m3,
+            max_weight_kg=cub_cfg.max_weight_kg,
+        )
+        uow.inventory.save_cubature(cub)
+
+    for item_cfg in config.items:
+        it = Item(
+            state_id=state.id,
+            item_number=item_cfg.item_number,
+            name=item_cfg.name,
+            weight_kg_per_case=item_cfg.weight_kg_per_case,
+            abc_class=item_cfg.abc_class,
+        )
+        uow.inventory.save_item(it)
+
+        default_pkv_id = None
+        for pkv_cfg in item_cfg.packaging_versions:
+            pkv = PackagingVersion(
+                state_id=state.id,
+                item_id=it.id,
+                version_code=pkv_cfg.version_code,
+                layers_per_pallet=pkv_cfg.layers_per_pallet,
+                cases_per_layer=pkv_cfg.cases_per_layer,
+                cases_per_pallet=pkv_cfg.layers_per_pallet * pkv_cfg.cases_per_layer,
+                case_length_m=pkv_cfg.case_length_m,
+                case_width_m=pkv_cfg.case_width_m,
+                case_height_m=pkv_cfg.case_height_m,
+                case_volume_m3=pkv_cfg.case_volume_m3,
+                robot_depalletizable=pkv_cfg.robot_depalletizable if pkv_cfg.robot_depalletizable is not None else False,
+                robot_palletizable=pkv_cfg.robot_palletizable,
+            )
+            uow.inventory.save_packaging_version(pkv)
+            if pkv_cfg.version_code == item_cfg.default_pkv_code:
+                default_pkv_id = pkv.id
+
+        if default_pkv_id is not None:
+            it.default_pkv_id = default_pkv_id
+            uow.inventory.save_item(it)
+
+    uow.session.flush()
+    return state
+
+
+def test_abc_velocity_weighting_distribution():
+    """Verify ABCVelocityWeightedStrategy biases selection towards A items (70% vs 10%)."""
+    st_id = uuid4()
+    items = []
+    pkvs_by_id = {}
+    for cat in ["A", "B", "C"]:
+        for idx in range(1, 3):
+            item_num = f"SKU-{cat}{idx}"
+            it_id = uuid4()
+            it = Item(
+                id=it_id,
+                state_id=st_id,
+                item_number=item_num,
+                name=f"Item {item_num}",
+                weight_kg_per_case=10.0,
+                abc_class=cat,
+            )
+            pkv = PackagingVersion(
+                id=uuid4(),
+                state_id=st_id,
+                item_id=it_id,
+                version_code="PKV-01",
+                layers_per_pallet=4,
+                cases_per_layer=5,
+                cases_per_pallet=20,
+                case_length_m=0.3,
+                case_width_m=0.2,
+                case_height_m=0.1,
+                case_volume_m3=0.006,
+            )
+            it.default_pkv_id = pkv.id
+            items.append(it)
+            pkvs_by_id[it_id] = [pkv]
+
+    cfg = PIOGeneratorConfig(
+        strategy_name="abc_velocity_weighted",
+        random_seed=42,
+        avg_items_needed_per_order=1.0,
+        sku_count_distribution="FIXED",
+        avg_cases_per_item=1.0,
+        cases_per_item_distribution="FIXED",
+        custom_options={"abc_weights": {"A": 0.70, "B": 0.20, "C": 0.10}},
+    )
+    ctx = _create_test_context(
+        state_id=st_id,
+        items=items,
+        pkvs_by_item_id=pkvs_by_id,
+        config=cfg,
+    )
+
+    strat = PIOStrategyRegistry.create(cfg)
+    orders = strat.generate_orders(ctx, batch_size=1000)
+    assert len(orders) == 1000
+
+    item_lookup = {it.id: it for it in items}
+    a_count = 0
+    b_count = 0
+    c_count = 0
+    for _, lines in orders:
+        assert len(lines) == 1
+        it = item_lookup[lines[0].item_id]
+        if it.abc_class == "A":
+            a_count += 1
+        elif it.abc_class == "B":
+            b_count += 1
+        elif it.abc_class == "C":
+            c_count += 1
+
+    prop_a = a_count / 1000.0
+    prop_b = b_count / 1000.0
+    prop_c = c_count / 1000.0
+
+    assert 0.65 <= prop_a <= 0.75, f"Expected A ~0.70, got {prop_a}"
+    assert 0.15 <= prop_b <= 0.25, f"Expected B ~0.20, got {prop_b}"
+    assert 0.05 <= prop_c <= 0.15, f"Expected C ~0.10, got {prop_c}"
+    assert a_count > 5 * c_count
+
+
+def test_cubature_overflow_capping():
+    """Verify that cubature_overflow_mode='cap' caps cases to fit max load volume and weight."""
+    st_id = uuid4()
+    aid_id = uuid4()
+    loading_aid = LoadingAid(
+        id=aid_id,
+        state_id=st_id,
+        code="PAL-SMALL",
+        aid_type=LoadingAidType.PALLET,
+        tare_weight_kg=10.0,
+        own_volume_m3=0.01,
+    )
+    cubature = LoadingUnitCubature(
+        id=uuid4(),
+        state_id=st_id,
+        loading_aid_id=aid_id,
+        name="CUB-SMALL",
+        max_base_area_m2=0.5,
+        max_height_m=0.5,
+        max_total_volume_m3=0.06,
+        max_load_volume_m3=0.05,
+        max_weight_kg=50.0,
+    )
+
+    it_id = uuid4()
+    it = Item(
+        id=it_id,
+        state_id=st_id,
+        item_number="SKU-HEAVY",
+        name="Heavy Item",
+        weight_kg_per_case=10.0,
+    )
+    pkv = PackagingVersion(
+        id=uuid4(),
+        state_id=st_id,
+        item_id=it_id,
+        version_code="PKV-01",
+        layers_per_pallet=1,
+        cases_per_layer=1,
+        cases_per_pallet=1,
+        case_length_m=0.2,
+        case_width_m=0.2,
+        case_height_m=0.25,
+        case_volume_m3=0.01,
+    )
+    it.default_pkv_id = pkv.id
+
+    # Request 10 cases (0.10 m3 > 0.05 m3, and 100 kg > 50 kg)
+    cfg = PIOGeneratorConfig(
+        strategy_name="statistical_multi_sku",
+        random_seed=42,
+        avg_items_needed_per_order=1.0,
+        sku_count_distribution="FIXED",
+        avg_cases_per_item=10.0,
+        cases_per_item_distribution="FIXED",
+        custom_options={"cubature_overflow_mode": "cap"},
+    )
+    ctx = _create_test_context(
+        state_id=st_id,
+        items=[it],
+        pkvs_by_item_id={it_id: [pkv]},
+        target_cubature=cubature,
+        config=cfg,
+    )
+
+    strat = PIOStrategyRegistry.create(cfg)
+    orders = strat.generate_orders(ctx, batch_size=1)
+    assert len(orders) == 1
+    ord1, lines1 = orders[0]
+    assert ord1.total_cases_required == 5
+    assert lines1[0].cases_required == 5
+    assert ord1.total_cases_required * pkv.case_volume_m3 <= cubature.max_load_volume_m3 + 1e-6
+    assert ord1.total_cases_required * it.weight_kg_per_case <= cubature.max_weight_kg + 1e-6
+
+
+def test_cubature_overflow_splitting():
+    """Verify that cubature_overflow_mode='split' partitions excess cases into companion orders."""
+    st_id = uuid4()
+    aid_id = uuid4()
+    loading_aid = LoadingAid(
+        id=aid_id,
+        state_id=st_id,
+        code="PAL-SMALL",
+        aid_type=LoadingAidType.PALLET,
+        tare_weight_kg=10.0,
+        own_volume_m3=0.01,
+    )
+    cubature = LoadingUnitCubature(
+        id=uuid4(),
+        state_id=st_id,
+        loading_aid_id=aid_id,
+        name="CUB-SMALL",
+        max_base_area_m2=0.5,
+        max_height_m=0.5,
+        max_total_volume_m3=0.06,
+        max_load_volume_m3=0.05,
+        max_weight_kg=200.0,
+    )
+
+    it_id = uuid4()
+    it = Item(
+        id=it_id,
+        state_id=st_id,
+        item_number="SKU-SPLIT",
+        name="Splittable Item",
+        weight_kg_per_case=5.0,
+    )
+    pkv = PackagingVersion(
+        id=uuid4(),
+        state_id=st_id,
+        item_id=it_id,
+        version_code="PKV-01",
+        layers_per_pallet=1,
+        cases_per_layer=1,
+        cases_per_pallet=1,
+        case_length_m=0.2,
+        case_width_m=0.2,
+        case_height_m=0.25,
+        case_volume_m3=0.01,
+    )
+    it.default_pkv_id = pkv.id
+
+    # Request 12 cases in 1 order
+    cfg = PIOGeneratorConfig(
+        strategy_name="statistical_multi_sku",
+        random_seed=42,
+        avg_items_needed_per_order=1.0,
+        sku_count_distribution="FIXED",
+        avg_cases_per_item=12.0,
+        cases_per_item_distribution="FIXED",
+        custom_options={"cubature_overflow_mode": "split"},
+    )
+    ctx = _create_test_context(
+        state_id=st_id,
+        items=[it],
+        pkvs_by_item_id={it_id: [pkv]},
+        target_cubature=cubature,
+        config=cfg,
+    )
+
+    strat = PIOStrategyRegistry.create(cfg)
+    orders = strat.generate_orders(ctx, batch_size=1)
+    assert len(orders) == 3
+    cases_per_pallet = [o.total_cases_required for o, _ in orders]
+    assert cases_per_pallet == [5, 5, 2]
+    assert sum(cases_per_pallet) == 12
+
+    for ord_i, lines_i in orders:
+        assert ord_i.status == OrderStatus.PLANNED
+        assert ord_i.total_cases_required * pkv.case_volume_m3 <= cubature.max_load_volume_m3 + 1e-6
+        assert ord_i.total_cases_required * it.weight_kg_per_case <= cubature.max_weight_kg + 1e-6
+        assert len(lines_i) == 1
+        assert lines_i[0].sequence_index == 0
+        assert lines_i[0].line_sequence == 1
+
+
+def test_schedule_calculations():
+    """Verify formula accuracy for planned_start, estimated_duration, planned_finish, latest_finish."""
+    st_id = uuid4()
+    it_id = uuid4()
+    it = Item(
+        id=it_id,
+        state_id=st_id,
+        item_number="SKU-TIME",
+        name="Timed Item",
+        weight_kg_per_case=5.0,
+    )
+    pkv = PackagingVersion(
+        id=uuid4(),
+        state_id=st_id,
+        item_id=it_id,
+        version_code="PKV-01",
+        layers_per_pallet=1,
+        cases_per_layer=1,
+        cases_per_pallet=1,
+        case_length_m=0.2,
+        case_width_m=0.2,
+        case_height_m=0.1,
+        case_volume_m3=0.004,
+    )
+    it.default_pkv_id = pkv.id
+
+    cfg = PIOGeneratorConfig(
+        avg_items_needed_per_order=1.0,
+        sku_count_distribution="FIXED",
+        avg_cases_per_item=7.0,
+        cases_per_item_distribution="FIXED",
+        planned_start_lead_time_s=500.0,
+        staging_slack_time_s=1200.0,
+    )
+    ctx = _create_test_context(
+        state_id=st_id,
+        items=[it],
+        pkvs_by_item_id={it_id: [pkv]},
+        config=cfg,
+    )
+
+    strat = PIOStrategyRegistry.create(cfg)
+    orders = strat.generate_orders(ctx, batch_size=1)
+    assert len(orders) == 1
+    ord1, _ = orders[0]
+
+    assert ord1.total_cases_required == 7
+    expected_start = round(0.0 + 500.0, 6)
+    expected_duration = round(7 * 12.0 + 15.0, 6)  # 84.0 + 15.0 = 99.0
+    expected_finish = round(expected_start + expected_duration, 6)  # 599.0
+    expected_latest = round(expected_finish + 1200.0, 6)  # 1799.0
+
+    assert ord1.planned_start_time == expected_start
+    assert ord1.estimated_duration == expected_duration
+    assert ord1.planned_finish_time == expected_finish
+    assert ord1.latest_finish_time == expected_latest
+    assert ord1.status == OrderStatus.PLANNED
+
+
+def test_database_generate_and_persist():
+    """Verify coordinator generate_and_persist writes orders, lines, event records to SQLite."""
+    config = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    db = DatabaseManager("sqlite:///:memory:")
+    db.create_db_and_tables()
+
+    with db.unit_of_work() as uow:
+        state = _populate_state_from_config(uow, config)
+        initial_rng_json = state.rng_state_json
+
+        gen = PickingOrderGenerator(config.pio_generator)
+        created_orders = gen.generate_and_persist(uow, state.id, config, batch_size=3)
+        assert len(created_orders) >= 3
+
+        db_orders = uow.orders.get_picking_orders(state.id)
+        assert len(db_orders) == len(created_orders)
+
+        assert db_orders[0].pio_number == "PIO-000001"
+        for order in db_orders:
+            assert order.status == OrderStatus.PLANNED
+            assert order.pio_number.startswith("PIO-")
+            assert len(order.pio_number) == 10  # "PIO-" + 6 digits
+            lines = uow.orders.get_picking_order_lines(order.id)
+            assert len(lines) > 0
+            for idx, line in enumerate(lines):
+                assert line.sequence_index == idx
+                assert line.line_sequence == idx + 1
+                assert line.pio_id == order.id
+
+        assert state.rng_state_json != initial_rng_json
+        assert len(state.rng_state_json) > 10
+
+        events = uow.states.get_events(state.id)
+        pio_events = [e for e in events if e.event_type == "PIO_BATCH_GENERATED"]
+        assert len(pio_events) == 1
+        payload = json.loads(pio_events[0].payload_json)
+        assert payload["orders_generated"] == len(created_orders)
+
+
+def test_cross_run_determinism_and_state_restore():
+    """Verify bit-for-bit identity across repeated generation after checkpoint restore."""
+    config = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    db = DatabaseManager("sqlite:///:memory:")
+    db.create_db_and_tables()
+
+    # 1. Initialize and generate 5 orders
+    with db.unit_of_work() as uow:
+        state = _populate_state_from_config(uow, config, master_seed=42)
+        gen = PickingOrderGenerator(config.pio_generator)
+        gen.generate_and_persist(uow, state.id, config, batch_size=5)
+        ckpt = uow.states.create_checkpoint(state.id, "after_batch_1", CheckpointType.MANUAL)
+        state_id = state.id
+        ckpt_id = ckpt.id
+
+    # 2. Generate 5 more orders (call 2)
+    with db.unit_of_work() as uow:
+        gen = PickingOrderGenerator(config.pio_generator)
+        orig_batch = gen.generate_and_persist(uow, state_id, config, batch_size=5)
+        orig_data = [
+            (
+                o.id,
+                o.pio_number,
+                o.total_cases_required,
+                o.planned_start_time,
+                o.estimated_duration,
+                [
+                    (l.id, l.item_id, l.pkv_id, l.cases_required, l.sequence_index)
+                    for l in o.lines
+                ],
+            )
+            for o in orig_batch
+        ]
+
+    # 3. Restore checkpoint
+    with db.unit_of_work() as uow:
+        uow.states.restore_checkpoint_into_active(state_id, ckpt_id)
+
+    # 4. Generate 5 orders again (call 3)
+    with db.unit_of_work() as uow:
+        gen = PickingOrderGenerator(config.pio_generator)
+        restored_batch = gen.generate_and_persist(uow, state_id, config, batch_size=5)
+        restored_data = [
+            (
+                o.id,
+                o.pio_number,
+                o.total_cases_required,
+                o.planned_start_time,
+                o.estimated_duration,
+                [
+                    (l.id, l.item_id, l.pkv_id, l.cases_required, l.sequence_index)
+                    for l in o.lines
+                ],
+            )
+            for o in restored_batch
+        ]
+
+    # 5. Assert 100% bit-for-bit identical
+    assert orig_data == restored_data
