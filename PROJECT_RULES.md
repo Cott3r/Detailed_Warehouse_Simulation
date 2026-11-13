@@ -36,6 +36,8 @@ Every change requires verification evidence:
 
 **Always require**: Captured output, screenshot, or test result.
 
+> **Note — Full `pytest` Suite Runtime:** Running the full `warehouse_sim/.venv/bin/pytest` suite now takes **about 15 minutes**. When running the full test suite, allow it to run in the background and **wait ~15 minutes for completion** rather than timing out, killing, or assuming the runner is stuck.
+
 ---
 
 ## Search-First Discipline

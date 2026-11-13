@@ -32,6 +32,7 @@
 - **`10,000x` Speed & Stockout:** `10,000x` is a target goal, not a hard limit; `HIGH_BAY_STOCKOUT` transitions `PIO` to `OrderStatus.BLOCKED` (auto-replenishment skipped in v1.0).
 - **Phase 3 Engine & Scheduler:** Reusable `StateBootstrapper` (`src/simulation/bootstrap.py`); pallet `is_robot_compatible` sampled via `PCG64` only when `pkv.robot_depalletizable is None`; strict `<= 1` order/station with busy `ROBOT` vs idle `WORKER` SLA fallback; auto `PIO_WAVE_ARRIVAL` + EDD head-of-line deficit `D_head` reservation; `round(sim_time, 6)` timestamps and `SimulationEventRecord` heap sync preserving `PIO_BATCH_GENERATED`.
 - **Phase 4 Service & CLI:** `SimulationManager` & `main.py --db` default to `warehouse_sim/data/warehouse_sim.db` (ADR-06); daemon background loop acquires `RLock` only per `run_slice()` batch and caches `WarehouseMetricsSnapshot`; `trigger_pio_batch() -> list[PickingOrder]`; `sla_on_time_pct` defaults to `100.0` at 0 completed; `sim_time_formatted` as `HH:MM:SS` / `Xd HH:MM:SS`; normal CLI mode prints `rich` table + `SIGINT`/`SIGTERM` pause-and-save.
+- **Pytest Suite Runtime:** Running the full `warehouse_sim/.venv/bin/pytest` suite now takes **~15 minutes**; AI agents running the suite must wait this long for completion (via background task notification) instead of killing or assuming a hang.
 
 ### Files of Interest
 - `.gsd/SPEC.md`: Finalized v1.0 specification

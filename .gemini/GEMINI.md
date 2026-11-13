@@ -61,6 +61,12 @@ Key recommendations:
 
 ---
 
+## Project Notes (AI Agent Runtime Guidance)
+
+- **Pytest Suite Duration (~15 minutes):** Running the full `warehouse_sim/.venv/bin/pytest` suite now takes **about 15 minutes** (including long E2E determinism, speed-scaling, rewind, and genesis-restart tests). When running the `pytest` suite, **wait patiently for it to finish** (at least 15 minutes; use background task completion notifications rather than killing/restarting or assuming it is hung).
+
+---
+
 *GSD Methodology adapted for Google Antigravity*
 *Canonical rules: [PROJECT_RULES.md](../PROJECT_RULES.md)*
 *Source: https://github.com/glittercowboy/get-shit-done*
