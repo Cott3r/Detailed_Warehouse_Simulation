@@ -31,6 +31,7 @@ from warehouse_sim.src.models import (
     StorageAreaType,
 )
 from warehouse_sim.src.simulation.clock import EventType
+from warehouse_sim.src.simulation.recorder import MovementRecorder
 
 
 class StateBootstrapper:
@@ -71,6 +72,7 @@ class StateBootstrapper:
         rng = uow.states.create_seeded_rng(seed)
 
         # d. SimulationState creation
+        recorder = MovementRecorder()
         state_kwargs = dict(
             profile_id=profile.id,
             state_name=state_name,
@@ -319,6 +321,7 @@ class StateBootstrapper:
                     layer_quantity=float(default_pkv.layers_per_pallet),
                 )
                 uow.inventory.save_loading_unit_item(lui)
+                recorder.record_lu_storage_enter(uow, lu, StorageAreaType.HIGH_BAY_RESERVE, 0.0)
                 total_initial_pallets += 1
 
         # PICKING_RESERVE
@@ -357,6 +360,7 @@ class StateBootstrapper:
                     layer_quantity=layer_qty,
                 )
                 uow.inventory.save_loading_unit_item(lui)
+                recorder.record_lu_storage_enter(uow, lu, StorageAreaType.PICKING_RESERVE, 0.0)
                 total_initial_trays += 1
 
         # k. Update StorageArea.current_units_count
@@ -416,6 +420,8 @@ class StateBootstrapper:
 
         uow.states.save(state)
         uow.session.flush()
+
+        recorder.record_telemetry_sample(uow, state, 0.0)
 
         # n. Create t = 0.0 GENESIS Checkpoint
         genesis_checkpoint = uow.states.create_checkpoint(state.id, "GENESIS", CheckpointType.GENESIS)

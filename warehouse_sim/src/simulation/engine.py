@@ -14,6 +14,7 @@ from warehouse_sim.src.database import DatabaseManager, UnitOfWork
 from warehouse_sim.src.generators.pio_generator import PickingOrderGenerator
 from warehouse_sim.src.models import (
     CheckpointType,
+    CorridorId,
     InvalidRewindTargetError,
     LoadingAidType,
     LoadingUnit,
@@ -33,6 +34,7 @@ from warehouse_sim.src.models import (
     TransportOrder,
 )
 from warehouse_sim.src.simulation.clock import EventType, SimEvent, SimulationClock
+from warehouse_sim.src.simulation.recorder import MovementRecorder
 from warehouse_sim.src.simulation.scheduler import SCPScheduler
 
 
@@ -73,6 +75,7 @@ class SCPEngine:
 
         self.clock = SimulationClock(speed_multiplier=config.clock.initial_speed_multiplier)
         self.scheduler = SCPScheduler()
+        self.recorder = MovementRecorder()
 
         self._orders_completed_in_slice: int = 0
         self._cases_picked_in_slice: int = 0
@@ -876,6 +879,17 @@ class SCPEngine:
         self._orders_completed_in_slice = 0
         self._cases_picked_in_slice = 0
         self._pallets_depalletized_in_slice = 0
+
+        if state.sim_time == 0.0:
+            existing_logs = uow.replay.get_movement_logs(self.state_id)
+            if not existing_logs:
+                all_lus = uow.inventory.get_loading_units(self.state_id)
+                for lu in all_lus:
+                    area = lu.current_area_type or StorageAreaType.HIGH_BAY_RESERVE
+                    self.recorder.record_lu_storage_enter(uow, lu, area, 0.0)
+                samples = uow.replay.get_telemetry_samples(self.state_id)
+                if not samples:
+                    self.recorder.record_telemetry_sample(uow, state, 0.0)
 
     def _prune_auto_checkpoints(self, uow: UnitOfWork) -> None:
         """Enforces max_retained_auto_checkpoints limit without pruning GENESIS or MANUAL checkpoints."""

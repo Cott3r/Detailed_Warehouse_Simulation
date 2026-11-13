@@ -351,6 +351,8 @@ class MovementRecorder:
 
         raise ValueError(f"Cannot map route '{source_zone}' -> '{target_zone}' to CorridorId")
 
+    resolve_corridor_id = map_zones_to_corridor
+
     # -----------------------------------------------------------------
     # Interval Logging Methods
     # -----------------------------------------------------------------
