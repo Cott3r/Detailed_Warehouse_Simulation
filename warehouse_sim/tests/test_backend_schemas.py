@@ -1,0 +1,296 @@
+"""Unit tests for backend Pydantic schemas, validation rules, and JSON serialization."""
+
+from datetime import datetime, timezone
+from uuid import uuid4
+
+import pytest
+from pydantic import ValidationError
+
+from warehouse_sim.backend.schemas import (
+    CheckpointSummaryDTO,
+    CorridorTelemetry,
+    EntityInspectorDetail,
+    GenerateOrdersRequest,
+    GenerateOrdersResponse,
+    HighBayZoneState,
+    InTransitLU,
+    LoadProfileRequest,
+    ProfileWithStatesDTO,
+    SavedStateItem,
+    SCPReserveZoneState,
+    ShippingBufferZoneState,
+    SimulationControlRequest,
+    SimulationRunStatus,
+    SKUBreakdownItem,
+    StationaryLUSummary,
+    StationCardState,
+    TimelineEventMarker,
+    TimelinePoint,
+    TimelineResponse,
+    WarehouseMetricsSnapshot,
+    WarehouseSnapshotPayload,
+    WSClientCommand,
+)
+
+
+def _make_dummy_snapshot() -> WarehouseSnapshotPayload:
+    return WarehouseSnapshotPayload(
+        profile_id="default_warehouse",
+        profile_name="default_warehouse",
+        state_id=uuid4(),
+        state_name="default_warehouse_init",
+        mode="LIVE",
+        run_status=SimulationRunStatus.PAUSED,
+        sim_time=0.0,
+        sim_time_formatted="00:00:00",
+        speed_multiplier=1.0,
+        high_speed_aggregation_active=False,
+        high_bay_zone=HighBayZoneState(
+            zone_id="ZONE_1_HIGH_BAY",
+            total_pallets=10,
+            full_pallets_count=8,
+            partial_pallets_count=2,
+            total_cases=400,
+            sku_breakdown=[],
+            sample_lus=[],
+        ),
+        repacking_stations=[],
+        scp_reserve_zone=SCPReserveZoneState(
+            zone_id="ZONE_3_SCP_RESERVE",
+            current_trays=20,
+            inbound_reserved_trays=2,
+            max_trays=200,
+            utilization_pct=10.0,
+            hours_of_supply=4.5,
+            target_hours_of_supply=8.0,
+            health_level="EMERALD",
+            sku_tray_counts={},
+            sample_trays=[],
+        ),
+        picking_stations=[],
+        shipping_buffer_zone=ShippingBufferZoneState(
+            zone_id="ZONE_5_SHIPPING_BUFFER",
+            completed_pallets_count=5,
+            total_cases_shipped=100,
+            on_time_pct=100.0,
+            outbound_pallets=[],
+        ),
+        corridors={},
+    )
+
+
+class TestLoadProfileRequest:
+    def test_valid_profile_request(self):
+        req = LoadProfileRequest(profile_name="default_warehouse")
+        assert req.profile_name == "default_warehouse"
+        assert req.yaml_path is None
+        assert req.state_id is None
+
+        data = req.model_dump()
+        assert data["profile_name"] == "default_warehouse"
+
+    def test_with_all_fields(self):
+        sid = uuid4()
+        req = LoadProfileRequest(
+            profile_name="high_throughput_warehouse",
+            yaml_path="config/high_throughput_warehouse.yaml",
+            state_id=sid,
+            new_state_name="my_state_run",
+        )
+        assert req.state_id == sid
+        assert req.new_state_name == "my_state_run"
+
+    def test_missing_required_profile_name(self):
+        with pytest.raises(ValidationError):
+            LoadProfileRequest.model_validate({})
+
+
+class TestSimulationControlRequest:
+    @pytest.mark.parametrize(
+        "action",
+        [
+            "start",
+            "pause",
+            "resume",
+            "step",
+            "save_state",
+            "set_speed",
+            "rewind",
+            "restart",
+        ],
+    )
+    def test_valid_actions(self, action):
+        req = SimulationControlRequest(action=action)
+        assert req.action == action
+
+    def test_invalid_action_rejected(self):
+        with pytest.raises(ValidationError):
+            SimulationControlRequest(action="invalid_action")  # type: ignore
+
+    def test_control_parameters(self):
+        req = SimulationControlRequest(
+            action="set_speed",
+            speed=50.0,
+            step_seconds=10.0,
+            checkpoint_name="manual_1",
+            target_sim_time=120.0,
+        )
+        assert req.speed == 50.0
+        assert req.checkpoint_name == "manual_1"
+        assert req.target_sim_time == 120.0
+
+
+class TestGenerateOrdersRequestResponse:
+    def test_default_request(self):
+        req = GenerateOrdersRequest()
+        assert req.count == 5
+        assert req.avg_items_needed is None
+        assert req.simultaneous_items_picked is None
+        assert req.avg_cases_per_item is None
+
+    def test_request_constraints(self):
+        with pytest.raises(ValidationError):
+            GenerateOrdersRequest(count=0)
+
+        with pytest.raises(ValidationError):
+            GenerateOrdersRequest(avg_items_needed=0.0)
+
+        with pytest.raises(ValidationError):
+            GenerateOrdersRequest(simultaneous_items_picked=0)
+
+        with pytest.raises(ValidationError):
+            GenerateOrdersRequest(avg_cases_per_item=-1.0)
+
+    def test_generate_orders_response_serialization(self):
+        snapshot = _make_dummy_snapshot()
+        resp = GenerateOrdersResponse(
+            generated_count=2,
+            pio_numbers=["PIO-001", "PIO-002"],
+            snapshot=snapshot,
+        )
+        json_str = resp.model_dump_json()
+        assert "PIO-001" in json_str
+        assert "default_warehouse" in json_str
+
+        deserialized = GenerateOrdersResponse.model_validate_json(json_str)
+        assert deserialized.generated_count == 2
+        assert deserialized.pio_numbers == ["PIO-001", "PIO-002"]
+
+
+class TestSavedStateAndProfileDTO:
+    def test_saved_state_and_profile_dto(self):
+        sid = uuid4()
+        now = datetime.now(timezone.utc)
+        item = SavedStateItem(
+            state_id=sid,
+            state_name="run_1",
+            sim_time=123.45,
+            status=SimulationRunStatus.PAUSED,
+            created_at=now,
+            updated_at=now,
+            checkpoints=[
+                CheckpointSummaryDTO(
+                    checkpoint_id=uuid4(),
+                    active_state_id=sid,
+                    snapshot_state_id=uuid4(),
+                    checkpoint_name="GENESIS",
+                    checkpoint_type="GENESIS",
+                    sim_time=0.0,
+                    event_seq_at_snapshot=0,
+                    state_digest="dummy_digest",
+                    created_at=now,
+                )
+            ],
+        )
+        dto = ProfileWithStatesDTO(
+            profile_name="default_warehouse",
+            config_yaml="dummy: yaml",
+            saved_states=[item],
+        )
+
+        assert len(dto.saved_states) == 1
+        assert dto.saved_states[0].state_id == sid
+        assert len(dto.saved_states[0].checkpoints) == 1
+
+        json_repr = dto.model_dump_json()
+        assert str(sid) in json_repr
+        assert "GENESIS" in json_repr
+
+
+class TestWSClientCommand:
+    @pytest.mark.parametrize(
+        "action", ["set_speed", "pause", "resume", "start", "step", "scrub"]
+    )
+    def test_valid_ws_actions(self, action):
+        cmd = WSClientCommand(action=action)
+        assert cmd.action == action
+
+    def test_invalid_ws_action(self):
+        with pytest.raises(ValidationError):
+            WSClientCommand(action="invalid_cmd")  # type: ignore
+
+    def test_ws_payload_fields(self):
+        cmd = WSClientCommand(action="scrub", sim_time=250.5, speed=2.0, step_seconds=5.0)
+        assert cmd.sim_time == 250.5
+        assert cmd.speed == 2.0
+
+
+class TestEntityInspectorDetail:
+    @pytest.mark.parametrize("entity_type", ["LU", "STATION", "ZONE", "RPO", "PIO", "TPO"])
+    def test_valid_entity_types(self, entity_type):
+        detail = EntityInspectorDetail(
+            entity_id="LU-001",
+            entity_type=entity_type,
+            name="Pallet #1",
+            status="STORED",
+            general_info={"weight_kg": 420.0},
+        )
+        assert detail.entity_type == entity_type
+        assert detail.general_info["weight_kg"] == 420.0
+
+    def test_invalid_entity_type(self):
+        with pytest.raises(ValidationError):
+            EntityInspectorDetail(
+                entity_id="E-1",
+                entity_type="INVALID_TYPE",  # type: ignore
+                name="Unknown",
+            )
+
+    def test_full_detail_serialization(self):
+        detail = EntityInspectorDetail(
+            entity_id="LU-PALLET-99",
+            entity_type="LU",
+            name="Pallet 99",
+            status="IN_TRANSIT",
+            general_info={"carrier_type": "PALLET", "total_cases": 40},
+            packaging_version={"pkv_code": "PKV-01", "width_mm": 800, "length_mm": 1200},
+            cubature={"max_weight_kg": 1000.0, "current_weight_kg": 450.0},
+            order_lineage={"tpo_id": "TPO-123", "target_station": "ST-01"},
+            items=[{"item_id": "SKU-A", "case_count": 20}],
+            raw_data={"db_id": 99},
+        )
+        json_str = detail.model_dump_json()
+        assert "LU-PALLET-99" in json_str
+        assert "PKV-01" in json_str
+
+        loaded = EntityInspectorDetail.model_validate_json(json_str)
+        assert loaded.entity_id == "LU-PALLET-99"
+        assert loaded.packaging_version is not None
+        assert loaded.packaging_version["width_mm"] == 800
+
+
+def test_reexports_availability():
+    """Verify all re-exported symbols are directly importable from backend.schemas."""
+    assert WarehouseSnapshotPayload is not None
+    assert StationCardState is not None
+    assert HighBayZoneState is not None
+    assert SCPReserveZoneState is not None
+    assert ShippingBufferZoneState is not None
+    assert CorridorTelemetry is not None
+    assert InTransitLU is not None
+    assert TimelinePoint is not None
+    assert TimelineEventMarker is not None
+    assert TimelineResponse is not None
+    assert SKUBreakdownItem is not None
+    assert StationaryLUSummary is not None
+    assert WarehouseMetricsSnapshot is not None
