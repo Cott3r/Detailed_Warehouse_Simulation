@@ -1,11 +1,11 @@
 # ROADMAP.md
 
-> **Current Phase**: Not started
+> **Current Phase**: Phase 2 — Picking Order Generator
 > **Milestone**: v1.0
 
 ## Must-Haves (from SPEC)
-- [ ] `warehouse_sim/` package layout with Python 3.13 `.venv` and `pytest`
-- [ ] Validated YAML profiles (`default_warehouse.yaml`, `high_throughput_warehouse.yaml`) and SQLite multi-state persistence (`warehouse_sim/data/warehouse_sim.db`)
+- [x] `warehouse_sim/` package layout with Python 3.13 `.venv` and `pytest`
+- [x] Validated YAML profiles (`default_warehouse.yaml`, `high_throughput_warehouse.yaml`) and SQLite multi-state persistence (`warehouse_sim/data/warehouse_sim.db`)
 - [ ] Deterministic `PickingOrderGenerator` with `PCG64` + `uuid5` + `PIOStrategyRegistry`
 - [ ] Continuous-time `SimulationClock` (`1x`–`10,000x`), `SCPScheduler`, and `SCPEngine` with bit-for-bit determinism, `rewind_to_time`, and `restart_from_genesis`
 - [ ] Thread-safe `SimulationManager` and `main.py` CLI (`--demo-multi-state`)
@@ -13,7 +13,7 @@
 ## Phases
 
 ### Phase 1: Foundation, Configuration & Persistence
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 **Objective**: Set up `warehouse_sim/.venv` and project layout, implement `config_schema.py` + YAML profiles, `models.py` (v1.0 entities), `database.py`, `UnitOfWork`, `StateRepository` (including `GENESIS` checkpointing & `compute_state_digest()`), and unit tests.
 **Requirements**: REQ-01, REQ-02, REQ-03, REQ-04
 

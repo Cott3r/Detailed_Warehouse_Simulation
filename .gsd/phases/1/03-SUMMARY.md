@@ -61,3 +61,4 @@ Implemented complete state persistence, checkpointing, and determinism capabilit
 - [x] `StateRepository.restore_checkpoint_into_active()` restores exact original active entity UUIDs.
 - [x] `StateRepository.reset_to_genesis()` restores the state to `t = 0.0` with identical genesis state digest.
 - [x] `pytest warehouse_sim/tests/test_state_repository.py` passes 100%.
+
