@@ -7,7 +7,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Literal, Optional
 from uuid import UUID
 
 import yaml
@@ -37,6 +37,11 @@ from warehouse_sim.src.models import (
 )
 from warehouse_sim.src.simulation.bootstrap import StateBootstrapper
 from warehouse_sim.src.simulation.engine import SCPEngine
+from warehouse_sim.src.simulation.recorder import (
+    MovementRecorder,
+    TimelineResponse,
+    WarehouseSnapshotPayload,
+)
 
 # =============================================================================
 # Custom Domain & Service Exceptions
@@ -249,6 +254,8 @@ class SimulationManager:
         self._config: Optional[WarehouseConfig] = None
         self._engine: Optional[SCPEngine] = None
         self._cached_metrics: Optional[WarehouseMetricsSnapshot] = None
+        self.recorder = MovementRecorder()
+        self._cached_snapshot: Optional[WarehouseSnapshotPayload] = None
 
     @property
     def is_running(self) -> bool:
@@ -465,6 +472,9 @@ class SimulationManager:
                 self._cached_metrics = self._build_metrics_snapshot_in_uow(
                     uow, st, config, self._engine.clock.status, self._engine.clock.speed_multiplier
                 )
+                self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
+                    uow, st.id, st.sim_time, mode="LIVE"
+                )
                 return _state_to_summary_dto(st, profile_name)
 
     def save_state(self, checkpoint_name: Optional[str] = None) -> CheckpointSummaryDTO:
@@ -484,6 +494,9 @@ class SimulationManager:
                 if st is not None:
                     self._cached_metrics = self._build_metrics_snapshot_in_uow(
                         uow, st, self._config, self._engine.clock.status, self._engine.clock.speed_multiplier
+                    )
+                    self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
+                        uow, st.id, st.sim_time, mode="LIVE"
                     )
 
             return _checkpoint_to_summary_dto(ckpt)
@@ -520,6 +533,9 @@ class SimulationManager:
                 st = uow.states.get_by_id(state_id)
                 self._cached_metrics = self._build_metrics_snapshot_in_uow(
                     uow, st, config, self._engine.clock.status, self._engine.clock.speed_multiplier
+                )
+                self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
+                    uow, st.id, st.sim_time, mode="LIVE"
                 )
                 return _state_to_summary_dto(st, profile_name)
 
@@ -589,6 +605,9 @@ class SimulationManager:
                 self._cached_metrics = self._build_metrics_snapshot_in_uow(
                     uow, restored, self._config, restored.status, restored.speed_multiplier
                 )
+                self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
+                    uow, restored.id, restored.sim_time, mode="LIVE"
+                )
 
             return self._cached_metrics
 
@@ -610,6 +629,9 @@ class SimulationManager:
             with self.db.unit_of_work() as uow:
                 self._cached_metrics = self._build_metrics_snapshot_in_uow(
                     uow, restored, self._config, restored.status, restored.speed_multiplier
+                )
+                self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
+                    uow, restored.id, restored.sim_time, mode="LIVE"
                 )
 
             return self._cached_metrics
@@ -634,6 +656,9 @@ class SimulationManager:
                 self._cached_metrics = self._build_metrics_snapshot_in_uow(
                     uow, restored, self._config, restored.status, restored.speed_multiplier
                 )
+                self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
+                    uow, restored.id, restored.sim_time, mode="LIVE"
+                )
 
             return self._cached_metrics
 
@@ -656,6 +681,8 @@ class SimulationManager:
 
                 if self._cached_metrics is not None:
                     self._cached_metrics = self._cached_metrics.model_copy(update={"speed_multiplier": multiplier})
+                if self._cached_snapshot is not None:
+                    self._cached_snapshot = self._cached_snapshot.model_copy(update={"speed_multiplier": multiplier})
 
                 return _state_to_summary_dto(st, self._active_profile_name or "")
 
@@ -681,6 +708,10 @@ class SimulationManager:
                 if self._cached_metrics is not None:
                     self._cached_metrics = self._cached_metrics.model_copy(
                         update={"run_status": SimulationRunStatus.RUNNING}
+                    )
+                if self._cached_snapshot is not None:
+                    self._cached_snapshot = self._cached_snapshot.model_copy(
+                        update={"run_status": SimulationRunStatus.RUNNING.value}
                     )
 
                 dto = _state_to_summary_dto(st, self._active_profile_name or "")
@@ -717,6 +748,9 @@ class SimulationManager:
                 self._cached_metrics = self._build_metrics_snapshot_in_uow(
                     uow, st, self._config, SimulationRunStatus.PAUSED, self._engine.clock.speed_multiplier
                 )
+                self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
+                    uow, st.id, st.sim_time, mode="LIVE"
+                )
                 return _state_to_summary_dto(st, self._active_profile_name or "")
 
     def resume(self) -> StateSummaryDTO:
@@ -747,11 +781,20 @@ class SimulationManager:
                 self._cached_metrics = self._build_metrics_snapshot_in_uow(
                     uow, st, self._config, self._engine.clock.status, self._engine.clock.speed_multiplier
                 )
+                self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
+                    uow, st.id, st.sim_time, mode="LIVE"
+                )
 
             return self._cached_metrics
 
-    def trigger_pio_batch(self, count: Optional[int] = None) -> list[PickingOrder]:
-        """Immediately generates a batch of PIOs using the active profile's strategy."""
+    def trigger_pio_batch(
+        self,
+        count: Optional[int] = None,
+        avg_items_needed: Optional[float] = None,
+        simultaneous_items_picked: Optional[int] = None,
+        avg_cases_per_item: Optional[float] = None,
+    ) -> list[PickingOrder]:
+        """Immediately generates a batch of PIOs using the active profile's strategy with optional runtime overrides."""
         with self._lock:
             if self._active_state_id is None or self._engine is None or self._config is None:
                 raise StateNotFoundError("No active state initialized.")
@@ -764,15 +807,39 @@ class SimulationManager:
                 st.sim_time = self._engine.clock.sim_time
                 uow.states.save(st)
 
-                generator = PickingOrderGenerator(self._config.pio_generator)
-                orders = generator.generate_and_persist(uow, self._active_state_id, self._config, batch_size=count)
+                pio_updates: dict[str, Any] = {}
+                if avg_items_needed is not None:
+                    pio_updates["avg_items_needed_per_order"] = avg_items_needed
+                if simultaneous_items_picked is not None:
+                    pio_updates["simultaneous_items_picked"] = simultaneous_items_picked
+                if avg_cases_per_item is not None:
+                    pio_updates["avg_cases_per_item"] = avg_cases_per_item
+
+                if pio_updates:
+                    effective_pio_cfg = self._config.pio_generator.model_copy(update=pio_updates)
+                    effective_cfg = self._config.model_copy(update={"pio_generator": effective_pio_cfg})
+                else:
+                    effective_pio_cfg = self._config.pio_generator
+                    effective_cfg = self._config
+
+                generator = PickingOrderGenerator(effective_pio_cfg)
+                orders = generator.generate_and_persist(uow, self._active_state_id, effective_cfg, batch_size=count)
 
                 # Keep engine PRNG and generator in sync
                 self._engine.rng = uow.states.create_seeded_rng(st.master_seed, st.rng_state_json)
                 self._engine.generator = PickingOrderGenerator(self._config.pio_generator, self._engine.rng)
 
+                # Immediately recompute hours of supply
+                st.hours_of_supply = self._engine.scheduler.calculate_hours_of_supply(
+                    uow, self._active_state_id, self._config, st.sim_time
+                )
+                uow.states.save(st)
+
                 self._cached_metrics = self._build_metrics_snapshot_in_uow(
                     uow, st, self._config, self._engine.clock.status, self._engine.clock.speed_multiplier
+                )
+                self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
+                    uow, st.id, st.sim_time, mode="LIVE"
                 )
 
                 return orders
@@ -796,6 +863,51 @@ class SimulationManager:
 
             cfg = WarehouseConfig.model_validate(yaml.safe_load(prof.config_yaml))
             return self._build_metrics_snapshot_in_uow(uow, st, cfg, st.status, st.speed_multiplier)
+
+    def get_snapshot(
+        self,
+        state_id: Optional[UUID] = None,
+        sim_time: Optional[float] = None,
+        mode: Literal["LIVE", "REPLAY"] = "LIVE",
+    ) -> WarehouseSnapshotPayload:
+        """Returns a thread-safe, Pydantic-validated snapshot of the warehouse state."""
+        if (state_id is None or state_id == self._active_state_id) and sim_time is None and mode == "LIVE":
+            if self._cached_snapshot is not None:
+                return self._cached_snapshot
+
+        target_state_id = state_id or self._active_state_id
+        if target_state_id is None:
+            raise StateNotFoundError("No active state initialized and no state_id provided.")
+
+        with self._lock:
+            with self.db.unit_of_work() as uow:
+                st = uow.states.get_by_id(target_state_id)
+                if st is None:
+                    raise StateNotFoundError(f"State {target_state_id} not found.")
+
+                target_sim_time = float(st.sim_time) if sim_time is None else float(sim_time)
+                snapshot = self.recorder.reconstruct_snapshot_at(
+                    uow, target_state_id, target_sim_time, mode=mode
+                )
+
+                if (state_id is None or state_id == self._active_state_id) and sim_time is None and mode == "LIVE":
+                    self._cached_snapshot = snapshot
+
+                return snapshot
+
+    def get_timeline(self, state_id: Optional[UUID] = None, max_points: int = 500) -> TimelineResponse:
+        """Returns timeline time-series sparkline data and discrete event markers."""
+        target_state_id = state_id or self._active_state_id
+        if target_state_id is None:
+            raise StateNotFoundError("No active state initialized and no state_id provided.")
+
+        with self._lock:
+            with self.db.unit_of_work() as uow:
+                st = uow.states.get_by_id(target_state_id)
+                if st is None:
+                    raise StateNotFoundError(f"State {target_state_id} not found.")
+
+                return self.recorder.get_timeline_response(uow, target_state_id, max_points=max_points)
 
     # -------------------------------------------------------------------------
     # Background Execution Thread
@@ -826,6 +938,9 @@ class SimulationManager:
 
                             self._cached_metrics = self._build_metrics_snapshot_in_uow(
                                 uow, st, self._config, SimulationRunStatus.RUNNING, speed
+                            )
+                            self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
+                                uow, st.id, st.sim_time, mode="LIVE"
                             )
                 except Exception:
                     break
