@@ -216,3 +216,34 @@ class TestSimulationManagerRecorderIntegration:
 
         with pytest.raises(StateNotFoundError):
             mgr.get_timeline(state_id=random_id)
+
+    def test_snapshot_and_timeline_queries_preserve_determinism_and_digest(
+        self, loaded_manager: SimulationManager
+    ) -> None:
+        """Verifies repeated snapshot and timeline queries do not alter state digests or deterministic replay."""
+        mgr = loaded_manager
+
+        with mgr.db.unit_of_work() as uow:
+            initial_digest = uow.states.compute_state_digest(mgr._active_state_id)
+
+        # Query snapshot and timeline multiple times at T=0.0
+        for _ in range(5):
+            _ = mgr.get_snapshot()
+            _ = mgr.get_timeline()
+
+        with mgr.db.unit_of_work() as uow:
+            post_query_digest = uow.states.compute_state_digest(mgr._active_state_id)
+
+        assert post_query_digest == initial_digest, "Snapshot/timeline queries altered state digest"
+
+        # Step forward, query snapshot/timeline, rewind, and verify digest restored
+        mgr.step(20.0)
+        _ = mgr.get_snapshot()
+        _ = mgr.get_timeline()
+
+        mgr.rewind_to_time(0.0)
+        with mgr.db.unit_of_work() as uow:
+            rewound_digest = uow.states.compute_state_digest(mgr._active_state_id)
+
+        assert rewound_digest == initial_digest, "Rewind after snapshot/timeline queries failed digest equality"
+
