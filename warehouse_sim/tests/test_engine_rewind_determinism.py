@@ -166,3 +166,147 @@ def test_rewind_bounds_and_shortcuts(test_db, small_config):
     with test_db.unit_of_work() as uow:
         reset_digest = uow.states.compute_state_digest(state_id)
     assert reset_digest == genesis_digest
+
+
+def test_cross_speed_determinism_identical_digests():
+    """Verify cross-speed execution (e.g. 10x stepped vs 10,000x batched) produces bit-for-bit identical state digests."""
+    config = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    config.pio_generator.order_arrival_interval_s = 60.0
+    config.clock.scheduler_tick_interval_sim_s = 30.0
+    config.clock.checkpoint_interval_sim_s = 120.0
+
+    db_a = DatabaseManager("sqlite:///:memory:")
+    db_a.create_db_and_tables()
+    db_b = DatabaseManager("sqlite:///:memory:")
+    db_b.create_db_and_tables()
+
+    master_seed = 42
+
+    with db_a.unit_of_work() as uow_a:
+        state_a = initialize_state_from_config(
+            uow=uow_a,
+            profile_name="default",
+            state_name="engine_a_stepped",
+            config=config,
+            master_seed=master_seed,
+        )
+        state_a_id = state_a.id
+
+    with db_b.unit_of_work() as uow_b:
+        state_b = initialize_state_from_config(
+            uow=uow_b,
+            profile_name="default",
+            state_name="engine_b_batched",
+            config=config,
+            master_seed=master_seed,
+        )
+        state_b_id = state_b.id
+
+    engine_a = SCPEngine(state_a_id, config, db_a)
+    engine_b = SCPEngine(state_b_id, config, db_b)
+
+    # Engine A runs in short 5.0-second increments up to t = 360.0 (simulating stepped execution)
+    for step in range(5, 365, 5):
+        engine_a.run_slice(float(step))
+    assert round(engine_a.clock.sim_time, 6) == 360.0
+
+    # Engine B runs in a single batched slice directly to t = 360.0 (simulating 10,000x execution)
+    engine_b.run_slice(360.0)
+    assert round(engine_b.clock.sim_time, 6) == 360.0
+
+    # Verify bit-for-bit identical SHA-256 state digests
+    with db_a.unit_of_work() as uow_a:
+        digest_a = uow_a.states.compute_state_digest(state_a_id)
+    with db_b.unit_of_work() as uow_b:
+        digest_b = uow_b.states.compute_state_digest(state_b_id)
+
+    assert digest_a == digest_b
+    assert len(digest_a) == 64
+
+    # Verify sequence counters match identically
+    with db_a.unit_of_work() as uow_a, db_b.unit_of_work() as uow_b:
+        st_a = uow_a.states.get_by_id(state_a_id)
+        st_b = uow_b.states.get_by_id(state_b_id)
+        assert st_a.next_entity_seq == st_b.next_entity_seq
+        assert st_a.next_event_seq == st_b.next_event_seq
+
+
+def test_arbitrary_timestamp_rewind_and_digest_preservation(test_db, small_config):
+    """Rewinding to an arbitrary historical timestamp restores the nearest prior checkpoint and replays events to yield exact historical digest."""
+    small_config.clock.checkpoint_interval_sim_s = 100.0
+    small_config.pio_generator.order_arrival_interval_s = 60.0
+    small_config.clock.scheduler_tick_interval_sim_s = 30.0
+
+    with test_db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="test_rewind_replay",
+            config=small_config,
+            master_seed=777,
+        )
+        state_id = state.id
+
+    engine = SCPEngine(state_id, small_config, test_db)
+
+    # Run to arbitrary intermediate target timestamp t = 250.0
+    engine.run_slice(250.0)
+    assert round(engine.clock.sim_time, 6) == 250.0
+
+    with test_db.unit_of_work() as uow:
+        target_digest = uow.states.compute_state_digest(state_id)
+
+    # Continue running past intermediate target to t = 500.0
+    engine.run_slice(500.0)
+    assert round(engine.clock.sim_time, 6) == 500.0
+
+    with test_db.unit_of_work() as uow:
+        digest_500 = uow.states.compute_state_digest(state_id)
+    assert digest_500 != target_digest
+
+    # Rewind to target_sim_time = 250.0
+    rewound_state = engine.rewind_to_time(250.0)
+    assert round(engine.clock.sim_time, 6) == 250.0
+    assert round(rewound_state.sim_time, 6) == 250.0
+
+    with test_db.unit_of_work() as uow:
+        replayed_digest = uow.states.compute_state_digest(state_id)
+
+    assert replayed_digest == target_digest
+
+
+def test_genesis_restart_digest_preservation(test_db, small_config):
+    """Calling restart_from_genesis resets state to t=0.0 with bit-for-bit identical GENESIS digest."""
+    small_config.pio_generator.order_arrival_interval_s = 60.0
+    small_config.clock.scheduler_tick_interval_sim_s = 30.0
+
+    with test_db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="test_genesis_restart",
+            config=small_config,
+            master_seed=42,
+        )
+        state_id = state.id
+        genesis_digest = uow.states.compute_state_digest(state_id)
+
+    engine = SCPEngine(state_id, small_config, test_db)
+
+    # Advance through multiple waves and scheduler ticks up to t = 600.0
+    engine.run_slice(600.0)
+    assert round(engine.clock.sim_time, 6) == 600.0
+
+    with test_db.unit_of_work() as uow:
+        digest_600 = uow.states.compute_state_digest(state_id)
+    assert digest_600 != genesis_digest
+
+    # Restart from genesis
+    reset_state = engine.restart_from_genesis()
+    assert round(engine.clock.sim_time, 6) == 0.0
+    assert round(reset_state.sim_time, 6) == 0.0
+
+    with test_db.unit_of_work() as uow:
+        reset_digest = uow.states.compute_state_digest(state_id)
+
+    assert reset_digest == genesis_digest
