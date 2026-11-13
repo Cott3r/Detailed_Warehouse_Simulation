@@ -834,6 +834,7 @@ class SimulationManager:
                     uow, self._active_state_id, self._config, st.sim_time
                 )
                 uow.states.save(st)
+                self.recorder.record_telemetry_sample(uow, st, st.sim_time)
 
                 self._cached_metrics = self._build_metrics_snapshot_in_uow(
                     uow, st, self._config, self._engine.clock.status, self._engine.clock.speed_multiplier

@@ -837,7 +837,14 @@ class MovementRecorder:
             .order_by(TelemetrySample.sim_time.desc())
         )
         latest_sample = uow.session.exec(ts_stmt).first()
-        hours_of_supply = latest_sample.hours_of_supply if latest_sample else state.hours_of_supply
+        if mode == "LIVE":
+            hours_of_supply = state.hours_of_supply if state.hours_of_supply is not None else 0.0
+        else:
+            hours_of_supply = (
+                latest_sample.hours_of_supply
+                if latest_sample and latest_sample.hours_of_supply is not None
+                else (state.hours_of_supply or 0.0)
+            )
 
         # Active PIO demand check
         pio_demand_stmt = select(PickingOrder).where(
