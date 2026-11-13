@@ -262,6 +262,7 @@ class StateRepository:
                 return id_map[val]
             return uuid5(target_state_id, str(val))
 
+        # Stage 1: StorageArea, RepackingStation, LoadingAid, Item
         for sa in storage_areas:
             self.session.add(StorageArea(
                 id=remap(sa.id),
@@ -296,6 +297,20 @@ class StateRepository:
                 own_volume_m3=la.own_volume_m3,
             ))
 
+        for it in items:
+            self.session.add(Item(
+                id=remap(it.id),
+                state_id=target_state_id,
+                item_number=it.item_number,
+                name=it.name,
+                description=it.description,
+                weight_kg_per_case=it.weight_kg_per_case,
+                abc_class=it.abc_class,
+                default_pkv_id=None,
+            ))
+        self.session.flush()
+
+        # Stage 2: LoadingUnitCubature (FK loadingaid), PackagingVersion (FK item)
         for cub in cubatures:
             self.session.add(LoadingUnitCubature(
                 id=remap(cub.id),
@@ -307,18 +322,6 @@ class StateRepository:
                 max_total_volume_m3=cub.max_total_volume_m3,
                 max_load_volume_m3=cub.max_load_volume_m3,
                 max_weight_kg=cub.max_weight_kg,
-            ))
-
-        for it in items:
-            self.session.add(Item(
-                id=remap(it.id),
-                state_id=target_state_id,
-                item_number=it.item_number,
-                name=it.name,
-                description=it.description,
-                weight_kg_per_case=it.weight_kg_per_case,
-                abc_class=it.abc_class,
-                default_pkv_id=remap(it.default_pkv_id),
             ))
 
         for pkv in pkvs:
@@ -337,7 +340,17 @@ class StateRepository:
                 robot_depalletizable=pkv.robot_depalletizable,
                 robot_palletizable=pkv.robot_palletizable,
             ))
+        self.session.flush()
 
+        # Remap default_pkv_id on cloned items now that PKVs exist
+        for it in items:
+            if it.default_pkv_id:
+                cloned_it = self.session.get(Item, remap(it.id))
+                if cloned_it:
+                    cloned_it.default_pkv_id = remap(it.default_pkv_id)
+        self.session.flush()
+
+        # Stage 3: LoadingUnit (FK loadingaid, cubature), RepackingOrder, PickingOrder
         for lu in lus:
             self.session.add(LoadingUnit(
                 id=remap(lu.id),
@@ -353,17 +366,6 @@ class StateRepository:
                 current_load_volume_m3=lu.current_load_volume_m3,
                 current_total_volume_m3=lu.current_total_volume_m3,
                 allocated_to_order_id=remap(lu.allocated_to_order_id),
-            ))
-
-        for lui in lu_items:
-            self.session.add(LoadingUnitItem(
-                id=remap(lui.id),
-                state_id=target_state_id,
-                lu_id=remap(lui.lu_id),
-                item_id=remap(lui.item_id),
-                pkv_id=remap(lui.pkv_id),
-                case_quantity=lui.case_quantity,
-                layer_quantity=lui.layer_quantity,
             ))
 
         for rpo in rpos:
@@ -406,6 +408,19 @@ class StateRepository:
                 latest_finish_time=pio.latest_finish_time,
                 actual_start_time=pio.actual_start_time,
                 actual_finish_time=pio.actual_finish_time,
+            ))
+        self.session.flush()
+
+        # Stage 4: LoadingUnitItem, PickingOrderLine, TransportOrder, SimulationEventRecord
+        for lui in lu_items:
+            self.session.add(LoadingUnitItem(
+                id=remap(lui.id),
+                state_id=target_state_id,
+                lu_id=remap(lui.lu_id),
+                item_id=remap(lui.item_id),
+                pkv_id=remap(lui.pkv_id),
+                case_quantity=lui.case_quantity,
+                layer_quantity=lui.layer_quantity,
             ))
 
         for pol in pio_lines:
@@ -912,10 +927,6 @@ class StateRepository:
 
         canonical_obj = {
             "sim_time": round(state.sim_time, 6),
-            "speed_multiplier": round(state.speed_multiplier, 6),
-            "status": state.status.value if hasattr(state.status, "value") else str(state.status),
-            "hours_of_supply": round(state.hours_of_supply, 6),
-            "master_seed": state.master_seed,
             "rng_state_json": state.rng_state_json,
             "next_entity_seq": state.next_entity_seq,
             "next_event_seq": state.next_event_seq,
