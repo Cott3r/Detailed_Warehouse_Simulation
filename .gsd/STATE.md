@@ -1,7 +1,14 @@
-# Project State
+# STATE.md — Project Memory
 
-## Last Session Summary
-Codebase mapping complete.
-- Workspace framework and 8-file `Documentation/` specification suite mapped (`scp_warehouse_sim/` not yet implemented on disk)
-- Planned backend (Python/SQLModel/FastAPI) and frontend (React/Vite/TypeScript/Zustand/Tailwind) dependencies analyzed in `.gsd/STACK.md`
-- System design, data flow, and gaps/unknowns documented in `.gsd/ARCHITECTURE.md`
+> **Last Updated**: 2026-11-13
+> **Current Phase**: Not started (Ready for `/plan 1`)
+> **Milestone**: v1.0
+
+## Active Context
+- `SPEC.md` finalized with v1.0 scope: Simulation Core + CLI + Picking Order Generator (`Documentation/01`–`05`).
+- All v1.0 code will reside under `warehouse_sim/` (`src/`, `config/`, `tests/`, `data/`, `main.py`, `requirements.txt`, `.venv/`).
+- `warehouse_sim/backend/` and `warehouse_sim/frontend/` are reserved for v2.0.
+- Default SQLite path: `warehouse_sim/data/warehouse_sim.db`.
+
+## Next Step
+Run `/plan 1` to create the Phase 1 execution plans.

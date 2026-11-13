@@ -1,0 +1,15 @@
+# REQUIREMENTS.md
+
+## Format
+| ID | Requirement | Source | Status |
+|----|-------------|--------|--------|
+| REQ-01 | Project scaffolding under `warehouse_sim/` with Python 3.13 `.venv`, `requirements.txt`, and `pytest` | SPEC goal 1 | Pending |
+| REQ-02 | Pydantic YAML configuration schema (`config_schema.py`) and sample profiles (`default_warehouse.yaml`, `high_throughput_warehouse.yaml`) with cubature, PKV, and capacity guards | SPEC goal 1 | Pending |
+| REQ-03 | SQLModel domain models (`models.py`) partitioned by `state_id` (excluding v2.0 `MovementLog`/`TelemetrySample`), SQLite `WAL` engine (`database.py`), `UnitOfWork`, and `StateRepository` with `GENESIS`/manual/auto checkpoints and `compute_state_digest()` | SPEC goal 1 | Pending |
+| REQ-04 | Deterministic `PCG64` PRNG state serialization (`rng_state_json`), monotonic `next_entity_seq`/`next_event_seq`, and `uuid5` deterministic primary key generation | SPEC goal 1, 2 | Pending |
+| REQ-05 | Extensible `PickingOrderGenerator` and `PIOStrategyRegistry` (`generators/pio_generator.py`) with `POISSON`/`UNIFORM`/`NORMAL`/`FIXED` distributions, cubature validation, and density-sorted `PickingOrderLine`s | SPEC goal 2 | Pending |
+| REQ-06 | Continuous-time `SimulationClock` (`1x`–`10,000x` speed-scaling target, batched execution) | SPEC goal 3 | Pending |
+| REQ-07 | `SCPScheduler` with `ROBOT`-preferred repacking station assignment, layer-quantized `RPO` release, finite `PICKING_RESERVE` capacity gating, EDD deadlock prevention, `HIGH_BAY_STOCKOUT` -> `BLOCKED`, and `Hours of Supply` calculation | SPEC goal 3 | Pending |
+| REQ-08 | `SCPEngine` discrete event loop (`(sim_time, priority, sequence_id)`), material flow execution, checkpointing, `rewind_to_time()`, and `restart_from_genesis()` | SPEC goal 3 | Pending |
+| REQ-09 | Thread-safe `SimulationManager` (`services/sim_service.py`) with `RLock`, Pydantic DTOs, $O(1)$ cached telemetry, and `main.py` CLI (`--config`, `--db`, `--speed`, `--duration`, `--demo-multi-state`, `SIGINT`/`SIGTERM` handling) | SPEC goal 4 | Pending |
+| REQ-10 | Automated `pytest` suite verifying config validation, domain invariants, cross-speed determinism (`10x` vs `10,000x`), arbitrary-timestamp rewind, genesis restart, and `--demo-multi-state` | SPEC goal 4 | Pending |
