@@ -8,7 +8,7 @@
 - [x] Validated YAML profiles (`default_warehouse.yaml`, `high_throughput_warehouse.yaml`) and SQLite multi-state persistence (`warehouse_sim/data/warehouse_sim.db`)
 - [x] Deterministic `PickingOrderGenerator` with `PCG64` + `uuid5` + `PIOStrategyRegistry`
 - [x] Continuous-time `SimulationClock` (`1x`–`10,000x`), `SCPScheduler`, and `SCPEngine` with bit-for-bit determinism, `rewind_to_time`, and `restart_from_genesis`
-- [ ] Thread-safe `SimulationManager` and `main.py` CLI (`--demo-multi-state`)
+- [x] Thread-safe `SimulationManager` and `main.py` CLI (`--demo-multi-state`)
 
 ## Phases
 
@@ -28,7 +28,7 @@
 **Requirements**: REQ-06, REQ-07, REQ-08
 
 ### Phase 4: Service Facade, CLI & End-to-End Verification
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 **Objective**: Implement thread-safe `SimulationManager` (`services/sim_service.py`), `warehouse_sim/main.py` CLI with `--demo-multi-state` and `SIGINT`/`SIGTERM` graceful shutdown, and run the full `pytest` determinism, rewind, restart, and stress verification suite.
 **Requirements**: REQ-09, REQ-10
 

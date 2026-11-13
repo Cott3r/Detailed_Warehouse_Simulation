@@ -11,6 +11,6 @@
 | REQ-06 | Continuous-time `SimulationClock` (`1x`–`10,000x` speed-scaling target, batched execution) | SPEC goal 3 | Complete (`Phase 3 01-PLAN.md`) |
 | REQ-07 | `SCPScheduler` with `ROBOT`-preferred repacking station assignment, layer-quantized `RPO` release, finite `PICKING_RESERVE` capacity gating, EDD deadlock prevention, `HIGH_BAY_STOCKOUT` -> `BLOCKED`, and `Hours of Supply` calculation | SPEC goal 3 | Complete (`Phase 3 02-PLAN.md`) |
 | REQ-08 | `SCPEngine` discrete event loop (`(sim_time, priority, sequence_id)`), material flow execution, checkpointing, `rewind_to_time()`, and `restart_from_genesis()` | SPEC goal 3 | Complete (`Phase 3 03-PLAN.md`, `04-PLAN.md`) |
-| REQ-09 | Thread-safe `SimulationManager` (`services/sim_service.py`) with `RLock`, Pydantic DTOs, $O(1)$ cached telemetry, and `main.py` CLI (`--config`, `--db`, `--speed`, `--duration`, `--demo-multi-state`, `SIGINT`/`SIGTERM` handling) | SPEC goal 4 | Pending |
-| REQ-10 | Automated `pytest` suite verifying config validation, domain invariants, cross-speed determinism (`10x` vs `10,000x`), arbitrary-timestamp rewind, genesis restart, and `--demo-multi-state` | SPEC goal 4 | Pending |
+| REQ-09 | Thread-safe `SimulationManager` (`services/sim_service.py`) with `RLock`, Pydantic DTOs, $O(1)$ cached telemetry, and `main.py` CLI (`--config`, `--db`, `--speed`, `--duration`, `--demo-multi-state`, `SIGINT`/`SIGTERM` handling) | SPEC goal 4 | Complete (`Phase 4 01-PLAN.md`, `02-PLAN.md`) |
+| REQ-10 | Automated `pytest` suite verifying config validation, domain invariants, cross-speed determinism (`10x` vs `10,000x`), arbitrary-timestamp rewind, genesis restart, and `--demo-multi-state` | SPEC goal 4 | Complete (`Phase 4 01-PLAN.md`..`03-PLAN.md`) |
 

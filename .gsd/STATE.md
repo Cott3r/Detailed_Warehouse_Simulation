@@ -1,22 +1,21 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-13 17:35
+> **Last Updated**: 2026-11-13 19:48
 > **Milestone**: v1.0
 
 ## Current Position
-- **Phase**: Phase 4 — Service Facade, CLI & End-to-End Verification (Planned, ready for `/execute 4`)
-- **Task**: Between `/plan 4` and `/execute 4` (3 plans across 3 waves, 6 tasks total; plan-checker PASS)
-- **Status**: Paused at 2026-11-13 17:35
+- **Phase**: Phase 4 — Service Facade, CLI & End-to-End Verification (completed)
+- **Task**: All tasks complete (v1.0 milestone complete)
+- **Status**: Verified (`18/18` must-haves PASS)
 
 ## Last Session Summary
 - Executed and verified Phase 2 across 2 waves (`11/11` must-haves PASS in `.gsd/phases/2/VERIFICATION.md`).
-- Discussed, researched, planned, executed (4 waves, 8 tasks), and verified Phase 3 (`27/27` must-haves PASS in `.gsd/phases/3/VERIFICATION.md`).
-- Discussed, researched, and planned Phase 4 across 3 waves (`01-PLAN.md`..`03-PLAN.md` in `.gsd/phases/4/`, plan-checker PASS).
-- Cleared all temporary session subagent worktrees; working tree clean at `262911b`.
+- Executed and verified Phase 3 across 4 waves (`27/27` must-haves PASS in `.gsd/phases/3/VERIFICATION.md`).
+- Executed Phase 4 across 3 waves (`01-PLAN.md`..`03-PLAN.md`, `6/6` tasks) and verified via `gsd-verifier` (`18/18` must-haves PASS in `.gsd/phases/4/VERIFICATION.md`).
+- Implemented thread-safe `SimulationManager` + DTOs (`warehouse_sim/src/services/sim_service.py`, commits `44385c1`, `1b27356`), `warehouse_sim/main.py` CLI (`cb2431f`, `cce827b`), and E2E determinism/rewind/genesis/multi-state tests (`d21df0c`, `ca1d09e`).
 
 ## In-Progress Work
-- Files completed in Phase 2 & 3: `warehouse_sim/src/generators/pio_generator.py`, `warehouse_sim/src/simulation/{clock.py,bootstrap.py,scheduler.py,engine.py}`, `warehouse_sim/src/{models.py,database.py}`, and Phase 1–3 test suites.
-- Tests status: Phase 1–3 suites verified (`11/11` Phase 2 must-haves, `27/27` Phase 3 must-haves passing). No uncommitted code changes.
+- None — all v1.0 phases (Phases 1–4) are executed and verified (`128/128` tests passing across `warehouse_sim/tests/`).
 
 ## Blockers
 - None
@@ -42,5 +41,5 @@
 - `Documentation/05_Service_Layer_and_CLI.md`: Phase 4 technical spec
 
 ## Next Steps
-1. Run `/execute 4` to execute Phase 4 plans (`01-PLAN.md`..`03-PLAN.md` across 3 waves).
-2. Run `/verify 4` to verify Phase 4 against `REQ-09`, `REQ-10` and complete v1.0.
+1. Milestone v1.0 complete! Review `.gsd/phases/4/VERIFICATION.md` or run `warehouse_sim/main.py` directly.
+2. When ready, plan v2.0 (FastAPI backend, React frontend, `MovementRecorder`, `TelemetrySample`).
