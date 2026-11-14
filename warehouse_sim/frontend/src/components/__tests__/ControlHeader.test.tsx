@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, act } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
 import { ControlHeader } from '../ControlHeader';
 import { useSimStore } from '../../store/useSimStore';
 import type { WarehouseSnapshotPayload, ProfileWithStatesDTO } from '../../types/warehouse';
@@ -218,19 +218,14 @@ describe('ControlHeader Component', () => {
     expect(setSpeedSpy).toHaveBeenCalledWith(100);
   });
 
-  it('toggles mode between LIVE and REPLAY when mode toggle button is clicked', () => {
-    const setModeSpy = vi.fn();
-    useSimStore.setState({
-      mode: 'LIVE',
-      setMode: setModeSpy,
-    });
-
+  it('renders non-interactive connection status badge with WS LIVE and no mode toggle button', () => {
     render(<ControlHeader />);
 
-    expect(screen.getByText('LIVE STREAM')).toBeInTheDocument();
-    const modeButton = screen.getByTitle('Switch to REPLAY SCRUBBER');
-    fireEvent.click(modeButton);
-    expect(setModeSpy).toHaveBeenCalledWith('REPLAY');
+    const pill = screen.getByTestId('connection-status-pill');
+    expect(pill).toBeInTheDocument();
+    expect(screen.getByText('WS LIVE')).toBeInTheDocument();
+    expect(screen.queryByText('REPLAY SCRUBBER')).not.toBeInTheDocument();
+    expect(screen.queryByTitle(/switch to/i)).not.toBeInTheDocument();
   });
 
   it('renders amber reconnecting banner when isReconnecting is true and snapshot is preserved', () => {
@@ -248,30 +243,12 @@ describe('ControlHeader Component', () => {
     ).toBeInTheDocument();
   });
 
-  it('clicking Save State button prompts for name and triggers saveState', async () => {
-    const saveStateSpy = vi.fn().mockResolvedValue(undefined);
-    useSimStore.setState({
-      saveState: saveStateSpy,
-    });
-
+  it('does not render Save State button or checkpoint name input form', () => {
     render(<ControlHeader />);
 
-    const openSaveBtn = screen.getByRole('button', { name: /Save State/i });
-    act(() => {
-      fireEvent.click(openSaveBtn);
-    });
-
-    const input = screen.getByPlaceholderText('Checkpoint name...');
-    act(() => {
-      fireEvent.change(input, { target: { value: 'User Checkpoint Alpha' } });
-    });
-
-    const submitBtn = screen.getByTitle('Save checkpoint');
-    await act(async () => {
-      fireEvent.click(submitBtn);
-    });
-
-    expect(saveStateSpy).toHaveBeenCalledWith('User Checkpoint Alpha');
+    expect(screen.queryByRole('button', { name: /Save State/i })).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText('Checkpoint name...')).not.toBeInTheDocument();
+    expect(screen.queryByTitle(/Save checkpoint/i)).not.toBeInTheDocument();
   });
 
   it('clicking Generate Orders opens the order generator modal', () => {

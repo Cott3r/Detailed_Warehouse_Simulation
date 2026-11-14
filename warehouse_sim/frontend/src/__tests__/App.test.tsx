@@ -143,7 +143,7 @@ describe('App Application Shell', () => {
     expect(screen.getByTestId('canvas-framing')).toBeInTheDocument();
     expect(screen.getByTestId('warehouse-map-canvas')).toBeInTheDocument();
     expect(screen.getByTestId('entity-inspector-slot')).toBeInTheDocument();
-    expect(screen.getByTestId('replay-timeline-slot')).toBeInTheDocument();
+    expect(screen.queryByTestId('replay-timeline-slot')).not.toBeInTheDocument();
   });
 
   it('mounts and triggers fetchProfiles and auto-loads default profile on boot', async () => {
@@ -200,12 +200,11 @@ describe('App Application Shell', () => {
     expect(screen.getByText('RS-ROBOT-01')).toBeInTheDocument();
   });
 
-  it('renders ReplayTimeline inside replay-timeline-slot', () => {
+  it('does not render ReplayTimeline or replay-timeline-slot in main viewport', () => {
     render(<App />);
 
-    const timelineSlot = screen.getByTestId('replay-timeline-slot');
-    expect(timelineSlot).toBeInTheDocument();
-    expect(screen.getByTestId('replay-timeline')).toBeInTheDocument();
+    expect(screen.queryByTestId('replay-timeline-slot')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('replay-timeline')).not.toBeInTheDocument();
   });
 
   it('renders OrderGeneratorModal dialog when isOrderModalOpen is true', () => {
