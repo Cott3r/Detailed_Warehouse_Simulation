@@ -82,7 +82,7 @@ export function OperatorBadge({ operatorType }: { operatorType: OperatorType }) 
     return (
       <span
         data-testid="operator-badge-robot"
-        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs font-semibold bg-cyan-950/80 border border-cyan-500 text-cyan-400"
+        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs font-semibold bg-cyan-950/80 border border-cyan-500 text-cyan-400 shrink-0"
         title="Robot Operator"
       >
         <Bot className="w-3.5 h-3.5 text-cyan-400" />
@@ -93,7 +93,7 @@ export function OperatorBadge({ operatorType }: { operatorType: OperatorType }) 
   return (
     <span
       data-testid="operator-badge-worker"
-      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs font-semibold bg-orange-950/80 border border-orange-500 text-orange-400"
+      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs font-semibold bg-orange-950/80 border border-orange-500 text-orange-400 shrink-0"
       title="Manual Worker"
     >
       <User className="w-3.5 h-3.5 text-orange-400" />
@@ -115,7 +115,7 @@ export function StatusPill({ status }: { status: StationVisualStatus }) {
   return (
     <span
       data-testid={`status-pill-${status}`}
-      className={`inline-block px-1.5 py-0.5 text-[10px] font-mono font-medium rounded border ${style}`}
+      className={`inline-block px-1.5 py-0.5 text-[10px] font-mono font-medium rounded border shrink-0 ${style}`}
     >
       {status}
     </span>
@@ -267,7 +267,7 @@ function HighBayZoneView({
                   <div className="flex items-center gap-1.5 truncate">
                     <span
                       data-testid={`sku-abc-${sku.item_number}`}
-                      className={`px-1 py-0.2 rounded text-[9px] font-bold border ${abcStyle}`}
+                      className={`px-1 py-0.2 rounded text-[9px] font-bold border shrink-0 ${abcStyle}`}
                     >
                       {abcClass}
                     </span>
@@ -278,7 +278,7 @@ function HighBayZoneView({
                       {sku.item_number}
                     </span>
                   </div>
-                  <div className="font-mono text-slate-400 text-right whitespace-nowrap pl-2">
+                  <div className="font-mono text-slate-400 text-right whitespace-nowrap pl-2 shrink-0">
                     <span className="text-slate-200 font-semibold">
                       {sku.pallet_count}p
                     </span>
@@ -360,23 +360,23 @@ function RepackingZoneView({
             className="bg-slate-900/80 border border-amber-900/50 rounded p-2.5 space-y-2 hover:border-amber-700/80 transition-colors"
           >
             {/* Station Header & Operator */}
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
               <button
                 type="button"
                 onClick={() => onSelectEntity?.(st.station_id, 'STATION')}
-                className="font-mono font-bold text-slate-100 hover:text-amber-400 transition-colors cursor-pointer text-left"
+                className="font-mono font-bold text-slate-100 hover:text-amber-400 transition-colors cursor-pointer text-left shrink-0"
               >
                 {st.station_code}
               </button>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                 <OperatorBadge operatorType={st.operator_type} />
                 <StatusPill status={st.status} />
               </div>
             </div>
 
             {/* Order & Current LU Details */}
-            <div className="grid grid-cols-2 gap-1 text-[11px] font-mono">
-              <div>
+            <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
+              <div className="min-w-0">
                 <span className="text-slate-400 text-[10px] block">Order</span>
                 {st.active_order_number ? (
                   <button
@@ -385,15 +385,15 @@ function RepackingZoneView({
                       st.active_order_id &&
                       onSelectEntity?.(st.active_order_id, 'RPO')
                     }
-                    className="text-amber-400 hover:underline truncate block text-left"
+                    className="text-amber-400 hover:underline truncate block text-left w-full"
                   >
                     {st.active_order_number}
                   </button>
                 ) : (
-                  <span className="text-slate-500 italic">None</span>
+                  <span className="text-slate-500 italic block text-left">None</span>
                 )}
               </div>
-              <div>
+              <div className="min-w-0">
                 <span className="text-slate-400 text-[10px] block">Pallet</span>
                 {st.current_lu_barcode ? (
                   <button
@@ -402,12 +402,12 @@ function RepackingZoneView({
                       st.current_lu_id &&
                       onSelectEntity?.(st.current_lu_id, 'LU')
                     }
-                    className="text-slate-200 hover:underline truncate block text-left"
+                    className="text-slate-200 hover:underline truncate block text-left w-full"
                   >
                     {st.current_lu_barcode}
                   </button>
                 ) : (
-                  <span className="text-slate-500 italic">Empty</span>
+                  <span className="text-slate-500 italic block text-left">Empty</span>
                 )}
               </div>
             </div>
@@ -604,23 +604,23 @@ function PickingZoneView({
             className="bg-slate-900/80 border border-purple-900/50 rounded p-2.5 space-y-2 hover:border-purple-700/80 transition-colors"
           >
             {/* Header: Station & Badges */}
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
               <button
                 type="button"
                 onClick={() => onSelectEntity?.(st.station_id, 'STATION')}
-                className="font-mono font-bold text-slate-100 hover:text-purple-400 transition-colors cursor-pointer text-left"
+                className="font-mono font-bold text-slate-100 hover:text-purple-400 transition-colors cursor-pointer text-left shrink-0"
               >
                 {st.station_code}
               </button>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                 <OperatorBadge operatorType={st.operator_type || 'WORKER'} />
                 <StatusPill status={st.status} />
               </div>
             </div>
 
             {/* Active PIO Order & Staging Countdown */}
-            <div className="grid grid-cols-2 gap-1 text-[11px] font-mono">
-              <div>
+            <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
+              <div className="min-w-0">
                 <span className="text-slate-400 text-[10px] block">Order</span>
                 {st.active_order_number ? (
                   <button
@@ -629,22 +629,22 @@ function PickingZoneView({
                       st.active_order_id &&
                       onSelectEntity?.(st.active_order_id, 'PIO')
                     }
-                    className="text-purple-300 hover:underline truncate block text-left font-semibold"
+                    className="text-purple-300 hover:underline truncate block text-left font-semibold w-full"
                   >
                     {st.active_order_number}
                   </button>
                 ) : (
-                  <span className="text-slate-500 italic">None</span>
+                  <span className="text-slate-500 italic block text-left">None</span>
                 )}
               </div>
-              <div>
+              <div className="min-w-0">
                 <span className="text-slate-400 text-[10px] block flex items-center gap-1">
-                  <Clock className="w-2.5 h-2.5 text-purple-400" />
+                  <Clock className="w-2.5 h-2.5 text-purple-400 shrink-0" />
                   Staging Due
                 </span>
                 <span
                   data-testid={`staging-countdown-${st.station_code}`}
-                  className={`font-semibold ${
+                  className={`font-semibold truncate block text-left ${
                     st.staging_countdown_s !== null &&
                     st.staging_countdown_s !== undefined &&
                     st.staging_countdown_s <= 60
@@ -713,29 +713,29 @@ function ShippingBufferZoneView({
             SHIPPING BUFFER
           </h3>
         </div>
-        <CheckCircle2 className="w-4 h-4 text-teal-400" />
+        <CheckCircle2 className="w-4 h-4 text-teal-400 shrink-0" />
       </div>
 
-      {/* Metrics Grid */}
-      <div className="space-y-2 mb-3">
-        <div className="bg-slate-900/80 rounded p-2 border border-slate-800 flex items-center justify-between">
-          <span className="text-slate-400 text-[11px]">Completed Pallets</span>
+      {/* Metrics Container */}
+      <div className="space-y-2.5 mb-3">
+        <div className="bg-slate-900/80 rounded-md p-2.5 border border-teal-900/40 flex items-center justify-between">
+          <span className="text-slate-400 text-[11px] font-medium">Completed Pallets</span>
           <span className="font-mono text-xs font-bold text-slate-100">
             {data.completed_pallets_count}
           </span>
         </div>
-        <div className="bg-slate-900/80 rounded p-2 border border-slate-800 flex items-center justify-between">
-          <span className="text-slate-400 text-[11px]">Shipped Cases</span>
+        <div className="bg-slate-900/80 rounded-md p-2.5 border border-teal-900/40 flex items-center justify-between">
+          <span className="text-slate-400 text-[11px] font-medium">Shipped Cases</span>
           <span className="font-mono text-xs font-bold text-teal-300">
             {data.total_cases_shipped.toLocaleString()}
           </span>
         </div>
 
         {/* On-Time SLA Gauge */}
-        <div className="bg-slate-900/80 rounded p-2 border border-slate-800 space-y-1.5">
+        <div className="bg-slate-900/80 rounded-md p-2.5 border border-teal-900/40 space-y-1.5">
           <div className="flex justify-between items-center text-[11px]">
             <span className="text-slate-300 font-medium">On-Time SLA</span>
-            <span className="font-mono font-bold text-teal-400">
+            <span className="font-mono font-bold text-teal-400 text-xs">
               {data.on_time_pct.toFixed(1)}%
             </span>
           </div>
