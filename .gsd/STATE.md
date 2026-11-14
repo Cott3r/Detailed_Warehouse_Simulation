@@ -1,22 +1,22 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-14 10:45
+> **Last Updated**: 2026-11-14 11:40
 > **Milestone**: v2.0 — Historical Replay Recorder, FastAPI Backend & React Digital Twin Webpage
 
 ## Current Position
 - **Milestone**: `v2.0`
-- **Phase**: 3 (`React Digital Twin Core Map, Live Stream & Zone/Corridor Visualization`)
-- **Task**: Planning complete (`01-PLAN.md`–`05-PLAN.md` across 4 waves, plan-checker PASS)
-- **Status**: Ready for execution
+- **Phase**: 3 (completed) — Ready for Phase 4 (`Historical Replay Scrubber, Entity Inspector, Order Generator Modal & E2E Verification`)
+- **Task**: All Phase 3 tasks complete (`01-PLAN.md`–`05-PLAN.md`, 14 tasks across 4 waves, verified 21/21)
+- **Status**: Verified
 
 ## Last Session Summary
 - Executed and verified **Phase 1** (`01-PLAN.md`–`05-PLAN.md` incl. gap closure fixing `cases_needed` → `cases_required` in `warehouse_sim/src/simulation/recorder.py`; 19/19 must-haves verified, 149 tests passing).
 - Researched, planned, executed, and verified **Phase 2** (`01-PLAN.md`–`03-PLAN.md`; 11/11 must-haves verified in `.gsd/phases/2/VERIFICATION.md`).
-- Recovered cleanly from PC crashes during execution/verification and confirmed **199 passed** (`warehouse_sim/.venv/bin/pytest warehouse_sim -q -p no:cacheprovider`, 0 failures) including all 49 new FastAPI REST, schema, and 20–30 Hz WebSocket tests.
+- Researched, planned, executed, and verified **Phase 3** (`01-PLAN.md`–`05-PLAN.md`; 21/21 must-haves verified in `.gsd/phases/3/VERIFICATION.md`; 9 Vitest suites / 63 frontend tests passing; `tsc` + `vite build` clean).
 
 ## In-Progress Work
-- None (no uncommitted code changes).
-- Tests status: Full pytest suite passing (`199 passed in 884.15s`).
+- None (clean working tree).
+- Tests status: Backend full pytest suite (`199 passed`) + Frontend Vitest suite (`63 passed`) and production build (`tsc` + `vite build`) passing.
 
 ## Blockers
 - None
@@ -35,12 +35,13 @@
 
 ### Files of Interest
 - `.gsd/SPEC.md`: Finalized v2.0 project specification
-- `.gsd/ROADMAP.md`: v2.0 4-phase roadmap (Phases 1–2 ✅, Phases 3–4 ⬜)
+- `.gsd/ROADMAP.md`: v2.0 4-phase roadmap (Phases 1–3 ✅, Phase 4 ⬜)
 - `.gsd/phases/2/VERIFICATION.md`: Phase 2 empirical verification report (11/11 PASS, 199 tests passing)
+- `.gsd/phases/3/VERIFICATION.md`: Phase 3 empirical verification report (21/21 PASS, 63 frontend tests passing)
 - `warehouse_sim/backend/`: FastAPI backend (`main.py`, `routes.py`, `runtime.py`, `schemas.py`, `websocket.py`)
+- `warehouse_sim/frontend/`: React 18+ TypeScript Digital Twin frontend (`src/types/`, `src/services/`, `src/store/`, `src/components/`)
 - `Documentation/07_React_Frontend_and_Visualization.md`: Specification for Phases 3 & 4 (`warehouse_sim/frontend/`)
 
 ## Next Steps
-1. Run `/execute 3` to execute Phase 3 (`01-PLAN.md`–`05-PLAN.md` across 4 waves).
-2. Run `/verify 3` to validate Phase 3 against requirements.
-3. Run `/plan 4` for Replay Scrubber, Entity Inspector, Order Generator Modal & E2E Verification.
+1. Run `/plan 4` to research and plan Phase 4 (Historical Replay Scrubber, Entity Inspector, Order Generator Modal & E2E Verification).
+2. Run `/execute 4` and `/verify 4`.

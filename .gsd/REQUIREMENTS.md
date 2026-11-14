@@ -14,8 +14,8 @@
 | REQ-09 | Thread-safe `SimulationManager` (`services/sim_service.py`) with `RLock`, Pydantic DTOs, $O(1)$ cached telemetry, and `main.py` CLI (`--config`, `--db`, `--speed`, `--duration`, `--demo-multi-state`, `SIGINT`/`SIGTERM` handling) | SPEC goal 4 | Complete (`Phase 4 01-PLAN.md`, `02-PLAN.md`) |
 | REQ-10 | Automated `pytest` suite verifying config validation, domain invariants, cross-speed determinism (`10x` vs `10,000x`), arbitrary-timestamp rewind, genesis restart, and `--demo-multi-state` | SPEC goal 4 | Complete (`Phase 4 01-PLAN.md`..`03-PLAN.md`) |
 
-## Deferred to v2.0
+## Deferred to v2.0 (Milestone v2.0 Active)
 | ID | Requirement | Source | Status |
 |----|-------------|--------|--------|
-| REQ-V2-01 | `MovementRecorder` (`recorder.py`), `MovementLog`, and `TelemetrySample` historical replay tables | `Documentation/06_Historical_Replay_and_FastAPI_Backend.md` | Deferred (ADR-03: v1.0 scoped to deterministic simulation core & CLI) |
-| REQ-V2-02 | FastAPI REST & WebSocket server (`warehouse_sim/backend/`) and React 18+ TypeScript Digital Twin UI (`warehouse_sim/frontend/`) | `Documentation/06`, `Documentation/07` | Deferred (ADR-01: v1.0 scoped to Simulation Core + CLI + PIO Generator) |
+| REQ-V2-01 | `MovementRecorder` (`recorder.py`), `MovementLog`, and `TelemetrySample` historical replay tables | `Documentation/06_Historical_Replay_and_FastAPI_Backend.md` | Complete (`Phase 1 01-PLAN.md`..`05-PLAN.md`) |
+| REQ-V2-02 | FastAPI REST & WebSocket server (`warehouse_sim/backend/`) and React 18+ TypeScript Digital Twin UI (`warehouse_sim/frontend/`) | `Documentation/06`, `Documentation/07` | In Progress (`Phase 2` Backend Complete; `Phase 3` Core Map/Live Stream Complete; `Phase 4` Scrubber/Inspector/Modal pending) |
