@@ -304,7 +304,7 @@ export interface EntityInspectorDetail {
 // =============================================================================
 
 export interface WSClientCommand {
-  action: 'set_speed' | 'pause' | 'resume' | 'start' | 'step' | 'scrub';
+  action: 'set_speed' | 'pause' | 'resume' | 'start' | 'step' | 'scrub' | 'live';
   speed?: number;
   step_seconds?: number;
   sim_time?: number;

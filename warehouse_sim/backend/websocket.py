@@ -63,6 +63,7 @@ async def websocket_simulation_endpoint(
 
             if cmd.action in ("set_speed", "pause", "resume", "start", "step"):
                 session.mode = "LIVE"
+                session.replay_sim_time = None
                 try:
                     updated_snapshot = await runner.execute_control(
                         action=cmd.action,
@@ -73,6 +74,17 @@ async def websocket_simulation_endpoint(
                 except Exception as exc:
                     await websocket.send_text(
                         json.dumps({"type": "error", "message": f"Control error: {exc}"})
+                    )
+
+            elif cmd.action == "live":
+                session.mode = "LIVE"
+                session.replay_sim_time = None
+                try:
+                    live_snapshot = await asyncio.to_thread(runner.manager.get_snapshot, mode="LIVE")
+                    await websocket.send_text(live_snapshot.model_dump_json())
+                except Exception as exc:
+                    await websocket.send_text(
+                        json.dumps({"type": "error", "message": f"Live error: {exc}"})
                     )
 
             elif cmd.action == "scrub":

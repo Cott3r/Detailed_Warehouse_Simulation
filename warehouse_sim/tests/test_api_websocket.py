@@ -89,6 +89,38 @@ def test_ws_scrub_command(client: TestClient) -> None:
         assert scrub_snap["sim_time"] == 0.0
 
 
+def test_ws_live_command_transitions_from_replay(client: TestClient) -> None:
+    """Asserts that client command live transitions session from REPLAY to LIVE and resumes broadcasting."""
+    load_resp = client.post("/api/profiles/load", json={"profile_name": "default_warehouse"})
+    assert load_resp.status_code == 200
+
+    with client.websocket_connect("/ws/simulation/default_warehouse") as ws:
+        _ = ws.receive_json()
+
+        # Advance state with step
+        ws.send_json({"action": "step", "step_seconds": 15.0})
+        stepped = ws.receive_json()
+        assert stepped["sim_time"] >= 15.0
+
+        # Scrub back to 0.0 -> transitions to REPLAY
+        ws.send_json({"action": "scrub", "sim_time": 0.0})
+        scrub_snap = ws.receive_json()
+        assert scrub_snap["mode"] == "REPLAY"
+        assert scrub_snap["sim_time"] == 0.0
+
+        # Send live command -> transitions back to LIVE
+        ws.send_json({"action": "live"})
+        live_snap = ws.receive_json()
+        assert live_snap["mode"] == "LIVE"
+        assert live_snap["sim_time"] >= 15.0
+
+        # Verify subsequent frames are received when running
+        ws.send_json({"action": "step", "step_seconds": 5.0})
+        step_after_live = ws.receive_json()
+        assert step_after_live["mode"] == "LIVE"
+        assert step_after_live["sim_time"] >= live_snap["sim_time"] + 5.0
+
+
 def test_ws_invalid_command_handling(client: TestClient) -> None:
     """Asserts that invalid command payloads return an error frame without closing the connection."""
     load_resp = client.post("/api/profiles/load", json={"profile_name": "default_warehouse"})

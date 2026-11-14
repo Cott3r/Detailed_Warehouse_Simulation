@@ -107,7 +107,7 @@ class ProfileWithStatesDTO(BaseModel):
 class WSClientCommand(BaseModel):
     """Inbound client-to-server command transmitted across the WebSocket channel."""
 
-    action: Literal["set_speed", "pause", "resume", "start", "step", "scrub"]
+    action: Literal["set_speed", "pause", "resume", "start", "step", "scrub", "live"]
     speed: Optional[float] = None
     step_seconds: Optional[float] = None
     sim_time: Optional[float] = None
