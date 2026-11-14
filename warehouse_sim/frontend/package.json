@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
-    "verify": "tsc --noEmit && vitest run && vite build"
+    "verify": "tsc --noEmit && vitest run && vite build",
+    "test:all": "tsc --noEmit && vitest run && vite build"
   },
   "dependencies": {
     "lucide-react": "^0.359.0",
