@@ -4,10 +4,10 @@
 > **Milestone**: v2.0 — Historical Replay Recorder, FastAPI Backend & React Digital Twin Webpage
 
 ## Current Position
-- **Milestone**: `v2.0` (Phase 5 gaps found)
-- **Phase**: 5 (Gap Closure) — UI Layout, ViewBox Scrolling & Checkpoint/Live-Stream Resource Adjustment
-- **Task**: `01-PLAN.md`–`04-PLAN.md` executed; gap closure `05-PLAN.md` created (`3/4` must-haves verified)
-- **Status**: Gaps found (`05-PLAN.md` ready for `/execute 5 --gaps-only`)
+- **Milestone**: `v2.0` (Complete)
+- **Phase**: 5 (completed) — UI Layout, ViewBox Scrolling & Checkpoint/Live-Stream Resource Adjustment
+- **Task**: All Phase 5 tasks complete (`01-PLAN.md`–`05-PLAN.md`, 9 tasks across 3 waves + gap closure, verified 4/4)
+- **Status**: Verified
 
 ## Last Session Summary
 - Executed and verified **Phase 1** (`01-PLAN.md`–`05-PLAN.md` incl. gap closure fixing `cases_needed` → `cases_required` in `warehouse_sim/src/simulation/recorder.py`; 19/19 must-haves verified, 149 tests passing).
@@ -46,5 +46,5 @@
 - `Documentation/07_React_Frontend_and_Visualization.md`: Specification for Phases 3 & 4 (`warehouse_sim/frontend/`)
 
 ## Next Steps
-1. Run `/execute 5 --gaps-only` to execute gap closure plan `05-PLAN.md`.
-2. Re-verify Phase 5.
+1. Optional visual/manual smoke check: launch `uvicorn warehouse_sim.backend.main:app --port 8000` and `npm --prefix warehouse_sim/frontend run dev` to inspect the updated Digital Twin UI in Chrome.
+2. Run `/complete-milestone` if archiving `v2.0` summary.

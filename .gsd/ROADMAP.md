@@ -37,15 +37,9 @@
 ---
 
 ### Phase 5: UI Layout, ViewBox Scrolling & Checkpoint/Live-Stream Resource Adjustment
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete (5 plans incl. gap closure; verified 4/4 must-haves)
 **Objective**: Adjust the website interface and runtime behavior:
 - Disable/remove active Live Stream and Checkpoint creation from the UI and runtime loop so resources are not consumed by constantly creating checkpoints (keeping the underlying background checkpoint/replay code intact in the codebase).
 - Increase Zone container widths (`foreignObject` and card layout) so all station/zone elements (headers, operator badges, status pills, order/pallet IDs, progress bars) fit cleanly without clipping or wrapping issues.
 - Enable scrolling across the entirety of the `WarehouseMap` viewBox and compute the SVG `viewBox` size dynamically/explicitly from the sum of all zone containers and corridor widths/heights.
 **Depends on**: Phase 4
-
-**Tasks**:
-- [ ] TBD (run /plan 5 to create)
-
-**Verification**:
-- TBD
