@@ -126,6 +126,13 @@ describe('App Application Shell', () => {
       speedMultiplier: 1.0,
       isSavingState: false,
       isOrderModalOpen: false,
+      selectedEntityId: null,
+      selectedEntityType: null,
+      selectedEntityDetail: null,
+      timelineData: null,
+      fetchProfiles: vi.fn().mockResolvedValue(undefined),
+      loadProfile: vi.fn().mockResolvedValue(undefined),
+      fetchTimeline: vi.fn().mockResolvedValue(undefined),
     });
   });
 
@@ -168,5 +175,49 @@ describe('App Application Shell', () => {
     expect(screen.getByTestId('loading-spinner')).toBeInTheDocument();
     expect(screen.getByText('Connecting to SCP Engine...')).toBeInTheDocument();
     expect(screen.getByTestId('canvas-framing')).toBeInTheDocument();
+  });
+
+  it('expands inspector drawer to w-96 and displays entity details when selectedEntityId is set', () => {
+    useSimStore.setState({
+      selectedEntityId: 'RS-ROBOT-01',
+      selectedEntityType: 'STATION',
+      selectedEntityDetail: {
+        entity_id: 'RS-ROBOT-01',
+        entity_type: 'STATION',
+        name: 'RS-ROBOT-01',
+        status: 'IDLE',
+        general_info: {
+          operator_type: 'ROBOT',
+        },
+      },
+    });
+
+    render(<App />);
+
+    const inspectorSlot = screen.getByTestId('entity-inspector-slot');
+    expect(inspectorSlot.className).toContain('w-96');
+    expect(screen.getByTestId('entity-inspector')).toBeInTheDocument();
+    expect(screen.getByText('RS-ROBOT-01')).toBeInTheDocument();
+  });
+
+  it('renders ReplayTimeline inside replay-timeline-slot', () => {
+    render(<App />);
+
+    const timelineSlot = screen.getByTestId('replay-timeline-slot');
+    expect(timelineSlot).toBeInTheDocument();
+    expect(screen.getByTestId('replay-timeline')).toBeInTheDocument();
+  });
+
+  it('renders OrderGeneratorModal dialog when isOrderModalOpen is true', () => {
+    useSimStore.setState({
+      isOrderModalOpen: true,
+    });
+
+    render(<App />);
+
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(
+      screen.getByText('Generate Picking Orders (PIO Batch)')
+    ).toBeInTheDocument();
   });
 });

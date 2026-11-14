@@ -2,6 +2,9 @@ import React, { useEffect } from 'react';
 import { Loader2, AlertCircle } from 'lucide-react';
 import { ControlHeader } from './components/ControlHeader';
 import { WarehouseMap } from './components/WarehouseMap';
+import { EntityInspector } from './components/EntityInspector';
+import { ReplayTimeline } from './components/ReplayTimeline';
+import { OrderGeneratorModal } from './components/OrderGeneratorModal';
 import { useSimStore } from './store/useSimStore';
 
 export const App: React.FC = () => {
@@ -9,6 +12,7 @@ export const App: React.FC = () => {
     snapshot,
     lastError,
     activeProfileId,
+    selectedEntityId,
     fetchProfiles,
     loadProfile,
   } = useSimStore();
@@ -105,9 +109,11 @@ export const App: React.FC = () => {
         <aside
           id="entity-inspector-slot"
           data-testid="entity-inspector-slot"
-          className="w-0 overflow-hidden transition-all duration-200 bg-slate-900 border-l border-slate-800"
+          className={`${selectedEntityId ? 'w-96' : 'w-0'} overflow-hidden transition-all duration-200 bg-slate-900 border-l border-slate-800 shrink-0`}
           aria-label="Entity Inspector Panel"
-        />
+        >
+          <EntityInspector />
+        </aside>
       </div>
 
       {/* Phase 4 Bottom Slot: Replay Timeline Scrubber */}
@@ -116,7 +122,12 @@ export const App: React.FC = () => {
         data-testid="replay-timeline-slot"
         className="w-full bg-slate-900 border-t border-slate-800 shrink-0"
         aria-label="Replay Timeline Scrubber"
-      />
+      >
+        <ReplayTimeline />
+      </footer>
+
+      {/* Order Generator Modal */}
+      <OrderGeneratorModal />
     </div>
   );
 };

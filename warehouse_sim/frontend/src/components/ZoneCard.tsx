@@ -203,7 +203,10 @@ function HighBayZoneView({
       className="flex flex-col h-full bg-slate-900/90 border border-slate-700 rounded-lg p-3 text-slate-100 shadow-lg text-xs"
     >
       {/* Header */}
-      <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-800">
+      <div
+        className="flex items-center justify-between pb-2 mb-2 border-b border-slate-800 cursor-pointer hover:bg-slate-800/40 rounded px-1 transition-colors"
+        onClick={() => onSelectEntity?.(data.zone_id || 'ZONE_1_HIGH_BAY', 'ZONE')}
+      >
         <div>
           <span className="text-[10px] uppercase tracking-wider text-slate-400 font-bold block">
             ZONE 1
@@ -465,7 +468,10 @@ function SCPReserveZoneView({
       className={`flex flex-col h-full border rounded-lg p-3 shadow-lg text-xs transition-colors duration-500 ${healthTheme}`}
     >
       {/* Header */}
-      <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-700/60">
+      <div
+        className="flex items-center justify-between pb-2 mb-2 border-b border-slate-700/60 cursor-pointer hover:bg-slate-800/40 rounded px-1 transition-colors"
+        onClick={() => onSelectEntity?.(data.zone_id || 'ZONE_3_SCP_RESERVE', 'ZONE')}
+      >
         <div>
           <span className="text-[10px] uppercase tracking-wider text-slate-400 font-bold block">
             ZONE 3
@@ -695,7 +701,10 @@ function ShippingBufferZoneView({
       className="flex flex-col h-full bg-teal-950/40 border border-teal-700 text-teal-100 rounded-lg p-3 shadow-lg text-xs"
     >
       {/* Header */}
-      <div className="flex items-center justify-between pb-2 mb-2 border-b border-teal-900/60">
+      <div
+        className="flex items-center justify-between pb-2 mb-2 border-b border-teal-900/60 cursor-pointer hover:bg-slate-800/40 rounded px-1 transition-colors"
+        onClick={() => onSelectEntity?.(data.zone_id || 'ZONE_5_SHIPPING_BUFFER', 'ZONE')}
+      >
         <div>
           <span className="text-[10px] uppercase tracking-wider text-teal-400 font-bold block">
             ZONE 5
