@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
 import { Loader2, AlertCircle } from 'lucide-react';
 import { ControlHeader } from './components/ControlHeader';
+import { WarehouseMap } from './components/WarehouseMap';
 import { useSimStore } from './store/useSimStore';
 
 export const App: React.FC = () => {
@@ -23,8 +24,8 @@ export const App: React.FC = () => {
           const targetProfile =
             state.profiles.find((p) => p.profile_name === 'default_warehouse')
               ?.profile_name ??
-            state.profiles[0]?.profile_name ??
-            'default_warehouse';
+              state.profiles[0]?.profile_name ??
+              'default_warehouse';
 
           await loadProfile(targetProfile);
         }
@@ -95,19 +96,8 @@ export const App: React.FC = () => {
               </button>
             </div>
           ) : (
-            /* Digital Twin Visual Canvas Slot (replaced in Plan 05 with WarehouseMap) */
-            <div
-              id="warehouse-map-canvas"
-              data-testid="warehouse-map-canvas"
-              className="flex-1 relative flex items-center justify-center p-4 overflow-auto"
-            >
-              <div className="text-slate-500 font-mono text-xs flex flex-col items-center gap-2">
-                <span>Warehouse Canvas Ready</span>
-                <span className="text-[10px] text-slate-600">
-                  Profile: {snapshot.profile_name} | Sim Time: {snapshot.sim_time_formatted}
-                </span>
-              </div>
-            </div>
+            /* Digital Twin Visual Canvas */
+            <WarehouseMap />
           )}
         </main>
 
