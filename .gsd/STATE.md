@@ -4,10 +4,10 @@
 > **Milestone**: v2.0 — Historical Replay Recorder, FastAPI Backend & React Digital Twin Webpage
 
 ## Current Position
-- **Milestone**: `v2.0` (Phase 5 planned)
-- **Phase**: 5 (Planned) — UI Layout, ViewBox Scrolling & Checkpoint/Live-Stream Resource Adjustment
-- **Task**: Planning complete (`01-PLAN.md`–`04-PLAN.md`, 4 plans across 3 waves)
-- **Status**: Ready for execution
+- **Milestone**: `v2.0` (Phase 5 gaps found)
+- **Phase**: 5 (Gap Closure) — UI Layout, ViewBox Scrolling & Checkpoint/Live-Stream Resource Adjustment
+- **Task**: `01-PLAN.md`–`04-PLAN.md` executed; gap closure `05-PLAN.md` created (`3/4` must-haves verified)
+- **Status**: Gaps found (`05-PLAN.md` ready for `/execute 5 --gaps-only`)
 
 ## Last Session Summary
 - Executed and verified **Phase 1** (`01-PLAN.md`–`05-PLAN.md` incl. gap closure fixing `cases_needed` → `cases_required` in `warehouse_sim/src/simulation/recorder.py`; 19/19 must-haves verified, 149 tests passing).
@@ -46,5 +46,5 @@
 - `Documentation/07_React_Frontend_and_Visualization.md`: Specification for Phases 3 & 4 (`warehouse_sim/frontend/`)
 
 ## Next Steps
-1. Run `/execute 5` to execute all 4 Phase 5 plans across 3 waves.
-2. Run `/verify 5` after execution completes.
+1. Run `/execute 5 --gaps-only` to execute gap closure plan `05-PLAN.md`.
+2. Re-verify Phase 5.
