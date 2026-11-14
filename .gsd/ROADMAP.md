@@ -23,7 +23,7 @@
 **Objective**: Extend `warehouse_sim/src/models.py` and `database.py` with `MovementLog`, `TelemetrySample`, `LUStateType`, `StationVisualStatus`, and `CorridorId` (plus composite time-interval indexes); implement `warehouse_sim/src/simulation/recorder.py` (`MovementRecorder`) and wire it into `SCPEngine` and `SimulationManager` so all storage, corridor transit, and station intervals as well as `SCHEDULER_TICK` telemetry samples are recorded, pruned accurately on `rewind_to_time`, and reconstructed into `WarehouseSnapshotPayload` DTOs at any arbitrary timestamp `T`.
 
 ### Phase 2: FastAPI REST & 20–30 Hz WebSocket Backend (`warehouse_sim/backend/`)
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete (3 plans; verified 11/11, 199 tests passing)
 **Objective**: Create `warehouse_sim/backend/` (`schemas.py`, `routes.py`, `websocket.py`, `main.py`) exposing all REST endpoints (`/api/profiles`, `/api/profiles/load`, `/api/simulation/{profile_id}/control`, `/api/simulation/{profile_id}/orders/generate` with runtime parameter overrides, `/api/simulation/{profile_id}/state`, `/api/simulation/{profile_id}/timeline`, `/api/simulation/{profile_id}/entities/{entity_id}`) and the `20–30 Hz` throttled `/ws/simulation/{profile_id}` WebSocket broadcaster and command dispatcher with `1,000x–10,000x` corridor aggregation and unit/integration tests.
 
 ### Phase 3: React Digital Twin Core Map, Live Stream & Zone/Corridor Visualization (`warehouse_sim/frontend/`)
