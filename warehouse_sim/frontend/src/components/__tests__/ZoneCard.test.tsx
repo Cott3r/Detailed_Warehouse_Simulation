@@ -296,6 +296,48 @@ describe('ZoneCard Component', () => {
       expect(screen.getByText('Layers: 3/4')).toBeInTheDocument();
       expect(screen.getByText('75%')).toBeInTheDocument();
     });
+
+    it('handles station with BLOCKED_BY_RESERVE_CAPACITY status and renders ROBOT badge and pulse pill cleanly', () => {
+      const blockedStations: StationCardState[] = [
+        {
+          station_id: 'st-blocked-1',
+          station_code: 'RS-ROBOT-99',
+          station_type: 'REPACKING',
+          operator_type: 'ROBOT',
+          status: 'BLOCKED_BY_RESERVE_CAPACITY',
+          active_order_id: 'rpo-99',
+          active_order_number: 'RPO-9999',
+          current_lu_id: 'lu-blocked-1',
+          current_lu_barcode: 'PAL-999',
+          progress_completed: 4,
+          progress_total: 4,
+          progress_pct: 100.0,
+        },
+      ];
+
+      render(
+        <ZoneCard
+          zoneType="REPACKING"
+          data={blockedStations}
+        />
+      );
+
+      expect(screen.getByText('RS-ROBOT-99')).toBeInTheDocument();
+      const robotBadge = screen.getByTestId('operator-badge-robot');
+      expect(robotBadge).toHaveTextContent('ROBOT');
+      expect(robotBadge.className).toContain('shrink-0');
+
+      const statusPill = screen.getByTestId('status-pill-BLOCKED_BY_RESERVE_CAPACITY');
+      expect(statusPill).toHaveTextContent('BLOCKED_BY_RESERVE_CAPACITY');
+      expect(statusPill.className).toContain('animate-pulse');
+      expect(statusPill.className).toContain('text-red-400');
+      expect(statusPill.className).toContain('shrink-0');
+
+      expect(screen.getByText('RPO-9999')).toBeInTheDocument();
+      expect(screen.getByText('PAL-999')).toBeInTheDocument();
+      expect(screen.getByText('Layers: 4/4')).toBeInTheDocument();
+      expect(screen.getByText('100%')).toBeInTheDocument();
+    });
   });
 
   describe('Zone 3: SCP Reserve', () => {
@@ -419,6 +461,33 @@ describe('ZoneCard Component', () => {
 
       fireEvent.click(outPallet);
       expect(onSelectEntity).toHaveBeenCalledWith('out-pal-1', 'LU');
+    });
+
+    it('renders all three metrics (Completed Pallets, Shipped Cases, On-Time SLA) with accurate formatted values in expanded layout', () => {
+      const testBufferData: ShippingBufferZoneState = {
+        zone_id: 'ZONE_5_SHIPPING_BUFFER',
+        completed_pallets_count: 128,
+        total_cases_shipped: 45678,
+        on_time_pct: 99.4,
+        outbound_pallets: [],
+      };
+
+      render(
+        <ZoneCard
+          zoneType="SHIPPING_BUFFER"
+          data={testBufferData}
+        />
+      );
+
+      // Metric labels
+      expect(screen.getByText('Completed Pallets')).toBeInTheDocument();
+      expect(screen.getByText('Shipped Cases')).toBeInTheDocument();
+      expect(screen.getByText('On-Time SLA')).toBeInTheDocument();
+
+      // Formatted values
+      expect(screen.getByText('128')).toBeInTheDocument();
+      expect(screen.getByText('45,678')).toBeInTheDocument();
+      expect(screen.getByText('99.4%')).toBeInTheDocument();
     });
   });
 
