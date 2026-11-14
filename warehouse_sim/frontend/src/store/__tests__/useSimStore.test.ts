@@ -1,0 +1,324 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { useSimStore } from '../useSimStore';
+import { api } from '../../services/api';
+import type {
+  EntityInspectorDetail,
+  GenerateOrdersResponse,
+  WarehouseSnapshotPayload,
+} from '../../types/warehouse';
+
+const mockSnapshot: WarehouseSnapshotPayload = {
+  profile_id: 'default_warehouse',
+  profile_name: 'default_warehouse',
+  state_id: 'state-uuid-1',
+  state_name: 'Default Snapshot',
+  mode: 'LIVE',
+  run_status: 'RUNNING',
+  sim_time: 100.0,
+  sim_time_formatted: '00:01:40',
+  speed_multiplier: 1.0,
+  high_speed_aggregation_active: false,
+  high_bay_zone: {
+    zone_id: 'ZONE_1_HIGH_BAY',
+    total_pallets: 100,
+    full_pallets_count: 80,
+    partial_pallets_count: 20,
+    total_cases: 4000,
+    sku_breakdown: [],
+    sample_lus: [],
+  },
+  repacking_stations: [],
+  scp_reserve_zone: {
+    zone_id: 'ZONE_3_SCP_RESERVE',
+    current_trays: 150,
+    inbound_reserved_trays: 10,
+    max_trays: 200,
+    utilization_pct: 75.0,
+    hours_of_supply: 2.5,
+    target_hours_of_supply: 2.0,
+    health_level: 'EMERALD',
+    sku_tray_counts: {},
+    sample_trays: [],
+  },
+  picking_stations: [],
+  shipping_buffer_zone: {
+    zone_id: 'ZONE_5_SHIPPING_BUFFER',
+    completed_pallets_count: 5,
+    total_cases_shipped: 250,
+    on_time_pct: 100.0,
+    outbound_pallets: [],
+  },
+  corridors: {
+    CORRIDOR_A_FORWARD: {
+      corridor_id: 'CORRIDOR_A_FORWARD',
+      source_zone: 'ZONE_1_HIGH_BAY',
+      target_zone: 'ZONE_2_REPACKING',
+      direction: 'FORWARD',
+      loading_aid_type: 'PALLET',
+      active_transit_count: 0,
+      flow_rate_lus_per_min: 0,
+      high_speed_aggregated_mode: false,
+      in_transit_lus: [],
+    },
+    CORRIDOR_A_RETURN: {
+      corridor_id: 'CORRIDOR_A_RETURN',
+      source_zone: 'ZONE_2_REPACKING',
+      target_zone: 'ZONE_1_HIGH_BAY',
+      direction: 'RETURN',
+      loading_aid_type: 'PALLET',
+      active_transit_count: 0,
+      flow_rate_lus_per_min: 0,
+      high_speed_aggregated_mode: false,
+      in_transit_lus: [],
+    },
+    CORRIDOR_B: {
+      corridor_id: 'CORRIDOR_B',
+      source_zone: 'ZONE_2_REPACKING',
+      target_zone: 'ZONE_3_SCP_RESERVE',
+      direction: 'UNIDIRECTIONAL',
+      loading_aid_type: 'TRAY',
+      active_transit_count: 0,
+      flow_rate_lus_per_min: 0,
+      high_speed_aggregated_mode: false,
+      in_transit_lus: [],
+    },
+    CORRIDOR_C: {
+      corridor_id: 'CORRIDOR_C',
+      source_zone: 'ZONE_3_SCP_RESERVE',
+      target_zone: 'ZONE_4_PICKING',
+      direction: 'UNIDIRECTIONAL',
+      loading_aid_type: 'TRAY',
+      active_transit_count: 0,
+      flow_rate_lus_per_min: 0,
+      high_speed_aggregated_mode: false,
+      in_transit_lus: [],
+    },
+    CORRIDOR_D: {
+      corridor_id: 'CORRIDOR_D',
+      source_zone: 'ZONE_4_PICKING',
+      target_zone: 'ZONE_5_SHIPPING_BUFFER',
+      direction: 'UNIDIRECTIONAL',
+      loading_aid_type: 'PALLET',
+      active_transit_count: 0,
+      flow_rate_lus_per_min: 0,
+      high_speed_aggregated_mode: false,
+      in_transit_lus: [],
+    },
+  },
+};
+
+class MockWebSocketForStore {
+  public static instances: MockWebSocketForStore[] = [];
+  public static readonly CONNECTING = 0;
+  public static readonly OPEN = 1;
+  public static readonly CLOSING = 2;
+  public static readonly CLOSED = 3;
+
+  public url: string;
+  public readyState: number = MockWebSocketForStore.OPEN;
+  public sentMessages: string[] = [];
+  public onopen: (() => void) | null = null;
+  public onclose: ((event: { code: number; reason: string; wasClean: boolean }) => void) | null =
+    null;
+  public onerror: ((event: unknown) => void) | null = null;
+  public onmessage: ((event: { data: string }) => void) | null = null;
+
+  constructor(url: string) {
+    this.url = url;
+    MockWebSocketForStore.instances.push(this);
+  }
+
+  send(data: string) {
+    this.sentMessages.push(data);
+  }
+
+  close() {
+    this.readyState = MockWebSocketForStore.CLOSED;
+    if (this.onclose) {
+      this.onclose({ code: 1000, reason: 'Normal', wasClean: true });
+    }
+  }
+
+  simulateSnapshot(snapshot: WarehouseSnapshotPayload) {
+    if (this.onmessage) {
+      this.onmessage({ data: JSON.stringify(snapshot) });
+    }
+  }
+
+  simulateClose(clean = false) {
+    this.readyState = MockWebSocketForStore.CLOSED;
+    if (this.onclose) {
+      this.onclose({ code: clean ? 1000 : 1006, reason: 'Drop', wasClean: clean });
+    }
+  }
+}
+
+describe('Zustand Simulation Store (src/store/useSimStore.ts)', () => {
+  beforeEach(() => {
+    MockWebSocketForStore.instances = [];
+    vi.stubGlobal('WebSocket', MockWebSocketForStore);
+    useSimStore.getState().reset();
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    useSimStore.getState().reset();
+    vi.restoreAllMocks();
+  });
+
+  it('loadProfile calls api.loadProfile, updates activeProfileId/stateId, and connects WebSocket', async () => {
+    vi.spyOn(api, 'loadProfile').mockResolvedValue(mockSnapshot);
+
+    await useSimStore.getState().loadProfile('default_warehouse');
+
+    const state = useSimStore.getState();
+    expect(state.activeProfileId).toBe('default_warehouse');
+    expect(state.activeStateId).toBe('state-uuid-1');
+    expect(state.snapshot).toEqual(mockSnapshot);
+    expect(state.mode).toBe('LIVE');
+    expect(state.speedMultiplier).toBe(1.0);
+
+    // Verify WebSocket connection was initiated
+    expect(MockWebSocketForStore.instances.length).toBe(1);
+    expect(MockWebSocketForStore.instances[0].url).toContain('default_warehouse');
+  });
+
+  it('play and pause invoke WebSocket commands when connected', async () => {
+    vi.spyOn(api, 'loadProfile').mockResolvedValue(mockSnapshot);
+    await useSimStore.getState().loadProfile('default_warehouse');
+
+    const ws = MockWebSocketForStore.instances[0];
+
+    // Trigger play
+    await useSimStore.getState().play();
+    expect(ws.sentMessages).toHaveLength(1);
+    expect(JSON.parse(ws.sentMessages[0])).toEqual({ action: 'resume' });
+
+    // Trigger pause
+    await useSimStore.getState().pause();
+    expect(ws.sentMessages).toHaveLength(2);
+    expect(JSON.parse(ws.sentMessages[1])).toEqual({ action: 'pause' });
+  });
+
+  it('play and pause fall back to REST when WebSocket is not connected', async () => {
+    vi.spyOn(api, 'loadProfile').mockResolvedValue(mockSnapshot);
+    const controlSpy = vi.spyOn(api, 'controlSimulation').mockResolvedValue({
+      ...mockSnapshot,
+      run_status: 'PAUSED',
+    });
+
+    await useSimStore.getState().loadProfile('default_warehouse');
+    useSimStore.getState().disconnectWebSocket();
+
+    await useSimStore.getState().pause();
+    expect(controlSpy).toHaveBeenCalledWith('default_warehouse', { action: 'pause' });
+    expect(useSimStore.getState().snapshot?.run_status).toBe('PAUSED');
+  });
+
+  it('selectEntity sets selected ID, type, and loads detail asynchronously', async () => {
+    const mockDetail: EntityInspectorDetail = {
+      entity_id: 'RS-01',
+      entity_type: 'STATION',
+      name: 'Repack Station 1',
+      status: 'REPACKING',
+      general_info: { operator: 'ROBOT' },
+      items: null,
+    };
+
+    vi.spyOn(api, 'loadProfile').mockResolvedValue(mockSnapshot);
+    vi.spyOn(api, 'getEntityDetail').mockResolvedValue(mockDetail);
+
+    await useSimStore.getState().loadProfile('default_warehouse');
+
+    await useSimStore.getState().selectEntity('RS-01', 'STATION');
+
+    const state = useSimStore.getState();
+    expect(state.selectedEntityId).toBe('RS-01');
+    expect(state.selectedEntityType).toBe('STATION');
+    expect(state.selectedEntityDetail).toEqual(mockDetail);
+    expect(state.isLoadingEntityDetail).toBe(false);
+
+    // Test clearSelectedEntity
+    useSimStore.getState().clearSelectedEntity();
+    const cleared = useSimStore.getState();
+    expect(cleared.selectedEntityId).toBeNull();
+    expect(cleared.selectedEntityType).toBeNull();
+    expect(cleared.selectedEntityDetail).toBeNull();
+  });
+
+  it('preserves snapshot when connection drops and sets isReconnecting to true', async () => {
+    vi.spyOn(api, 'loadProfile').mockResolvedValue(mockSnapshot);
+    await useSimStore.getState().loadProfile('default_warehouse');
+
+    const ws = MockWebSocketForStore.instances[0];
+
+    // Trigger a live incoming frame
+    const updatedSnapshot: WarehouseSnapshotPayload = {
+      ...mockSnapshot,
+      sim_time: 150.0,
+      sim_time_formatted: '00:02:30',
+    };
+    ws.simulateSnapshot(updatedSnapshot);
+    expect(useSimStore.getState().snapshot?.sim_time).toBe(150.0);
+    expect(useSimStore.getState().isConnected).toBe(true);
+
+    // Simulate unexpected network drop
+    ws.simulateClose(false);
+
+    const state = useSimStore.getState();
+    // Snapshot MUST be preserved so map stays rendered!
+    expect(state.snapshot).not.toBeNull();
+    expect(state.snapshot?.sim_time).toBe(150.0);
+    expect(state.isConnected).toBe(false);
+    expect(state.isReconnecting).toBe(true);
+    expect(state.reconnectAttempt).toBe(1);
+  });
+
+  it('generateOrders calls api.generateOrders and updates snapshot', async () => {
+    vi.spyOn(api, 'loadProfile').mockResolvedValue(mockSnapshot);
+    await useSimStore.getState().loadProfile('default_warehouse');
+
+    const newSnapshot: WarehouseSnapshotPayload = {
+      ...mockSnapshot,
+      sim_time: 105.0,
+    };
+    const mockOrderRes: GenerateOrdersResponse = {
+      generated_count: 5,
+      pio_numbers: ['PIO-1', 'PIO-2', 'PIO-3', 'PIO-4', 'PIO-5'],
+      snapshot: newSnapshot,
+    };
+
+    vi.spyOn(api, 'generateOrders').mockResolvedValue(mockOrderRes);
+
+    const res = await useSimStore.getState().generateOrders({ count: 5 });
+    expect(res.generated_count).toBe(5);
+    expect(useSimStore.getState().snapshot?.sim_time).toBe(105.0);
+  });
+
+  it('scrubToTime dispatches scrub action and sets mode to REPLAY', async () => {
+    vi.spyOn(api, 'loadProfile').mockResolvedValue(mockSnapshot);
+    await useSimStore.getState().loadProfile('default_warehouse');
+
+    const ws = MockWebSocketForStore.instances[0];
+    await useSimStore.getState().scrubToTime(45.0);
+
+    expect(useSimStore.getState().mode).toBe('REPLAY');
+    expect(useSimStore.getState().replaySimTime).toBe(45.0);
+    expect(ws.sentMessages).toHaveLength(1);
+    expect(JSON.parse(ws.sentMessages[0])).toEqual({ action: 'scrub', sim_time: 45.0 });
+  });
+
+  it('saveState calls controlSimulation with save_state action and toggles isSavingState', async () => {
+    vi.spyOn(api, 'loadProfile').mockResolvedValue(mockSnapshot);
+    await useSimStore.getState().loadProfile('default_warehouse');
+
+    const controlSpy = vi.spyOn(api, 'controlSimulation').mockResolvedValue(mockSnapshot);
+
+    await useSimStore.getState().saveState('checkpoint-midday');
+    expect(controlSpy).toHaveBeenCalledWith('default_warehouse', {
+      action: 'save_state',
+      checkpoint_name: 'checkpoint-midday',
+    });
+    expect(useSimStore.getState().isSavingState).toBe(false);
+  });
+});
