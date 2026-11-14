@@ -8,6 +8,156 @@ import type {
 } from '../types/warehouse';
 import { Activity, Clock, Layers, Zap } from 'lucide-react';
 
+export const MAP_LAYOUT = {
+  paddingX: 24,
+  zone1Width: 280, // High Bay Reserve
+  corridorAWidth: 160, // High Bay <-> Repacking
+  zone2Width: 340, // Repacking Stations
+  corridorBWidth: 160, // Repacking -> SCP Reserve
+  zone3Width: 280, // SCP Reserve
+  corridorCWidth: 160, // SCP Reserve -> Picking
+  zone4Width: 340, // Picking Stations
+  corridorDWidth: 160, // Picking -> Shipping Buffer
+  zone5Width: 260, // Shipping Buffer
+  paddingRight: 24,
+  canvasHeight: 700,
+  zoneY: 40,
+  zoneHeight: 620,
+};
+
+export const TOTAL_WIDTH =
+  MAP_LAYOUT.paddingX +
+  MAP_LAYOUT.zone1Width +
+  MAP_LAYOUT.corridorAWidth +
+  MAP_LAYOUT.zone2Width +
+  MAP_LAYOUT.corridorBWidth +
+  MAP_LAYOUT.zone3Width +
+  MAP_LAYOUT.corridorCWidth +
+  MAP_LAYOUT.zone4Width +
+  MAP_LAYOUT.corridorDWidth +
+  MAP_LAYOUT.zone5Width +
+  MAP_LAYOUT.paddingRight; // 2188
+
+export const ZONE_COORDINATES = {
+  zone1: {
+    x: MAP_LAYOUT.paddingX, // 24
+    width: MAP_LAYOUT.zone1Width, // 280
+    y: MAP_LAYOUT.zoneY, // 40
+    height: MAP_LAYOUT.zoneHeight, // 620
+  },
+  corridorA: {
+    startX: MAP_LAYOUT.paddingX + MAP_LAYOUT.zone1Width, // 304
+    endX:
+      MAP_LAYOUT.paddingX +
+      MAP_LAYOUT.zone1Width +
+      MAP_LAYOUT.corridorAWidth, // 464
+    forwardY: 200,
+    returnY: 480,
+  },
+  zone2: {
+    x:
+      MAP_LAYOUT.paddingX +
+      MAP_LAYOUT.zone1Width +
+      MAP_LAYOUT.corridorAWidth, // 464
+    width: MAP_LAYOUT.zone2Width, // 340
+    y: MAP_LAYOUT.zoneY, // 40
+    height: MAP_LAYOUT.zoneHeight, // 620
+  },
+  corridorB: {
+    startX:
+      MAP_LAYOUT.paddingX +
+      MAP_LAYOUT.zone1Width +
+      MAP_LAYOUT.corridorAWidth +
+      MAP_LAYOUT.zone2Width, // 804
+    endX:
+      MAP_LAYOUT.paddingX +
+      MAP_LAYOUT.zone1Width +
+      MAP_LAYOUT.corridorAWidth +
+      MAP_LAYOUT.zone2Width +
+      MAP_LAYOUT.corridorBWidth, // 964
+    y: 340,
+  },
+  zone3: {
+    x:
+      MAP_LAYOUT.paddingX +
+      MAP_LAYOUT.zone1Width +
+      MAP_LAYOUT.corridorAWidth +
+      MAP_LAYOUT.zone2Width +
+      MAP_LAYOUT.corridorBWidth, // 964
+    width: MAP_LAYOUT.zone3Width, // 280
+    y: MAP_LAYOUT.zoneY, // 40
+    height: MAP_LAYOUT.zoneHeight, // 620
+  },
+  corridorC: {
+    startX:
+      MAP_LAYOUT.paddingX +
+      MAP_LAYOUT.zone1Width +
+      MAP_LAYOUT.corridorAWidth +
+      MAP_LAYOUT.zone2Width +
+      MAP_LAYOUT.corridorBWidth +
+      MAP_LAYOUT.zone3Width, // 1244
+    endX:
+      MAP_LAYOUT.paddingX +
+      MAP_LAYOUT.zone1Width +
+      MAP_LAYOUT.corridorAWidth +
+      MAP_LAYOUT.zone2Width +
+      MAP_LAYOUT.corridorBWidth +
+      MAP_LAYOUT.zone3Width +
+      MAP_LAYOUT.corridorCWidth, // 1404
+    y: 340,
+  },
+  zone4: {
+    x:
+      MAP_LAYOUT.paddingX +
+      MAP_LAYOUT.zone1Width +
+      MAP_LAYOUT.corridorAWidth +
+      MAP_LAYOUT.zone2Width +
+      MAP_LAYOUT.corridorBWidth +
+      MAP_LAYOUT.zone3Width +
+      MAP_LAYOUT.corridorCWidth, // 1404
+    width: MAP_LAYOUT.zone4Width, // 340
+    y: MAP_LAYOUT.zoneY, // 40
+    height: MAP_LAYOUT.zoneHeight, // 620
+  },
+  corridorD: {
+    startX:
+      MAP_LAYOUT.paddingX +
+      MAP_LAYOUT.zone1Width +
+      MAP_LAYOUT.corridorAWidth +
+      MAP_LAYOUT.zone2Width +
+      MAP_LAYOUT.corridorBWidth +
+      MAP_LAYOUT.zone3Width +
+      MAP_LAYOUT.corridorCWidth +
+      MAP_LAYOUT.zone4Width, // 1744
+    endX:
+      MAP_LAYOUT.paddingX +
+      MAP_LAYOUT.zone1Width +
+      MAP_LAYOUT.corridorAWidth +
+      MAP_LAYOUT.zone2Width +
+      MAP_LAYOUT.corridorBWidth +
+      MAP_LAYOUT.zone3Width +
+      MAP_LAYOUT.corridorCWidth +
+      MAP_LAYOUT.zone4Width +
+      MAP_LAYOUT.corridorDWidth, // 1904
+    y: 340,
+  },
+  zone5: {
+    x:
+      MAP_LAYOUT.paddingX +
+      MAP_LAYOUT.zone1Width +
+      MAP_LAYOUT.corridorAWidth +
+      MAP_LAYOUT.zone2Width +
+      MAP_LAYOUT.corridorBWidth +
+      MAP_LAYOUT.zone3Width +
+      MAP_LAYOUT.corridorCWidth +
+      MAP_LAYOUT.zone4Width +
+      MAP_LAYOUT.corridorDWidth, // 1904
+    width: MAP_LAYOUT.zone5Width, // 260
+    y: MAP_LAYOUT.zoneY, // 40
+    height: MAP_LAYOUT.zoneHeight, // 620
+  },
+};
+
 export interface WarehouseMapProps {
   snapshot?: WarehouseSnapshotPayload | null;
   speedMultiplier?: number;
@@ -16,19 +166,19 @@ export interface WarehouseMapProps {
 }
 
 /**
- * Responsive Warehouse Digital Twin Map Canvas (1400px x 700px coordinate space).
+ * Responsive Warehouse Digital Twin Map Canvas (2188px x 700px coordinate space).
  *
  * Coordinates 5 color-coded Warehouse Zones and 4 Transport Corridors (5 directional lanes)
  * flowing from left to right:
- * - Zone 1: High Bay Reserve (x: 20..220)
- * - Corridor A: Forward (y: 200) & Return (y: 480) lanes (x: 220..340)
- * - Zone 2: Repacking Stations (x: 340..540)
- * - Corridor B: Repack → Reserve lane (y: 340, x: 540..660)
- * - Zone 3: SCP Reserve (x: 660..860)
- * - Corridor C: Reserve → Pick lane (y: 340, x: 860..980)
- * - Zone 4: Picking Stations (x: 980..1180)
- * - Corridor D: Pick → Ship lane (y: 340, x: 1180..1290)
- * - Zone 5: Shipping Buffer (x: 1290..1380)
+ * - Zone 1: High Bay Reserve (x: 24..304, w: 280)
+ * - Corridor A: Forward (y: 200) & Return (y: 480) lanes (x: 304..464, w: 160)
+ * - Zone 2: Repacking Stations (x: 464..804, w: 340)
+ * - Corridor B: Repack -> Reserve lane (y: 340, x: 804..964, w: 160)
+ * - Zone 3: SCP Reserve (x: 964..1244, w: 280)
+ * - Corridor C: Reserve -> Pick lane (y: 340, x: 1244..1404, w: 160)
+ * - Zone 4: Picking Stations (x: 1404..1744, w: 340)
+ * - Corridor D: Pick -> Ship lane (y: 340, x: 1744..1904, w: 160)
+ * - Zone 5: Shipping Buffer (x: 1904..2164, w: 260)
  */
 export function WarehouseMap({
   snapshot: propSnapshot,
@@ -50,153 +200,168 @@ export function WarehouseMap({
     return (
       <div
         data-testid="warehouse-map-skeleton"
-        className={`relative w-full h-full flex items-center justify-center bg-[#0B1120] overflow-hidden ${className}`}
+        className={`relative w-full h-full bg-[#0B1120] overflow-hidden ${className}`}
       >
-        <svg
-          viewBox="0 0 1400 700"
-          className="w-full h-full max-h-full max-w-full select-none"
-          preserveAspectRatio="xMidYMid meet"
-          data-testid="warehouse-skeleton-svg"
+        <div
+          data-testid="warehouse-skeleton-scroll-container"
+          className="w-full h-full overflow-auto"
         >
-          <defs>
-            <pattern
-              id="skeleton-grid"
-              width="40"
-              height="40"
-              patternUnits="userSpaceOnUse"
-            >
-              <path
-                d="M 40 0 L 0 0 0 40"
-                fill="none"
-                stroke="#1E293B"
-                strokeWidth="0.75"
-                strokeOpacity="0.4"
-              />
-            </pattern>
-          </defs>
-          <rect width="1400" height="700" fill="#0B1120" />
-          <rect width="1400" height="700" fill="url(#skeleton-grid)" />
-
-          {/* Skeleton Zone Outlines */}
-          <rect
-            x="20"
-            y="40"
-            width="200"
-            height="620"
-            rx="8"
-            fill="#0F172A"
-            stroke="#1E293B"
-            strokeWidth="2"
-            strokeDasharray="6 6"
-            className="animate-pulse"
-          />
-          <rect
-            x="340"
-            y="40"
-            width="200"
-            height="620"
-            rx="8"
-            fill="#0F172A"
-            stroke="#1E293B"
-            strokeWidth="2"
-            strokeDasharray="6 6"
-            className="animate-pulse"
-          />
-          <rect
-            x="660"
-            y="40"
-            width="200"
-            height="620"
-            rx="8"
-            fill="#0F172A"
-            stroke="#1E293B"
-            strokeWidth="2"
-            strokeDasharray="6 6"
-            className="animate-pulse"
-          />
-          <rect
-            x="980"
-            y="40"
-            width="200"
-            height="620"
-            rx="8"
-            fill="#0F172A"
-            stroke="#1E293B"
-            strokeWidth="2"
-            strokeDasharray="6 6"
-            className="animate-pulse"
-          />
-          <rect
-            x="1290"
-            y="40"
-            width="90"
-            height="620"
-            rx="8"
-            fill="#0F172A"
-            stroke="#1E293B"
-            strokeWidth="2"
-            strokeDasharray="6 6"
-            className="animate-pulse"
-          />
-
-          {/* Skeleton Conveyor Guides */}
-          <line
-            x1="220"
-            y1="200"
-            x2="340"
-            y2="200"
-            stroke="#1E293B"
-            strokeWidth="8"
-            strokeDasharray="4 4"
-          />
-          <line
-            x1="340"
-            y1="480"
-            x2="220"
-            y2="480"
-            stroke="#1E293B"
-            strokeWidth="8"
-            strokeDasharray="4 4"
-          />
-          <line
-            x1="540"
-            y1="340"
-            x2="660"
-            y2="340"
-            stroke="#1E293B"
-            strokeWidth="8"
-            strokeDasharray="4 4"
-          />
-          <line
-            x1="860"
-            y1="340"
-            x2="980"
-            y2="340"
-            stroke="#1E293B"
-            strokeWidth="8"
-            strokeDasharray="4 4"
-          />
-          <line
-            x1="1180"
-            y1="340"
-            x2="1290"
-            y2="340"
-            stroke="#1E293B"
-            strokeWidth="8"
-            strokeDasharray="4 4"
-          />
-
-          <text
-            x="700"
-            y="350"
-            textAnchor="middle"
-            dominantBaseline="middle"
-            fill="#64748B"
-            className="text-sm font-mono"
+          <svg
+            viewBox={`0 0 ${TOTAL_WIDTH} ${MAP_LAYOUT.canvasHeight}`}
+            width={TOTAL_WIDTH}
+            height={MAP_LAYOUT.canvasHeight}
+            className="block select-none shrink-0"
+            preserveAspectRatio="xMidYMid meet"
+            data-testid="warehouse-skeleton-svg"
           >
-            Awaiting simulation telemetry stream...
-          </text>
-        </svg>
+            <defs>
+              <pattern
+                id="skeleton-grid"
+                width="40"
+                height="40"
+                patternUnits="userSpaceOnUse"
+              >
+                <path
+                  d="M 40 0 L 0 0 0 40"
+                  fill="none"
+                  stroke="#1E293B"
+                  strokeWidth="0.75"
+                  strokeOpacity="0.4"
+                />
+              </pattern>
+            </defs>
+            <rect
+              width={TOTAL_WIDTH}
+              height={MAP_LAYOUT.canvasHeight}
+              fill="#0B1120"
+            />
+            <rect
+              width={TOTAL_WIDTH}
+              height={MAP_LAYOUT.canvasHeight}
+              fill="url(#skeleton-grid)"
+            />
+
+            {/* Skeleton Zone Outlines */}
+            <rect
+              x={ZONE_COORDINATES.zone1.x}
+              y={ZONE_COORDINATES.zone1.y}
+              width={ZONE_COORDINATES.zone1.width}
+              height={ZONE_COORDINATES.zone1.height}
+              rx="8"
+              fill="#0F172A"
+              stroke="#1E293B"
+              strokeWidth="2"
+              strokeDasharray="6 6"
+              className="animate-pulse"
+            />
+            <rect
+              x={ZONE_COORDINATES.zone2.x}
+              y={ZONE_COORDINATES.zone2.y}
+              width={ZONE_COORDINATES.zone2.width}
+              height={ZONE_COORDINATES.zone2.height}
+              rx="8"
+              fill="#0F172A"
+              stroke="#1E293B"
+              strokeWidth="2"
+              strokeDasharray="6 6"
+              className="animate-pulse"
+            />
+            <rect
+              x={ZONE_COORDINATES.zone3.x}
+              y={ZONE_COORDINATES.zone3.y}
+              width={ZONE_COORDINATES.zone3.width}
+              height={ZONE_COORDINATES.zone3.height}
+              rx="8"
+              fill="#0F172A"
+              stroke="#1E293B"
+              strokeWidth="2"
+              strokeDasharray="6 6"
+              className="animate-pulse"
+            />
+            <rect
+              x={ZONE_COORDINATES.zone4.x}
+              y={ZONE_COORDINATES.zone4.y}
+              width={ZONE_COORDINATES.zone4.width}
+              height={ZONE_COORDINATES.zone4.height}
+              rx="8"
+              fill="#0F172A"
+              stroke="#1E293B"
+              strokeWidth="2"
+              strokeDasharray="6 6"
+              className="animate-pulse"
+            />
+            <rect
+              x={ZONE_COORDINATES.zone5.x}
+              y={ZONE_COORDINATES.zone5.y}
+              width={ZONE_COORDINATES.zone5.width}
+              height={ZONE_COORDINATES.zone5.height}
+              rx="8"
+              fill="#0F172A"
+              stroke="#1E293B"
+              strokeWidth="2"
+              strokeDasharray="6 6"
+              className="animate-pulse"
+            />
+
+            {/* Skeleton Conveyor Guides */}
+            <line
+              x1={ZONE_COORDINATES.corridorA.startX}
+              y1={ZONE_COORDINATES.corridorA.forwardY}
+              x2={ZONE_COORDINATES.corridorA.endX}
+              y2={ZONE_COORDINATES.corridorA.forwardY}
+              stroke="#1E293B"
+              strokeWidth="8"
+              strokeDasharray="4 4"
+            />
+            <line
+              x1={ZONE_COORDINATES.corridorA.endX}
+              y1={ZONE_COORDINATES.corridorA.returnY}
+              x2={ZONE_COORDINATES.corridorA.startX}
+              y2={ZONE_COORDINATES.corridorA.returnY}
+              stroke="#1E293B"
+              strokeWidth="8"
+              strokeDasharray="4 4"
+            />
+            <line
+              x1={ZONE_COORDINATES.corridorB.startX}
+              y1={ZONE_COORDINATES.corridorB.y}
+              x2={ZONE_COORDINATES.corridorB.endX}
+              y2={ZONE_COORDINATES.corridorB.y}
+              stroke="#1E293B"
+              strokeWidth="8"
+              strokeDasharray="4 4"
+            />
+            <line
+              x1={ZONE_COORDINATES.corridorC.startX}
+              y1={ZONE_COORDINATES.corridorC.y}
+              x2={ZONE_COORDINATES.corridorC.endX}
+              y2={ZONE_COORDINATES.corridorC.y}
+              stroke="#1E293B"
+              strokeWidth="8"
+              strokeDasharray="4 4"
+            />
+            <line
+              x1={ZONE_COORDINATES.corridorD.startX}
+              y1={ZONE_COORDINATES.corridorD.y}
+              x2={ZONE_COORDINATES.corridorD.endX}
+              y2={ZONE_COORDINATES.corridorD.y}
+              stroke="#1E293B"
+              strokeWidth="8"
+              strokeDasharray="4 4"
+            />
+
+            <text
+              x={TOTAL_WIDTH / 2}
+              y={MAP_LAYOUT.canvasHeight / 2}
+              textAnchor="middle"
+              dominantBaseline="middle"
+              fill="#64748B"
+              className="text-sm font-mono"
+            >
+              Awaiting simulation telemetry stream...
+            </text>
+          </svg>
+        </div>
       </div>
     );
   }
@@ -285,7 +450,7 @@ export function WarehouseMap({
   return (
     <div
       data-testid="warehouse-map-canvas"
-      className={`relative w-full h-full flex items-center justify-center bg-[#0B1120] overflow-hidden ${className}`}
+      className={`relative w-full h-full bg-[#0B1120] overflow-hidden ${className}`}
     >
       {/* Warehouse Status HUD Overlay */}
       <div
@@ -336,7 +501,9 @@ export function WarehouseMap({
                 : 'bg-slate-900/90 border-slate-700/80 text-slate-400'
             }`}
           >
-            <Zap className={`w-3.5 h-3.5 ${isHighSpeed ? 'text-cyan-400' : 'text-slate-500'}`} />
+            <Zap
+              className={`w-3.5 h-3.5 ${isHighSpeed ? 'text-cyan-400' : 'text-slate-500'}`}
+            />
             <span>
               {isHighSpeed
                 ? 'HIGH-SPEED AGGREGATION ACTIVE'
@@ -346,192 +513,208 @@ export function WarehouseMap({
         </div>
       </div>
 
-      {/* Main SVG Coordinate Canvas */}
-      <svg
-        viewBox="0 0 1400 700"
-        className="w-full h-full max-h-full max-w-full select-none"
-        preserveAspectRatio="xMidYMid meet"
-        data-testid="warehouse-map-svg"
+      {/* Full ViewBox Scroll Container */}
+      <div
+        data-testid="warehouse-map-scroll-container"
+        className="w-full h-full overflow-auto pt-10"
       >
-        <defs>
-          <pattern
-            id="warehouse-grid"
-            width="40"
-            height="40"
-            patternUnits="userSpaceOnUse"
+        {/* Main SVG Coordinate Canvas */}
+        <svg
+          viewBox={`0 0 ${TOTAL_WIDTH} ${MAP_LAYOUT.canvasHeight}`}
+          width={TOTAL_WIDTH}
+          height={MAP_LAYOUT.canvasHeight}
+          className="block select-none shrink-0"
+          preserveAspectRatio="xMidYMid meet"
+          data-testid="warehouse-map-svg"
+        >
+          <defs>
+            <pattern
+              id="warehouse-grid"
+              width="40"
+              height="40"
+              patternUnits="userSpaceOnUse"
+            >
+              <path
+                d="M 40 0 L 0 0 0 40"
+                fill="none"
+                stroke="#1E293B"
+                strokeWidth="0.75"
+                strokeOpacity="0.4"
+              />
+            </pattern>
+          </defs>
+
+          {/* Canvas Background and Grid */}
+          <rect
+            width={TOTAL_WIDTH}
+            height={MAP_LAYOUT.canvasHeight}
+            fill="#0B1120"
+          />
+          <rect
+            width={TOTAL_WIDTH}
+            height={MAP_LAYOUT.canvasHeight}
+            fill="url(#warehouse-grid)"
+          />
+
+          {/* =================================================================== */}
+          {/* Corridors (Conveyor Tracks & Moving Tokens)                         */}
+          {/* =================================================================== */}
+
+          {/* Corridor A Forward (High Bay -> Repacking, y: 200) */}
+          <TransitCorridor
+            key="CORRIDOR_A_FORWARD"
+            corridor={corridorAForward}
+            startX={ZONE_COORDINATES.corridorA.startX}
+            startY={ZONE_COORDINATES.corridorA.forwardY}
+            endX={ZONE_COORDINATES.corridorA.endX}
+            endY={ZONE_COORDINATES.corridorA.forwardY}
+            onSelectEntity={selectEntity}
+            speedMultiplier={speedMultiplier}
+          />
+
+          {/* Corridor A Return (Repacking -> High Bay, y: 480) */}
+          <TransitCorridor
+            key="CORRIDOR_A_RETURN"
+            corridor={corridorAReturn}
+            startX={ZONE_COORDINATES.corridorA.endX}
+            startY={ZONE_COORDINATES.corridorA.returnY}
+            endX={ZONE_COORDINATES.corridorA.startX}
+            endY={ZONE_COORDINATES.corridorA.returnY}
+            onSelectEntity={selectEntity}
+            speedMultiplier={speedMultiplier}
+          />
+
+          {/* Corridor B (Repacking -> SCP Reserve, y: 340) */}
+          <TransitCorridor
+            key="CORRIDOR_B"
+            corridor={corridorB}
+            startX={ZONE_COORDINATES.corridorB.startX}
+            startY={ZONE_COORDINATES.corridorB.y}
+            endX={ZONE_COORDINATES.corridorB.endX}
+            endY={ZONE_COORDINATES.corridorB.y}
+            onSelectEntity={selectEntity}
+            speedMultiplier={speedMultiplier}
+          />
+
+          {/* Corridor C (SCP Reserve -> Picking, y: 340) */}
+          <TransitCorridor
+            key="CORRIDOR_C"
+            corridor={corridorC}
+            startX={ZONE_COORDINATES.corridorC.startX}
+            startY={ZONE_COORDINATES.corridorC.y}
+            endX={ZONE_COORDINATES.corridorC.endX}
+            endY={ZONE_COORDINATES.corridorC.y}
+            onSelectEntity={selectEntity}
+            speedMultiplier={speedMultiplier}
+          />
+
+          {/* Corridor D (Picking -> Shipping Buffer, y: 340) */}
+          <TransitCorridor
+            key="CORRIDOR_D"
+            corridor={corridorD}
+            startX={ZONE_COORDINATES.corridorD.startX}
+            startY={ZONE_COORDINATES.corridorD.y}
+            endX={ZONE_COORDINATES.corridorD.endX}
+            endY={ZONE_COORDINATES.corridorD.y}
+            onSelectEntity={selectEntity}
+            speedMultiplier={speedMultiplier}
+          />
+
+          {/* =================================================================== */}
+          {/* Zones (HTML Cards Rendered via SVG ForeignObjects)                  */}
+          {/* =================================================================== */}
+
+          {/* Zone 1: High Bay Reserve */}
+          <foreignObject
+            data-testid="zone-container-ZONE_1_HIGH_BAY"
+            x={ZONE_COORDINATES.zone1.x}
+            y={ZONE_COORDINATES.zone1.y}
+            width={ZONE_COORDINATES.zone1.width}
+            height={ZONE_COORDINATES.zone1.height}
+            className="overflow-visible"
           >
-            <path
-              d="M 40 0 L 0 0 0 40"
-              fill="none"
-              stroke="#1E293B"
-              strokeWidth="0.75"
-              strokeOpacity="0.4"
-            />
-          </pattern>
-        </defs>
+            <div className="w-full h-full">
+              <ZoneCard
+                zoneType="ZONE_1_HIGH_BAY"
+                data={snapshot.high_bay_zone}
+                onSelectEntity={selectEntity}
+              />
+            </div>
+          </foreignObject>
 
-        {/* Canvas Background and Grid */}
-        <rect width="1400" height="700" fill="#0B1120" />
-        <rect width="1400" height="700" fill="url(#warehouse-grid)" />
+          {/* Zone 2: Repacking Stations */}
+          <foreignObject
+            data-testid="zone-container-ZONE_2_REPACKING"
+            x={ZONE_COORDINATES.zone2.x}
+            y={ZONE_COORDINATES.zone2.y}
+            width={ZONE_COORDINATES.zone2.width}
+            height={ZONE_COORDINATES.zone2.height}
+            className="overflow-visible"
+          >
+            <div className="w-full h-full">
+              <ZoneCard
+                zoneType="ZONE_2_REPACKING"
+                data={snapshot.repacking_stations}
+                onSelectEntity={selectEntity}
+              />
+            </div>
+          </foreignObject>
 
-        {/* =================================================================== */}
-        {/* Corridors (Conveyor Tracks & Moving Tokens)                         */}
-        {/* =================================================================== */}
+          {/* Zone 3: SCP Reserve */}
+          <foreignObject
+            data-testid="zone-container-ZONE_3_SCP_RESERVE"
+            x={ZONE_COORDINATES.zone3.x}
+            y={ZONE_COORDINATES.zone3.y}
+            width={ZONE_COORDINATES.zone3.width}
+            height={ZONE_COORDINATES.zone3.height}
+            className="overflow-visible"
+          >
+            <div className="w-full h-full">
+              <ZoneCard
+                zoneType="ZONE_3_SCP_RESERVE"
+                data={snapshot.scp_reserve_zone}
+                onSelectEntity={selectEntity}
+              />
+            </div>
+          </foreignObject>
 
-        {/* Corridor A Forward (High Bay -> Repacking, y: 200) */}
-        <TransitCorridor
-          key="CORRIDOR_A_FORWARD"
-          corridor={corridorAForward}
-          startX={220}
-          startY={200}
-          endX={340}
-          endY={200}
-          onSelectEntity={selectEntity}
-          speedMultiplier={speedMultiplier}
-        />
+          {/* Zone 4: Picking Stations */}
+          <foreignObject
+            data-testid="zone-container-ZONE_4_PICKING"
+            x={ZONE_COORDINATES.zone4.x}
+            y={ZONE_COORDINATES.zone4.y}
+            width={ZONE_COORDINATES.zone4.width}
+            height={ZONE_COORDINATES.zone4.height}
+            className="overflow-visible"
+          >
+            <div className="w-full h-full">
+              <ZoneCard
+                zoneType="ZONE_4_PICKING"
+                data={snapshot.picking_stations}
+                onSelectEntity={selectEntity}
+              />
+            </div>
+          </foreignObject>
 
-        {/* Corridor A Return (Repacking -> High Bay, y: 480) */}
-        <TransitCorridor
-          key="CORRIDOR_A_RETURN"
-          corridor={corridorAReturn}
-          startX={340}
-          startY={480}
-          endX={220}
-          endY={480}
-          onSelectEntity={selectEntity}
-          speedMultiplier={speedMultiplier}
-        />
-
-        {/* Corridor B (Repacking -> SCP Reserve, y: 340) */}
-        <TransitCorridor
-          key="CORRIDOR_B"
-          corridor={corridorB}
-          startX={540}
-          startY={340}
-          endX={660}
-          endY={340}
-          onSelectEntity={selectEntity}
-          speedMultiplier={speedMultiplier}
-        />
-
-        {/* Corridor C (SCP Reserve -> Picking, y: 340) */}
-        <TransitCorridor
-          key="CORRIDOR_C"
-          corridor={corridorC}
-          startX={860}
-          startY={340}
-          endX={980}
-          endY={340}
-          onSelectEntity={selectEntity}
-          speedMultiplier={speedMultiplier}
-        />
-
-        {/* Corridor D (Picking -> Shipping Buffer, y: 340) */}
-        <TransitCorridor
-          key="CORRIDOR_D"
-          corridor={corridorD}
-          startX={1180}
-          startY={340}
-          endX={1290}
-          endY={340}
-          onSelectEntity={selectEntity}
-          speedMultiplier={speedMultiplier}
-        />
-
-        {/* =================================================================== */}
-        {/* Zones (HTML Cards Rendered via SVG ForeignObjects)                  */}
-        {/* =================================================================== */}
-
-        {/* Zone 1: High Bay Reserve (x: 20, y: 40, w: 200, h: 620) */}
-        <foreignObject
-          data-testid="zone-container-ZONE_1_HIGH_BAY"
-          x={20}
-          y={40}
-          width={200}
-          height={620}
-          className="overflow-visible"
-        >
-          <div className="w-full h-full">
-            <ZoneCard
-              zoneType="ZONE_1_HIGH_BAY"
-              data={snapshot.high_bay_zone}
-              onSelectEntity={selectEntity}
-            />
-          </div>
-        </foreignObject>
-
-        {/* Zone 2: Repacking Stations (x: 340, y: 40, w: 200, h: 620) */}
-        <foreignObject
-          data-testid="zone-container-ZONE_2_REPACKING"
-          x={340}
-          y={40}
-          width={200}
-          height={620}
-          className="overflow-visible"
-        >
-          <div className="w-full h-full">
-            <ZoneCard
-              zoneType="ZONE_2_REPACKING"
-              data={snapshot.repacking_stations}
-              onSelectEntity={selectEntity}
-            />
-          </div>
-        </foreignObject>
-
-        {/* Zone 3: SCP Reserve (x: 660, y: 40, w: 200, h: 620) */}
-        <foreignObject
-          data-testid="zone-container-ZONE_3_SCP_RESERVE"
-          x={660}
-          y={40}
-          width={200}
-          height={620}
-          className="overflow-visible"
-        >
-          <div className="w-full h-full">
-            <ZoneCard
-              zoneType="ZONE_3_SCP_RESERVE"
-              data={snapshot.scp_reserve_zone}
-              onSelectEntity={selectEntity}
-            />
-          </div>
-        </foreignObject>
-
-        {/* Zone 4: Picking Stations (x: 980, y: 40, w: 200, h: 620) */}
-        <foreignObject
-          data-testid="zone-container-ZONE_4_PICKING"
-          x={980}
-          y={40}
-          width={200}
-          height={620}
-          className="overflow-visible"
-        >
-          <div className="w-full h-full">
-            <ZoneCard
-              zoneType="ZONE_4_PICKING"
-              data={snapshot.picking_stations}
-              onSelectEntity={selectEntity}
-            />
-          </div>
-        </foreignObject>
-
-        {/* Zone 5: Shipping Buffer (x: 1290, y: 40, w: 90, h: 620) */}
-        <foreignObject
-          data-testid="zone-container-ZONE_5_SHIPPING_BUFFER"
-          x={1290}
-          y={40}
-          width={90}
-          height={620}
-          className="overflow-visible"
-        >
-          <div className="w-full h-full">
-            <ZoneCard
-              zoneType="ZONE_5_SHIPPING_BUFFER"
-              data={snapshot.shipping_buffer_zone}
-              onSelectEntity={selectEntity}
-            />
-          </div>
-        </foreignObject>
-      </svg>
+          {/* Zone 5: Shipping Buffer */}
+          <foreignObject
+            data-testid="zone-container-ZONE_5_SHIPPING_BUFFER"
+            x={ZONE_COORDINATES.zone5.x}
+            y={ZONE_COORDINATES.zone5.y}
+            width={ZONE_COORDINATES.zone5.width}
+            height={ZONE_COORDINATES.zone5.height}
+            className="overflow-visible"
+          >
+            <div className="w-full h-full">
+              <ZoneCard
+                zoneType="ZONE_5_SHIPPING_BUFFER"
+                data={snapshot.shipping_buffer_zone}
+                onSelectEntity={selectEntity}
+              />
+            </div>
+          </foreignObject>
+        </svg>
+      </div>
     </div>
   );
 }
