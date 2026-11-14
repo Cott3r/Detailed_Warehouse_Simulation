@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
+import logging
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from uuid import UUID
 
 import yaml
@@ -34,6 +36,7 @@ from warehouse_sim.src.models import (
     RepackingOrder,
     RepackingStation,
     SimulationProfile,
+    SimulationRunStatus,
     SimulationState,
     StorageArea,
     StorageAreaType,
@@ -49,6 +52,8 @@ from warehouse_sim.src.services.sim_service import (
     normalize_db_url,
 )
 
+logger = logging.getLogger(__name__)
+
 # =============================================================================
 # Custom Domain Exceptions
 # =============================================================================
@@ -59,8 +64,17 @@ class EntityNotFoundError(DomainError):
 
 
 # =============================================================================
-# Profile Runner
+# WebSocket Session & Profile Runner
 # =============================================================================
+
+
+@dataclass
+class ClientSession:
+    """Tracks state and playback mode for an active WebSocket client connection."""
+
+    ws: WebSocket
+    mode: Literal["LIVE", "REPLAY"] = "LIVE"
+    replay_sim_time: Optional[float] = None
 
 
 class ProfileRunner:
@@ -71,6 +85,116 @@ class ProfileRunner:
         self.manager = manager
         self.lock = asyncio.Lock()
         self.ws_clients: set[WebSocket] = set()
+        self.sessions: dict[WebSocket, ClientSession] = {}
+        self.broadcaster_task: Optional[asyncio.Task] = None
+        self.last_broadcast_sim_time: Optional[float] = None
+        self.last_broadcast_status: Optional[SimulationRunStatus] = None
+        self.last_broadcast_speed: Optional[float] = None
+
+    def add_session(self, session: ClientSession) -> None:
+        """Registers a client session and starts the broadcaster if not running."""
+        self.sessions[session.ws] = session
+        self.ws_clients.add(session.ws)
+        self.ensure_broadcaster()
+
+    def remove_session(self, ws: WebSocket) -> None:
+        """Removes a client session and stops broadcaster if no clients remain."""
+        self.sessions.pop(ws, None)
+        self.ws_clients.discard(ws)
+        if not self.sessions:
+            self.stop_broadcaster()
+
+    def ensure_broadcaster(self) -> None:
+        """Starts the ~30 Hz broadcaster background task if not already running."""
+        if self.broadcaster_task is None or self.broadcaster_task.done():
+            try:
+                loop = asyncio.get_running_loop()
+                self.broadcaster_task = loop.create_task(self._broadcaster_loop())
+            except RuntimeError:
+                pass
+
+    def stop_broadcaster(self) -> None:
+        """Cancels and clears the broadcaster background task."""
+        if self.broadcaster_task and not self.broadcaster_task.done():
+            self.broadcaster_task.cancel()
+        self.broadcaster_task = None
+
+    async def broadcast_snapshot(self, snapshot: WarehouseSnapshotPayload) -> None:
+        """Broadcasts snapshot to all connected LIVE clients with backpressure timeout."""
+        live_sessions = [s for s in list(self.sessions.values()) if s.mode == "LIVE"]
+        if not live_sessions:
+            return
+
+        self.last_broadcast_sim_time = snapshot.sim_time
+        self.last_broadcast_status = snapshot.run_status
+        self.last_broadcast_speed = snapshot.speed_multiplier
+
+        json_payload = snapshot.model_dump_json()
+        dead_clients: list[WebSocket] = []
+
+        async def send_to_session(session: ClientSession) -> None:
+            try:
+                await asyncio.wait_for(session.ws.send_text(json_payload), timeout=0.1)
+            except asyncio.TimeoutError:
+                pass
+            except Exception:
+                dead_clients.append(session.ws)
+
+        await asyncio.gather(*(send_to_session(s) for s in live_sessions), return_exceptions=True)
+        for ws in dead_clients:
+            self.remove_session(ws)
+
+    async def _broadcaster_loop(self) -> None:
+        """Periodic ~30 Hz loop broadcasting simulation state to LIVE WebSocket clients."""
+        interval = 1.0 / 30.0  # ~0.0333s
+        while True:
+            try:
+                await asyncio.sleep(interval)
+
+                live_sessions = [s for s in list(self.sessions.values()) if s.mode == "LIVE"]
+                if not live_sessions:
+                    continue
+
+                if self.manager._active_state_id is None:
+                    continue
+
+                snapshot = self.manager._cached_snapshot
+                if snapshot is None:
+                    snapshot = await asyncio.to_thread(self.manager.get_snapshot, mode="LIVE")
+
+                is_paused = (snapshot.run_status != SimulationRunStatus.RUNNING)
+                if (
+                    is_paused
+                    and snapshot.sim_time == self.last_broadcast_sim_time
+                    and snapshot.run_status == self.last_broadcast_status
+                    and snapshot.speed_multiplier == self.last_broadcast_speed
+                ):
+                    continue
+
+                self.last_broadcast_sim_time = snapshot.sim_time
+                self.last_broadcast_status = snapshot.run_status
+                self.last_broadcast_speed = snapshot.speed_multiplier
+
+                json_payload = snapshot.model_dump_json()
+                dead_clients: list[WebSocket] = []
+
+                async def send_to_session(session: ClientSession) -> None:
+                    try:
+                        await asyncio.wait_for(session.ws.send_text(json_payload), timeout=0.1)
+                    except asyncio.TimeoutError:
+                        pass
+                    except Exception:
+                        dead_clients.append(session.ws)
+
+                await asyncio.gather(*(send_to_session(s) for s in live_sessions), return_exceptions=True)
+                for ws in dead_clients:
+                    self.remove_session(ws)
+
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("Error in broadcaster loop for %s: %s", self.profile_name, exc)
+                await asyncio.sleep(interval)
 
     async def execute_control(
         self,
@@ -787,8 +911,9 @@ class RunnerRegistry:
         return list(profiles_map.values())
 
     def shutdown(self) -> None:
-        """Pauses and terminates all active simulation background threads."""
+        """Pauses and terminates all active simulation background threads and broadcasters."""
         for runner in self._runners.values():
+            runner.stop_broadcaster()
             if runner.manager.is_running:
                 runner.manager.pause()
         self._runners.clear()
