@@ -45,6 +45,9 @@ async def websocket_simulation_endpoint(
         snapshot = runner.manager._cached_snapshot
         if snapshot is None:
             snapshot = await asyncio.to_thread(runner.manager.get_snapshot, mode="LIVE")
+        runner.last_broadcast_sim_time = snapshot.sim_time
+        runner.last_broadcast_status = snapshot.run_status
+        runner.last_broadcast_speed = snapshot.speed_multiplier
         await websocket.send_text(snapshot.model_dump_json())
 
         while True:
