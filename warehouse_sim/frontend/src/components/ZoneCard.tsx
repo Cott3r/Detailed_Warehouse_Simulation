@@ -206,7 +206,7 @@ function HighBayZoneView({
       <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-800">
         <div>
           <span className="text-[10px] uppercase tracking-wider text-slate-400 font-bold block">
-            Zone 1
+            ZONE 1
           </span>
           <h3 className="text-sm font-bold tracking-tight text-slate-100">
             HIGH BAY RESERVE
@@ -337,7 +337,7 @@ function RepackingZoneView({
       <div className="flex items-center justify-between pb-2 mb-2 border-b border-amber-900/60">
         <div>
           <span className="text-[10px] uppercase tracking-wider text-amber-400 font-bold block">
-            Zone 2
+            ZONE 2
           </span>
           <h3 className="text-sm font-bold tracking-tight text-amber-100">
             REPACKING STATIONS
@@ -468,7 +468,7 @@ function SCPReserveZoneView({
       <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-700/60">
         <div>
           <span className="text-[10px] uppercase tracking-wider text-slate-400 font-bold block">
-            Zone 3
+            ZONE 3
           </span>
           <h3 className="text-sm font-bold tracking-tight text-slate-100">
             SCP RESERVE
@@ -578,7 +578,7 @@ function PickingZoneView({
       <div className="flex items-center justify-between pb-2 mb-2 border-b border-purple-900/60">
         <div>
           <span className="text-[10px] uppercase tracking-wider text-purple-400 font-bold block">
-            Zone 4
+            ZONE 4
           </span>
           <h3 className="text-sm font-bold tracking-tight text-purple-100">
             PICKING STATIONS
@@ -698,7 +698,7 @@ function ShippingBufferZoneView({
       <div className="flex items-center justify-between pb-2 mb-2 border-b border-teal-900/60">
         <div>
           <span className="text-[10px] uppercase tracking-wider text-teal-400 font-bold block">
-            Zone 5
+            ZONE 5
           </span>
           <h3 className="text-sm font-bold tracking-tight text-teal-100">
             SHIPPING BUFFER
