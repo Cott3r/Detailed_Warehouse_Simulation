@@ -1,13 +1,13 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-14 11:40
+> **Last Updated**: 2026-11-14 11:52
 > **Milestone**: v2.0 — Historical Replay Recorder, FastAPI Backend & React Digital Twin Webpage
 
 ## Current Position
 - **Milestone**: `v2.0`
-- **Phase**: 3 (completed) — Ready for Phase 4 (`Historical Replay Scrubber, Entity Inspector, Order Generator Modal & E2E Verification`)
-- **Task**: All Phase 3 tasks complete (`01-PLAN.md`–`05-PLAN.md`, 14 tasks across 4 waves, verified 21/21)
-- **Status**: Verified
+- **Phase**: 4 (`Historical Replay Scrubber, Entity Inspector, Order Generator Modal & E2E Verification`)
+- **Task**: Planning complete (`01-PLAN.md`–`05-PLAN.md` across 3 waves, plan-checker PASS)
+- **Status**: Ready for execution
 
 ## Last Session Summary
 - Executed and verified **Phase 1** (`01-PLAN.md`–`05-PLAN.md` incl. gap closure fixing `cases_needed` → `cases_required` in `warehouse_sim/src/simulation/recorder.py`; 19/19 must-haves verified, 149 tests passing).
@@ -43,5 +43,5 @@
 - `Documentation/07_React_Frontend_and_Visualization.md`: Specification for Phases 3 & 4 (`warehouse_sim/frontend/`)
 
 ## Next Steps
-1. Run `/plan 4` to research and plan Phase 4 (Historical Replay Scrubber, Entity Inspector, Order Generator Modal & E2E Verification).
-2. Run `/execute 4` and `/verify 4`.
+1. Run `/execute 4` to execute Phase 4 (`01-PLAN.md`–`05-PLAN.md` across 3 waves).
+2. Run `/verify 4` (integrated in `/execute 4`) to complete Milestone v2.0.
