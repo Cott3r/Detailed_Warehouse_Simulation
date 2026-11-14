@@ -38,6 +38,8 @@ export interface SimState {
   isSavingState: boolean;
   replaySimTime: number | null;
   timelineData: TimelineResponse | null;
+  isReplayPlaying: boolean;
+  replaySpeed: number;
 }
 
 export interface SimActions {
@@ -51,7 +53,10 @@ export interface SimActions {
   setSpeed: (speed: number) => Promise<void>;
   saveState: (checkpointName: string) => Promise<void>;
   generateOrders: (req: GenerateOrdersRequest) => Promise<GenerateOrdersResponse>;
-  setMode: (mode: SimMode) => void;
+  setMode: (mode: SimMode) => Promise<void>;
+  setReplaySpeed: (speed: number) => void;
+  setReplayPlaying: (playing: boolean) => void;
+  rewindToTime: (targetSimTime: number) => Promise<void>;
   scrubToTime: (simTime: number) => Promise<void>;
   selectEntity: (entityId: string, entityType: EntityType) => Promise<void>;
   clearSelectedEntity: () => void;
@@ -82,6 +87,8 @@ const initialState: SimState = {
   isSavingState: false,
   replaySimTime: null,
   timelineData: null,
+  isReplayPlaying: false,
+  replaySpeed: 1.0,
 };
 
 let activeWsClient: SimWebSocketClient | null = null;
@@ -127,6 +134,7 @@ export const useSimStore = create<SimStore>((set, get) => ({
       });
 
       get().connectWebSocket(profileName, snapshot.state_id);
+      void get().fetchTimeline();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       set({ lastError: message });
@@ -271,6 +279,7 @@ export const useSimStore = create<SimStore>((set, get) => ({
         checkpoint_name: checkpointName,
       });
       set({ snapshot: updated, isSavingState: false });
+      void get().fetchTimeline();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       set({ isSavingState: false, lastError: message });
@@ -287,6 +296,7 @@ export const useSimStore = create<SimStore>((set, get) => ({
     try {
       const res = await api.generateOrders(activeProfileId, req);
       set({ snapshot: res.snapshot, lastError: null });
+      void get().fetchTimeline();
       return res;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -295,8 +305,69 @@ export const useSimStore = create<SimStore>((set, get) => ({
     }
   },
 
-  setMode: (mode: SimMode) => {
-    set({ mode });
+  setMode: async (mode: SimMode) => {
+    if (mode === 'LIVE') {
+      if (activeWsClient?.isConnected()) {
+        activeWsClient.send({ action: 'live' });
+      }
+      const { activeProfileId } = get();
+      if (activeProfileId) {
+        try {
+          const liveSnapshot = await api.getSimulationState(activeProfileId);
+          set({
+            snapshot: liveSnapshot,
+            mode: 'LIVE',
+            replaySimTime: null,
+            lastError: null,
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          set({ mode: 'LIVE', replaySimTime: null, lastError: message });
+        }
+      } else {
+        set({ mode: 'LIVE', replaySimTime: null });
+      }
+    } else {
+      const { snapshot, replaySimTime } = get();
+      set({
+        mode: 'REPLAY',
+        replaySimTime: replaySimTime === null ? (snapshot?.sim_time ?? 0.0) : replaySimTime,
+      });
+    }
+  },
+
+  setReplaySpeed: (speed: number) => {
+    set({ replaySpeed: speed });
+  },
+
+  setReplayPlaying: (playing: boolean) => {
+    set({ isReplayPlaying: playing });
+  },
+
+  rewindToTime: async (targetSimTime: number) => {
+    const { activeProfileId } = get();
+    if (!activeProfileId) return;
+
+    try {
+      const updated = await api.controlSimulation(activeProfileId, {
+        action: 'rewind',
+        target_sim_time: targetSimTime,
+      });
+      set({
+        snapshot: updated,
+        mode: 'LIVE',
+        replaySimTime: null,
+        lastError: null,
+      });
+      if (activeWsClient?.isConnected()) {
+        activeWsClient.send({ action: 'live' });
+      }
+      await get().fetchTimeline();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      set({ lastError: message });
+      throw err;
+    }
   },
 
   scrubToTime: async (simTime: number) => {

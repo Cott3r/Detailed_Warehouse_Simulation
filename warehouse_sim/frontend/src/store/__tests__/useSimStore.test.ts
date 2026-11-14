@@ -321,4 +321,125 @@ describe('Zustand Simulation Store (src/store/useSimStore.ts)', () => {
     });
     expect(useSimStore.getState().isSavingState).toBe(false);
   });
+
+  it('rewindToTime invokes controlSimulation with rewind action, updates snapshot, notifies WS, and fetches timeline', async () => {
+    vi.spyOn(api, 'loadProfile').mockResolvedValue(mockSnapshot);
+    await useSimStore.getState().loadProfile('default_warehouse');
+
+    const rewoundSnapshot: WarehouseSnapshotPayload = {
+      ...mockSnapshot,
+      sim_time: 30.0,
+      mode: 'LIVE',
+    };
+    const controlSpy = vi.spyOn(api, 'controlSimulation').mockResolvedValue(rewoundSnapshot);
+    const timelineSpy = vi.spyOn(api, 'getTimeline').mockResolvedValue({
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      min_sim_time: 0,
+      max_sim_time: 100,
+      current_sim_time: 30,
+      max_trays: 200,
+      target_hours_of_supply: 2.0,
+      series: [],
+      markers: [],
+    });
+
+    const ws = MockWebSocketForStore.instances[0];
+    ws.sentMessages = [];
+
+    // Set store in REPLAY first to verify transition
+    useSimStore.setState({ mode: 'REPLAY', replaySimTime: 50.0 });
+
+    await useSimStore.getState().rewindToTime(30.0);
+
+    expect(controlSpy).toHaveBeenCalledWith('default_warehouse', {
+      action: 'rewind',
+      target_sim_time: 30.0,
+    });
+    const state = useSimStore.getState();
+    expect(state.snapshot?.sim_time).toBe(30.0);
+    expect(state.mode).toBe('LIVE');
+    expect(state.replaySimTime).toBeNull();
+    expect(ws.sentMessages).toHaveLength(1);
+    expect(JSON.parse(ws.sentMessages[0])).toEqual({ action: 'live' });
+    expect(timelineSpy).toHaveBeenCalled();
+  });
+
+  it('setMode LIVE sends live action to WS, fetches live state via REST, and clears replaySimTime', async () => {
+    vi.spyOn(api, 'loadProfile').mockResolvedValue(mockSnapshot);
+    await useSimStore.getState().loadProfile('default_warehouse');
+
+    const liveSnapshot: WarehouseSnapshotPayload = {
+      ...mockSnapshot,
+      sim_time: 120.0,
+      mode: 'LIVE',
+    };
+    const getStateSpy = vi.spyOn(api, 'getSimulationState').mockResolvedValue(liveSnapshot);
+
+    const ws = MockWebSocketForStore.instances[0];
+    ws.sentMessages = [];
+
+    // Switch to REPLAY first
+    await useSimStore.getState().setMode('REPLAY');
+    expect(useSimStore.getState().mode).toBe('REPLAY');
+    expect(useSimStore.getState().replaySimTime).toBe(100.0);
+
+    // Switch back to LIVE
+    await useSimStore.getState().setMode('LIVE');
+
+    expect(ws.sentMessages).toHaveLength(1);
+    expect(JSON.parse(ws.sentMessages[0])).toEqual({ action: 'live' });
+    expect(getStateSpy).toHaveBeenCalledWith('default_warehouse');
+    const state = useSimStore.getState();
+    expect(state.mode).toBe('LIVE');
+    expect(state.replaySimTime).toBeNull();
+    expect(state.snapshot?.sim_time).toBe(120.0);
+  });
+
+  it('setReplaySpeed and setReplayPlaying update store state', () => {
+    expect(useSimStore.getState().replaySpeed).toBe(1.0);
+    expect(useSimStore.getState().isReplayPlaying).toBe(false);
+
+    useSimStore.getState().setReplaySpeed(5.0);
+    expect(useSimStore.getState().replaySpeed).toBe(5.0);
+
+    useSimStore.getState().setReplayPlaying(true);
+    expect(useSimStore.getState().isReplayPlaying).toBe(true);
+
+    useSimStore.getState().setReplayPlaying(false);
+    expect(useSimStore.getState().isReplayPlaying).toBe(false);
+  });
+
+  it('timeline is automatically fetched on loadProfile, saveState, and generateOrders', async () => {
+    const timelineSpy = vi.spyOn(api, 'getTimeline').mockResolvedValue({
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      min_sim_time: 0,
+      max_sim_time: 100,
+      current_sim_time: 100,
+      max_trays: 200,
+      target_hours_of_supply: 2.0,
+      series: [],
+      markers: [],
+    });
+    vi.spyOn(api, 'loadProfile').mockResolvedValue(mockSnapshot);
+    vi.spyOn(api, 'controlSimulation').mockResolvedValue(mockSnapshot);
+    vi.spyOn(api, 'generateOrders').mockResolvedValue({
+      generated_count: 2,
+      pio_numbers: ['PIO-1', 'PIO-2'],
+      snapshot: mockSnapshot,
+    });
+
+    // 1. loadProfile triggers fetchTimeline
+    await useSimStore.getState().loadProfile('default_warehouse');
+    expect(timelineSpy).toHaveBeenCalledTimes(1);
+
+    // 2. saveState triggers fetchTimeline
+    await useSimStore.getState().saveState('chk-1');
+    expect(timelineSpy).toHaveBeenCalledTimes(2);
+
+    // 3. generateOrders triggers fetchTimeline
+    await useSimStore.getState().generateOrders({ count: 2 });
+    expect(timelineSpy).toHaveBeenCalledTimes(3);
+  });
 });
