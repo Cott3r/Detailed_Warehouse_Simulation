@@ -27,6 +27,10 @@ class ClockConfig(BaseModel):
         ge=1,
         description="Maximum rolling AUTO checkpoints retained per state",
     )
+    enable_auto_checkpoints: bool = Field(
+        default=False,
+        description="Whether automatic periodic checkpoint snapshots are scheduled and created during simulation",
+    )
 
 
 class StorageConfig(BaseModel):

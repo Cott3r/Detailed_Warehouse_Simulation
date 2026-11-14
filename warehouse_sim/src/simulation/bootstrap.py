@@ -395,16 +395,17 @@ class StateBootstrapper:
         )
         uow.states.save_event(ev)
 
-        seq = uow.states.next_event_sequence_id(state)
-        ev = SimulationEventRecord(
-            state_id=state.id,
-            sequence_id=seq,
-            sim_time=round(config.clock.checkpoint_interval_sim_s, 6),
-            priority=90,
-            event_type=EventType.AUTO_SAVE_CHECKPOINT.value,
-            payload_json=json.dumps({"interval_s": config.clock.checkpoint_interval_sim_s}),
-        )
-        uow.states.save_event(ev)
+        if config.clock.enable_auto_checkpoints:
+            seq = uow.states.next_event_sequence_id(state)
+            ev = SimulationEventRecord(
+                state_id=state.id,
+                sequence_id=seq,
+                sim_time=round(config.clock.checkpoint_interval_sim_s, 6),
+                priority=90,
+                event_type=EventType.AUTO_SAVE_CHECKPOINT.value,
+                payload_json=json.dumps({"interval_s": config.clock.checkpoint_interval_sim_s}),
+            )
+            uow.states.save_event(ev)
 
         # m. Update state RNG & initial Hours of Supply
         state.rng_state_json = uow.states.export_rng_state(rng)

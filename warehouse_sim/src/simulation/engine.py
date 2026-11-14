@@ -230,6 +230,9 @@ class SCPEngine:
 
     def _handle_auto_save_checkpoint(self, event: SimEvent, uow: UnitOfWork) -> None:
         """Creates an auto checkpoint, enforces retention limit, and schedules the next auto checkpoint."""
+        if not self.config.clock.enable_auto_checkpoints:
+            return
+
         state = uow.states.get_by_id(self.state_id)
         if state is None:
             raise ValueError(f"State {self.state_id} not found")
