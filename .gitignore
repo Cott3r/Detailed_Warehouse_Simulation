@@ -31,6 +31,7 @@ env/
 
 # Frontend / Node
 node_modules/
+node_modules
 warehouse_sim/frontend/dist/
 .vite/
 
