@@ -29,6 +29,11 @@ venv/
 ENV/
 env/
 
+# Frontend / Node
+node_modules/
+warehouse_sim/frontend/dist/
+.vite/
+
 # Database files
 warehouse_sim/data/*.db
 warehouse_sim/data/*.db-shm
