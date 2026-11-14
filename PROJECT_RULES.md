@@ -36,7 +36,7 @@ Every change requires verification evidence:
 
 **Always require**: Captured output, screenshot, or test result.
 
-> **Note — Full `pytest` Suite Runtime:** Running the full `warehouse_sim/.venv/bin/pytest` suite now takes **about 15 minutes**. When running the full test suite, allow it to run in the background and **wait ~15 minutes for completion** rather than timing out, killing, or assuming the runner is stuck.
+> **Note — Full `pytest` Suite Runtime:** Running the full `warehouse_sim/.venv/bin/pytest` suite takes **more than 15 minutes**. When running long test suites in the background, **do NOT poll** their status repeatedly (e.g. via `manage_task` status checks like `"Checked task Run ..."`). End your turn and wait for the system's automatic completion notification rather than polling, timing out, killing, or assuming the runner is stuck.
 
 ---
 

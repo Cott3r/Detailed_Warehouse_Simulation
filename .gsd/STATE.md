@@ -32,7 +32,7 @@
 
 ### Persistent Operational Notes
 - **Database Path:** `normalize_db_url(None)` in `warehouse_sim/src/services/sim_service.py` resolves relative to `warehouse_sim/src/` (`warehouse_sim/src/data/warehouse_sim.db`), and `warehouse_sim/backend/main.py` instantiates `app = create_app()` at import time; keep `warehouse_sim/src/data/` clean or pass explicit `db_url` in tests.
-- **Pytest Suite Runtime:** Running the full `warehouse_sim/.venv/bin/pytest` suite takes **~15 minutes**; use targeted test files during plan execution and wait for background completion on full runs.
+- **Pytest Suite Runtime & No Polling:** Running the full `warehouse_sim/.venv/bin/pytest` suite takes **more than 15 minutes**; use targeted test files during plan execution. When running long background test tasks, **do NOT poll** `manage_task(Action="status")` repeatedly — end the turn and wait for the automatic completion notification.
 
 ### Files of Interest
 - `.gsd/SPEC.md`: Finalized v2.0 project specification
