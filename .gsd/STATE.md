@@ -1,22 +1,23 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-14 11:52
+> **Last Updated**: 2026-11-14 12:27
 > **Milestone**: v2.0 — Historical Replay Recorder, FastAPI Backend & React Digital Twin Webpage
 
 ## Current Position
-- **Milestone**: `v2.0`
-- **Phase**: 4 (`Historical Replay Scrubber, Entity Inspector, Order Generator Modal & E2E Verification`)
-- **Task**: Planning complete (`01-PLAN.md`–`05-PLAN.md` across 3 waves, plan-checker PASS)
-- **Status**: Ready for execution
+- **Milestone**: `v2.0` (Complete)
+- **Phase**: 4 (completed) — All 4 phases of Milestone v2.0 complete
+- **Task**: All Phase 4 tasks complete (`01-PLAN.md`–`05-PLAN.md`, 11 tasks across 3 waves, verified 26/26)
+- **Status**: Verified
 
 ## Last Session Summary
 - Executed and verified **Phase 1** (`01-PLAN.md`–`05-PLAN.md` incl. gap closure fixing `cases_needed` → `cases_required` in `warehouse_sim/src/simulation/recorder.py`; 19/19 must-haves verified, 149 tests passing).
 - Researched, planned, executed, and verified **Phase 2** (`01-PLAN.md`–`03-PLAN.md`; 11/11 must-haves verified in `.gsd/phases/2/VERIFICATION.md`).
 - Researched, planned, executed, and verified **Phase 3** (`01-PLAN.md`–`05-PLAN.md`; 21/21 must-haves verified in `.gsd/phases/3/VERIFICATION.md`; 9 Vitest suites / 63 frontend tests passing; `tsc` + `vite build` clean).
+- Researched, planned, executed, and verified **Phase 4** (`01-PLAN.md`–`05-PLAN.md`; 26/26 must-haves verified in `.gsd/phases/4/VERIFICATION.md`; 12 Vitest suites / 95 frontend tests passing; `tsc` + `vite build` clean; 65 targeted backend tests passing incl. 5 E2E tests in `warehouse_sim/tests/test_e2e_digital_twin.py`).
 
 ## In-Progress Work
 - None (clean working tree).
-- Tests status: Backend full pytest suite (`199 passed`) + Frontend Vitest suite (`63 passed`) and production build (`tsc` + `vite build`) passing.
+- Tests status: Frontend Vitest (`95 passed`) + `tsc`/`vite build` clean; Backend targeted E2E/WS/API/recorder tests (`65 passed`) clean.
 
 ## Blockers
 - None
@@ -35,13 +36,15 @@
 
 ### Files of Interest
 - `.gsd/SPEC.md`: Finalized v2.0 project specification
-- `.gsd/ROADMAP.md`: v2.0 4-phase roadmap (Phases 1–3 ✅, Phase 4 ⬜)
+- `.gsd/ROADMAP.md`: v2.0 4-phase roadmap (Phases 1–4 ✅)
 - `.gsd/phases/2/VERIFICATION.md`: Phase 2 empirical verification report (11/11 PASS, 199 tests passing)
 - `.gsd/phases/3/VERIFICATION.md`: Phase 3 empirical verification report (21/21 PASS, 63 frontend tests passing)
+- `.gsd/phases/4/VERIFICATION.md`: Phase 4 empirical verification report (26/26 PASS, 95 frontend tests + 65 targeted backend tests passing)
 - `warehouse_sim/backend/`: FastAPI backend (`main.py`, `routes.py`, `runtime.py`, `schemas.py`, `websocket.py`)
 - `warehouse_sim/frontend/`: React 18+ TypeScript Digital Twin frontend (`src/types/`, `src/services/`, `src/store/`, `src/components/`)
+- `warehouse_sim/tests/test_e2e_digital_twin.py`: Full-stack E2E tests (10,000x live streaming, timeline scrubbing, order generation, inspection, deterministic rewind)
 - `Documentation/07_React_Frontend_and_Visualization.md`: Specification for Phases 3 & 4 (`warehouse_sim/frontend/`)
 
 ## Next Steps
-1. Run `/execute 4` to execute Phase 4 (`01-PLAN.md`–`05-PLAN.md` across 3 waves).
-2. Run `/verify 4` (integrated in `/execute 4`) to complete Milestone v2.0.
+1. Optional visual/manual smoke check: launch `uvicorn warehouse_sim.backend.main:app --port 8000` and `npm --prefix warehouse_sim/frontend run dev` to inspect the live Digital Twin UI in Chrome.
+2. Run `/complete-milestone` if archiving `v2.0` summary.

@@ -18,4 +18,4 @@
 | ID | Requirement | Source | Status |
 |----|-------------|--------|--------|
 | REQ-V2-01 | `MovementRecorder` (`recorder.py`), `MovementLog`, and `TelemetrySample` historical replay tables | `Documentation/06_Historical_Replay_and_FastAPI_Backend.md` | Complete (`Phase 1 01-PLAN.md`..`05-PLAN.md`) |
-| REQ-V2-02 | FastAPI REST & WebSocket server (`warehouse_sim/backend/`) and React 18+ TypeScript Digital Twin UI (`warehouse_sim/frontend/`) | `Documentation/06`, `Documentation/07` | In Progress (`Phase 2` Backend Complete; `Phase 3` Core Map/Live Stream Complete; `Phase 4` Scrubber/Inspector/Modal pending) |
+| REQ-V2-02 | FastAPI REST & WebSocket server (`warehouse_sim/backend/`) and React 18+ TypeScript Digital Twin UI (`warehouse_sim/frontend/`) | `Documentation/06`, `Documentation/07` | Complete (`Phase 2` Backend, `Phase 3` Core Map/Stream, `Phase 4` Scrubber/Inspector/Modal & E2E) |

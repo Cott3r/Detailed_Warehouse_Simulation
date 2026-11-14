@@ -13,8 +13,8 @@
 - [x] Throttled `20–30 Hz` (`33.3ms–50.0ms`) WebSocket broadcaster and bidirectional command handler (`/ws/simulation/{profile_id}`) supporting `set_speed`, `pause`, `resume`, `start`, `step`, and `scrub`, plus `1,000x–10,000x` high-speed corridor aggregation and slow-consumer frame coalescing
 - [x] React 18+ TypeScript + Vite + Tailwind CSS + Zustand (`useSimStore`) + Lucide React Digital Twin frontend (`warehouse_sim/frontend/`) with dark industrial HMI styling
 - [x] `WarehouseMap`, `ZoneCard`, and `TransitCorridor` rendering all 5 color-coded Zones (`High Bay`, `Repacking Stations`, `SCP Reserve`, `Picking Stations`, `Shipping Buffer`) and 4 Transport Corridors (5 directional lanes: `CORRIDOR_A_FORWARD`, `CORRIDOR_A_RETURN`, `CORRIDOR_B`, `CORRIDOR_C`, `CORRIDOR_D`) with distinct Pallet vs. Tray visual tokens, smooth mid-corridor interpolation, and `EMERALD`/`AMBER`/`CRIMSON` SCP Reserve health gauges
-- [ ] `ControlHeader`, `ReplayTimeline` (with SVG sparkline & historical scrubber), `EntityInspector` (right-hand drawer for LU, Station, RPO, PIO, TPO), and `OrderGeneratorModal` (on-demand PIO wave generator)
-- [ ] End-to-end backend `pytest` suite and frontend build/integration verification confirming 20–30 Hz streaming at `10,000x`, historical replay scrubbing, rewind consistency, and interactive inspection
+- [x] `ControlHeader`, `ReplayTimeline` (with SVG sparkline & historical scrubber), `EntityInspector` (right-hand drawer for LU, Station, RPO, PIO, TPO), and `OrderGeneratorModal` (on-demand PIO wave generator)
+- [x] End-to-end backend `pytest` suite and frontend build/integration verification confirming 20–30 Hz streaming at `10,000x`, historical replay scrubbing, rewind consistency, and interactive inspection
 
 ## Phases
 
@@ -31,5 +31,5 @@
 **Objective**: Scaffold `warehouse_sim/frontend/` (Vite + React 18 + TypeScript + Tailwind CSS + Zustand + Lucide React) and implement `types/warehouse.ts`, `services/api.ts`, `services/websocket.ts` (with auto-reconnect), `store/useSimStore.ts`, `ControlHeader.tsx`, `WarehouseMap.tsx`, `ZoneCard.tsx`, and `TransitCorridor.tsx` featuring the 5 color-coded Warehouse Zones, 5 directional conveyor lanes, distinct Pallet vs. Tray tokens, smooth `progress` interpolation, and high-speed flow-rate badges.
 
 ### Phase 4: Historical Replay Scrubber, Entity Inspector, Order Generator Modal & E2E Verification
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete (5 plans; verified 26/26, 95 frontend tests + 65 targeted backend tests passing)
 **Objective**: Implement `ReplayTimeline.tsx` (interactive timeline slider, SVG sparkline for SCP Reserve Utilization % and Hours of Supply, event markers, and multi-speed historical playback), `EntityInspector.tsx` (slide-over drawer for deep inspection of LUs, Stations, RPOs, PIOs, and TPOs), and `OrderGeneratorModal.tsx` (runtime PIO wave generator), followed by full-stack E2E verification across live `10,000x` streaming, historical scrubbing, and deterministic rewind.
