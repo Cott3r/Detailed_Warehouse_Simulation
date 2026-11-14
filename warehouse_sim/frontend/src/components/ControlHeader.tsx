@@ -1,18 +1,15 @@
 import React, { useState } from 'react';
 import {
   Boxes,
-  BookmarkPlus,
   Play,
   Pause,
   StepForward,
-  Film,
   PlusCircle,
   AlertTriangle,
   X,
-  Check,
 } from 'lucide-react';
 import { useSimStore } from '../store/useSimStore';
-import type { SimulationRunStatus, SimMode } from '../types/warehouse';
+import type { SimulationRunStatus } from '../types/warehouse';
 
 const SPEED_OPTIONS = [
   { label: '1x', value: 1 },
@@ -32,21 +29,15 @@ export const ControlHeader: React.FC = () => {
     isReconnecting,
     reconnectAttempt,
     lastError,
-    mode,
     speedMultiplier,
-    isSavingState,
     loadProfile,
     play,
     pause,
     step,
     setSpeed,
-    saveState,
-    setMode,
     setOrderModalOpen,
   } = useSimStore();
 
-  const [showSaveInput, setShowSaveInput] = useState(false);
-  const [checkpointName, setCheckpointName] = useState('');
   const [dismissedError, setDismissedError] = useState<string | null>(null);
 
   const effectiveSpeed = snapshot?.speed_multiplier ?? speedMultiplier;
@@ -63,23 +54,6 @@ export const ControlHeader: React.FC = () => {
     } else {
       void loadProfile(value);
     }
-  };
-
-  const handleSaveSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const name = checkpointName.trim() || `State-${new Date().toISOString().substring(11, 19)}`;
-    try {
-      await saveState(name);
-      setCheckpointName('');
-      setShowSaveInput(false);
-    } catch {
-      // Error handled by store
-    }
-  };
-
-  const handleModeToggle = () => {
-    const nextMode: SimMode = mode === 'LIVE' ? 'REPLAY' : 'LIVE';
-    setMode(nextMode);
   };
 
   const getStatusBadgeClass = (status: SimulationRunStatus) => {
@@ -155,81 +129,45 @@ export const ControlHeader: React.FC = () => {
               )}
             </select>
           </div>
-
-          {/* Save State Action */}
-          {showSaveInput ? (
-            <form onSubmit={handleSaveSubmit} className="flex items-center gap-1.5 animate-fadeIn">
-              <input
-                type="text"
-                autoFocus
-                placeholder="Checkpoint name..."
-                value={checkpointName}
-                onChange={(e) => setCheckpointName(e.target.value)}
-                className="bg-slate-950 border border-sky-500/80 text-xs rounded px-2 py-1 text-slate-100 focus:outline-none focus:ring-1 focus:ring-sky-400 w-36 font-mono"
-              />
-              <button
-                type="submit"
-                disabled={isSavingState}
-                className="bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white rounded p-1 text-xs transition"
-                title="Save checkpoint"
-              >
-                <Check className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowSaveInput(false)}
-                className="bg-slate-800 hover:bg-slate-700 text-slate-300 rounded p-1 text-xs transition"
-                title="Cancel"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </form>
-          ) : (
-            <button
-              onClick={() => setShowSaveInput(true)}
-              disabled={isSavingState}
-              className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-750 border border-slate-700 text-slate-300 hover:text-white px-2.5 py-1.5 rounded text-xs transition disabled:opacity-50"
-              title="Save current simulation checkpoint"
-            >
-              <BookmarkPlus className="w-3.5 h-3.5 text-sky-400" />
-              <span>{isSavingState ? 'Saving...' : 'Save State'}</span>
-            </button>
-          )}
         </div>
 
-        {/* Center: Mode Toggle & Playback Controls */}
+        {/* Center: Connection Status & Playback Controls */}
         <div className="flex items-center gap-4">
-          {/* Mode Toggle Switch */}
-          <button
-            onClick={handleModeToggle}
-            className={`flex items-center gap-2 px-3 py-1 rounded-full border text-xs font-medium transition cursor-pointer ${
-              mode === 'LIVE'
-                ? 'bg-emerald-950/60 border-emerald-600/60 text-emerald-300 hover:bg-emerald-900/60'
-                : 'bg-amber-950/60 border-amber-600/60 text-amber-300 hover:bg-amber-900/60'
+          {/* Non-interactive Connection Status Pill */}
+          <div
+            data-testid="connection-status-pill"
+            className={`flex items-center gap-2 px-3 py-1 rounded-full border text-xs font-medium select-none ${
+              isConnected
+                ? 'bg-emerald-950/60 border-emerald-600/60 text-emerald-300'
+                : isReconnecting
+                ? 'bg-amber-950/60 border-amber-600/60 text-amber-300'
+                : 'bg-slate-800 border-slate-700 text-slate-400'
             }`}
-            title={`Switch to ${mode === 'LIVE' ? 'REPLAY SCRUBBER' : 'LIVE STREAM'}`}
           >
-            {mode === 'LIVE' ? (
+            {isConnected ? (
               <>
                 <span className="relative flex h-2 w-2">
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
                   <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
                 </span>
-                <span className="font-semibold tracking-wide">LIVE STREAM</span>
-                <span className="text-[10px] text-slate-400 border-l border-slate-700 pl-1.5 font-mono">
-                  {isConnected ? 'WS LIVE' : isReconnecting ? 'RECONNECT' : 'OFFLINE'}
+                <span className="font-semibold tracking-wide font-mono">WS LIVE</span>
+              </>
+            ) : isReconnecting ? (
+              <>
+                <span className="relative flex h-2 w-2">
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-500 animate-pulse"></span>
+                </span>
+                <span className="font-semibold tracking-wide font-mono">
+                  RECONNECT{reconnectAttempt > 0 ? ` (#${reconnectAttempt})` : ''}
                 </span>
               </>
             ) : (
               <>
-                <Film className="w-3.5 h-3.5 text-amber-400" />
-                <span className="font-semibold tracking-wide">REPLAY SCRUBBER</span>
-                <span className="text-[10px] text-amber-400/80 border-l border-slate-700 pl-1.5 font-mono">
-                  HISTORICAL
-                </span>
+                <span className="h-2 w-2 rounded-full bg-slate-500"></span>
+                <span className="font-semibold tracking-wide font-mono">OFFLINE</span>
               </>
             )}
-          </button>
+          </div>
 
           {/* Speed Selector Pills */}
           <div className="flex items-center bg-slate-950 rounded border border-slate-800 p-0.5">
