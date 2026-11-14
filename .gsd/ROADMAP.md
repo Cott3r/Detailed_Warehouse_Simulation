@@ -33,3 +33,19 @@
 ### Phase 4: Historical Replay Scrubber, Entity Inspector, Order Generator Modal & E2E Verification
 **Status**: ✅ Complete (5 plans; verified 26/26, 95 frontend tests + 65 targeted backend tests passing)
 **Objective**: Implement `ReplayTimeline.tsx` (interactive timeline slider, SVG sparkline for SCP Reserve Utilization % and Hours of Supply, event markers, and multi-speed historical playback), `EntityInspector.tsx` (slide-over drawer for deep inspection of LUs, Stations, RPOs, PIOs, and TPOs), and `OrderGeneratorModal.tsx` (runtime PIO wave generator), followed by full-stack E2E verification across live `10,000x` streaming, historical scrubbing, and deterministic rewind.
+
+---
+
+### Phase 5: UI Layout, ViewBox Scrolling & Checkpoint/Live-Stream Resource Adjustment
+**Status**: ⬜ Not Started
+**Objective**: Adjust the website interface and runtime behavior:
+- Disable/remove active Live Stream and Checkpoint creation from the UI and runtime loop so resources are not consumed by constantly creating checkpoints (keeping the underlying background checkpoint/replay code intact in the codebase).
+- Increase Zone container widths (`foreignObject` and card layout) so all station/zone elements (headers, operator badges, status pills, order/pallet IDs, progress bars) fit cleanly without clipping or wrapping issues.
+- Enable scrolling across the entirety of the `WarehouseMap` viewBox and compute the SVG `viewBox` size dynamically/explicitly from the sum of all zone containers and corridor widths/heights.
+**Depends on**: Phase 4
+
+**Tasks**:
+- [ ] TBD (run /plan 5 to create)
+
+**Verification**:
+- TBD

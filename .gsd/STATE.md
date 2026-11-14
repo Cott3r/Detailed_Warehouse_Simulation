@@ -4,10 +4,10 @@
 > **Milestone**: v2.0 — Historical Replay Recorder, FastAPI Backend & React Digital Twin Webpage
 
 ## Current Position
-- **Milestone**: `v2.0` (Complete)
-- **Phase**: 4 (completed) — All 4 phases of Milestone v2.0 complete
-- **Task**: All Phase 4 tasks complete (`01-PLAN.md`–`05-PLAN.md`, 11 tasks across 3 waves, verified 26/26)
-- **Status**: Verified
+- **Milestone**: `v2.0` (Phase 5 added)
+- **Phase**: 5 (Not Started) — UI Layout, ViewBox Scrolling & Checkpoint/Live-Stream Resource Adjustment
+- **Task**: Not planned yet (run `/plan 5`)
+- **Status**: Active (resumed 2026-11-14 13:44)
 
 ## Last Session Summary
 - Executed and verified **Phase 1** (`01-PLAN.md`–`05-PLAN.md` incl. gap closure fixing `cases_needed` → `cases_required` in `warehouse_sim/src/simulation/recorder.py`; 19/19 must-haves verified, 149 tests passing).
@@ -46,5 +46,5 @@
 - `Documentation/07_React_Frontend_and_Visualization.md`: Specification for Phases 3 & 4 (`warehouse_sim/frontend/`)
 
 ## Next Steps
-1. Optional visual/manual smoke check: launch `uvicorn warehouse_sim.backend.main:app --port 8000` and `npm --prefix warehouse_sim/frontend run dev` to inspect the live Digital Twin UI in Chrome.
-2. Run `/complete-milestone` if archiving `v2.0` summary.
+1. Run `/plan 5` to research and plan Phase 5 (disable Live Stream & constant checkpoint creation, widen Zone containers, enable full viewBox scrolling & sum-based viewBox sizing).
+2. Execute Phase 5 (`/execute 5`) and verify (`/verify 5`).
