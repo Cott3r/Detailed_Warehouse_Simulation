@@ -691,7 +691,9 @@ class SimulationManager:
                 if self._cached_metrics is not None:
                     self._cached_metrics = self._cached_metrics.model_copy(update={"speed_multiplier": multiplier})
                 if self._cached_snapshot is not None:
-                    self._cached_snapshot = self._cached_snapshot.model_copy(update={"speed_multiplier": multiplier})
+                    self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
+                        uow, st.id, st.sim_time, mode="LIVE"
+                    )
 
                 return _state_to_summary_dto(st, self._active_profile_name or "")
 
@@ -936,7 +938,7 @@ class SimulationManager:
 
                 wall_slice = 0.0333
                 speed = self._engine.clock.speed_multiplier
-                sim_delta = wall_slice * speed
+                sim_delta = min(wall_slice * speed, 50.0)
                 target_sim_time = self._engine.clock.sim_time + sim_delta
 
                 try:

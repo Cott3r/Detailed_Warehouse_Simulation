@@ -279,36 +279,53 @@ describe('WarehouseMap Component', () => {
     });
   });
 
-  it('renders all 5 color-coded Zones on the 1400x700 canvas', () => {
+  it('renders all 5 color-coded Zones on the 2188x700 canvas with viewBox scrolling', () => {
     render(<WarehouseMap />);
 
-    // Top SVG canvas exists with coordinate viewBox 0 0 1400 700
+    // Top SVG canvas exists with coordinate viewBox 0 0 2188 700 and explicit width/height
     const svg = screen.getByTestId('warehouse-map-svg');
     expect(svg).toBeInTheDocument();
-    expect(svg).toHaveAttribute('viewBox', '0 0 1400 700');
+    expect(svg).toHaveAttribute('viewBox', '0 0 2188 700');
+    expect(svg).toHaveAttribute('width', '2188');
+    expect(svg).toHaveAttribute('height', '700');
 
-    // All 5 Zone containers and Zone Cards are rendered
-    expect(screen.getByTestId('zone-container-ZONE_1_HIGH_BAY')).toBeInTheDocument();
+    // Scroll container wraps the SVG canvas
+    const scrollContainer = screen.getByTestId('warehouse-map-scroll-container');
+    expect(scrollContainer).toBeInTheDocument();
+    expect(scrollContainer).toHaveClass('overflow-auto');
+
+    // All 5 Zone containers and Zone Cards are rendered with widened dimensions
+    const zone1 = screen.getByTestId('zone-container-ZONE_1_HIGH_BAY');
+    expect(zone1).toBeInTheDocument();
+    expect(zone1).toHaveAttribute('width', '280');
     expect(screen.getByTestId('zone-1-high-bay')).toBeInTheDocument();
     expect(screen.getByText('ZONE 1')).toBeInTheDocument();
     expect(screen.getByText('HIGH BAY RESERVE')).toBeInTheDocument();
 
-    expect(screen.getByTestId('zone-container-ZONE_2_REPACKING')).toBeInTheDocument();
+    const zone2 = screen.getByTestId('zone-container-ZONE_2_REPACKING');
+    expect(zone2).toBeInTheDocument();
+    expect(zone2).toHaveAttribute('width', '340');
     expect(screen.getByTestId('zone-2-repacking')).toBeInTheDocument();
     expect(screen.getByText('ZONE 2')).toBeInTheDocument();
     expect(screen.getByText('REPACKING STATIONS')).toBeInTheDocument();
 
-    expect(screen.getByTestId('zone-container-ZONE_3_SCP_RESERVE')).toBeInTheDocument();
+    const zone3 = screen.getByTestId('zone-container-ZONE_3_SCP_RESERVE');
+    expect(zone3).toBeInTheDocument();
+    expect(zone3).toHaveAttribute('width', '280');
     expect(screen.getByTestId('zone-3-scp-reserve')).toBeInTheDocument();
     expect(screen.getByText('ZONE 3')).toBeInTheDocument();
     expect(screen.getByText('SCP RESERVE')).toBeInTheDocument();
 
-    expect(screen.getByTestId('zone-container-ZONE_4_PICKING')).toBeInTheDocument();
+    const zone4 = screen.getByTestId('zone-container-ZONE_4_PICKING');
+    expect(zone4).toBeInTheDocument();
+    expect(zone4).toHaveAttribute('width', '340');
     expect(screen.getByTestId('zone-4-picking')).toBeInTheDocument();
     expect(screen.getByText('ZONE 4')).toBeInTheDocument();
     expect(screen.getByText('PICKING STATIONS')).toBeInTheDocument();
 
-    expect(screen.getByTestId('zone-container-ZONE_5_SHIPPING_BUFFER')).toBeInTheDocument();
+    const zone5 = screen.getByTestId('zone-container-ZONE_5_SHIPPING_BUFFER');
+    expect(zone5).toBeInTheDocument();
+    expect(zone5).toHaveAttribute('width', '260');
     expect(screen.getByTestId('zone-5-shipping-buffer')).toBeInTheDocument();
     expect(screen.getByText('ZONE 5')).toBeInTheDocument();
     expect(screen.getByText('SHIPPING BUFFER')).toBeInTheDocument();
@@ -376,7 +393,11 @@ describe('WarehouseMap Component', () => {
     render(<WarehouseMap snapshot={null} />);
 
     expect(screen.getByTestId('warehouse-map-skeleton')).toBeInTheDocument();
-    expect(screen.getByTestId('warehouse-skeleton-svg')).toBeInTheDocument();
+    const skeletonSvg = screen.getByTestId('warehouse-skeleton-svg');
+    expect(skeletonSvg).toBeInTheDocument();
+    expect(skeletonSvg).toHaveAttribute('viewBox', '0 0 2188 700');
+    expect(skeletonSvg).toHaveAttribute('width', '2188');
+    expect(skeletonSvg).toHaveAttribute('height', '700');
     expect(screen.getByText(/awaiting simulation telemetry stream/i)).toBeInTheDocument();
 
     // Active canvas and HUD are NOT rendered in skeleton state
