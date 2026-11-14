@@ -1,0 +1,318 @@
+/**
+ * Warehouse Digital Twin TypeScript Data Contracts.
+ * Authoritative types mirroring backend models from:
+ * - warehouse_sim/src/models.py
+ * - warehouse_sim/src/simulation/recorder.py
+ * - warehouse_sim/backend/schemas.py
+ * - warehouse_sim/src/services/sim_service.py
+ */
+
+// =============================================================================
+// Domain Enums & String Literals
+// =============================================================================
+
+export type LoadingAidType = 'PALLET' | 'TRAY';
+
+export type StationType = 'REPACKING' | 'PICKING';
+
+export type OperatorType = 'ROBOT' | 'WORKER';
+
+export type SimulationRunStatus =
+  | 'INITIALIZED'
+  | 'RUNNING'
+  | 'PAUSED'
+  | 'SAVED'
+  | 'COMPLETED';
+
+export type StationVisualStatus =
+  | 'IDLE'
+  | 'WAITING_FOR_LU'
+  | 'REPACKING'
+  | 'PICKING'
+  | 'BLOCKED_BY_RESERVE_CAPACITY';
+
+export type CorridorId =
+  | 'CORRIDOR_A_FORWARD'
+  | 'CORRIDOR_A_RETURN'
+  | 'CORRIDOR_B'
+  | 'CORRIDOR_C'
+  | 'CORRIDOR_D';
+
+export type CheckpointType = 'GENESIS' | 'AUTO' | 'MANUAL';
+
+export type HealthLevel = 'EMERALD' | 'AMBER' | 'CRIMSON';
+
+export type SimMode = 'LIVE' | 'REPLAY';
+
+export type EntityType = 'LU' | 'STATION' | 'ZONE' | 'RPO' | 'PIO' | 'TPO';
+
+// =============================================================================
+// Inventory & Loading Unit DTOs
+// =============================================================================
+
+export interface SKUBreakdownItem {
+  item_id: string;
+  item_number: string;
+  item_name: string;
+  abc_class: 'A' | 'B' | 'C';
+  pallet_count: number;
+  full_pallet_count: number;
+  partial_pallet_count: number;
+  total_cases: number;
+}
+
+export interface StationaryLUSummary {
+  lu_id: string;
+  lu_barcode: string;
+  loading_aid_type: LoadingAidType;
+  is_full_pallet: boolean;
+  is_homogeneous: boolean;
+  is_robot_compatible: boolean;
+  item_number: string;
+  pkv_code: string;
+  cubature_name: string;
+  quantity_cases: number;
+  quantity_layers: number;
+  current_load_volume_m3: number;
+  max_load_volume_m3: number;
+  allocated_order_number?: string | null;
+  enter_sim_time: number;
+}
+
+export interface InTransitLU {
+  lu_id: string;
+  lu_barcode: string;
+  tpo_id: string;
+  tpo_number: string;
+  related_order_number?: string | null;
+  loading_aid_type: LoadingAidType;
+  is_full_pallet: boolean;
+  is_homogeneous: boolean;
+  item_number: string;
+  pkv_code: string;
+  quantity_cases: number;
+  quantity_layers: number;
+  corridor_id: CorridorId;
+  source_zone: string;
+  target_zone: string;
+  start_sim_time: number;
+  end_sim_time: number;
+  /** Normalized transit progress from 0.0 (source) to 1.0 (destination). */
+  progress: number;
+}
+
+export interface CorridorTelemetry {
+  corridor_id: CorridorId;
+  source_zone: string;
+  target_zone: string;
+  direction: 'FORWARD' | 'RETURN' | 'UNIDIRECTIONAL';
+  loading_aid_type: LoadingAidType;
+  active_transit_count: number;
+  flow_rate_lus_per_min: number;
+  high_speed_aggregated_mode: boolean;
+  in_transit_lus: InTransitLU[];
+}
+
+export interface StationCardState {
+  station_id: string;
+  station_code: string;
+  station_type: StationType;
+  operator_type: OperatorType;
+  status: StationVisualStatus;
+  active_order_id?: string | null;
+  active_order_number?: string | null;
+  current_lu_id?: string | null;
+  current_lu_barcode?: string | null;
+  progress_completed: number;
+  progress_total: number;
+  progress_pct: number;
+  planned_start_time?: number | null;
+  latest_finish_time?: number | null;
+  staging_countdown_s?: number | null;
+}
+
+// =============================================================================
+// Zone States
+// =============================================================================
+
+export interface HighBayZoneState {
+  zone_id: 'ZONE_1_HIGH_BAY';
+  total_pallets: number;
+  full_pallets_count: number;
+  partial_pallets_count: number;
+  total_cases: number;
+  sku_breakdown: SKUBreakdownItem[];
+  sample_lus: StationaryLUSummary[];
+}
+
+export interface SCPReserveZoneState {
+  zone_id: 'ZONE_3_SCP_RESERVE';
+  current_trays: number;
+  inbound_reserved_trays: number;
+  max_trays: number;
+  utilization_pct: number;
+  hours_of_supply: number;
+  target_hours_of_supply: number;
+  health_level: HealthLevel;
+  sku_tray_counts: Record<string, number>;
+  sample_trays: StationaryLUSummary[];
+}
+
+export interface ShippingBufferZoneState {
+  zone_id: 'ZONE_5_SHIPPING_BUFFER';
+  completed_pallets_count: number;
+  total_cases_shipped: number;
+  on_time_pct: number;
+  outbound_pallets: StationaryLUSummary[];
+}
+
+// =============================================================================
+// Root Snapshot Wire Payload
+// =============================================================================
+
+export interface WarehouseSnapshotPayload {
+  profile_id: string;
+  profile_name: string;
+  state_id: string;
+  state_name: string;
+  mode: SimMode;
+  run_status: SimulationRunStatus;
+  sim_time: number;
+  sim_time_formatted: string;
+  speed_multiplier: number;
+  high_speed_aggregation_active: boolean;
+  high_bay_zone: HighBayZoneState;
+  repacking_stations: StationCardState[];
+  scp_reserve_zone: SCPReserveZoneState;
+  picking_stations: StationCardState[];
+  shipping_buffer_zone: ShippingBufferZoneState;
+  corridors: Record<CorridorId, CorridorTelemetry>;
+}
+
+// =============================================================================
+// Historical Replay & Timeline DTOs
+// =============================================================================
+
+export interface TimelinePoint {
+  sim_time: number;
+  scp_reserve_trays: number;
+  scp_reserve_utilization_pct: number;
+  hours_of_supply: number;
+}
+
+export interface TimelineEventMarker {
+  sim_time: number;
+  marker_type: 'CHECKPOINT' | 'CAPACITY_BOTTLENECK' | 'PIO_WAVE';
+  label: string;
+}
+
+export interface TimelineResponse {
+  profile_id: string;
+  state_id: string;
+  min_sim_time: number;
+  max_sim_time: number;
+  current_sim_time: number;
+  max_trays: number;
+  target_hours_of_supply: number;
+  series: TimelinePoint[];
+  markers: TimelineEventMarker[];
+}
+
+// =============================================================================
+// REST API Request & Response Schemas
+// =============================================================================
+
+export interface CheckpointSummaryDTO {
+  checkpoint_id: string;
+  active_state_id: string;
+  snapshot_state_id: string;
+  checkpoint_name: string;
+  checkpoint_type: CheckpointType;
+  sim_time: number;
+  event_seq_at_snapshot: number;
+  state_digest: string;
+  created_at: string;
+}
+
+export interface SavedStateItem {
+  state_id: string;
+  state_name: string;
+  sim_time: number;
+  status: SimulationRunStatus;
+  created_at: string;
+  updated_at: string;
+  checkpoints: CheckpointSummaryDTO[];
+}
+
+export interface ProfileWithStatesDTO {
+  profile_name: string;
+  config_yaml?: string | null;
+  saved_states: SavedStateItem[];
+}
+
+export interface LoadProfileRequest {
+  profile_name: string;
+  yaml_path?: string | null;
+  state_id?: string | null;
+  new_state_name?: string | null;
+}
+
+export interface SimulationControlRequest {
+  action:
+    | 'start'
+    | 'pause'
+    | 'resume'
+    | 'step'
+    | 'save_state'
+    | 'set_speed'
+    | 'rewind'
+    | 'restart';
+  speed?: number;
+  step_seconds?: number;
+  checkpoint_name?: string;
+  target_sim_time?: number;
+}
+
+export interface GenerateOrdersRequest {
+  count: number;
+  avg_items_needed?: number;
+  simultaneous_items_picked?: number;
+  avg_cases_per_item?: number;
+}
+
+export interface GenerateOrdersResponse {
+  generated_count: number;
+  pio_numbers: string[];
+  snapshot: WarehouseSnapshotPayload;
+}
+
+export interface EntityInspectorDetail {
+  entity_id: string;
+  entity_type: EntityType;
+  name: string;
+  status?: string | null;
+  general_info: Record<string, unknown>;
+  packaging_version?: Record<string, unknown> | null;
+  cubature?: Record<string, unknown> | null;
+  order_lineage?: Record<string, unknown> | null;
+  items?: Array<Record<string, unknown>> | null;
+  raw_data?: Record<string, unknown> | null;
+}
+
+// =============================================================================
+// WebSocket Wire Frames
+// =============================================================================
+
+export interface WSClientCommand {
+  action: 'set_speed' | 'pause' | 'resume' | 'start' | 'step' | 'scrub';
+  speed?: number;
+  step_seconds?: number;
+  sim_time?: number;
+}
+
+export interface WSErrorFrame {
+  type: 'error';
+  message: string;
+}
+
+export type WSMessageInbound = WarehouseSnapshotPayload | WSErrorFrame;
