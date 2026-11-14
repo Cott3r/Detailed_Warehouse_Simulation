@@ -1,0 +1,374 @@
+/**
+ * Unified Zustand Simulation Store.
+ *
+ * Coordinates live state streaming (~30 Hz), historical replay scrubbing,
+ * interactive entity inspections, and simulation lifecycle controls.
+ */
+
+import { create } from 'zustand';
+import { api } from '../services/api';
+import { SimWebSocketClient } from '../services/websocket';
+import type {
+  EntityInspectorDetail,
+  EntityType,
+  GenerateOrdersRequest,
+  GenerateOrdersResponse,
+  ProfileWithStatesDTO,
+  SimMode,
+  TimelineResponse,
+  WarehouseSnapshotPayload,
+} from '../types/warehouse';
+
+export interface SimState {
+  profiles: ProfileWithStatesDTO[];
+  activeProfileId: string | null;
+  activeStateId: string | null;
+  snapshot: WarehouseSnapshotPayload | null;
+  isConnected: boolean;
+  isReconnecting: boolean;
+  reconnectAttempt: number;
+  lastError: string | null;
+  mode: SimMode;
+  speedMultiplier: number;
+  selectedEntityId: string | null;
+  selectedEntityType: EntityType | null;
+  selectedEntityDetail: EntityInspectorDetail | null;
+  isLoadingEntityDetail: boolean;
+  isOrderModalOpen: boolean;
+  isSavingState: boolean;
+  replaySimTime: number | null;
+  timelineData: TimelineResponse | null;
+}
+
+export interface SimActions {
+  fetchProfiles: () => Promise<void>;
+  loadProfile: (profileName: string, stateId?: string) => Promise<void>;
+  connectWebSocket: (profileId: string, stateId?: string) => void;
+  disconnectWebSocket: () => void;
+  play: () => Promise<void>;
+  pause: () => Promise<void>;
+  step: (stepSeconds?: number) => Promise<void>;
+  setSpeed: (speed: number) => Promise<void>;
+  saveState: (checkpointName: string) => Promise<void>;
+  generateOrders: (req: GenerateOrdersRequest) => Promise<GenerateOrdersResponse>;
+  setMode: (mode: SimMode) => void;
+  scrubToTime: (simTime: number) => Promise<void>;
+  selectEntity: (entityId: string, entityType: EntityType) => Promise<void>;
+  clearSelectedEntity: () => void;
+  setOrderModalOpen: (open: boolean) => void;
+  fetchTimeline: (maxPoints?: number) => Promise<void>;
+  reset: () => void;
+  getWsClient: () => SimWebSocketClient | null;
+}
+
+export type SimStore = SimState & SimActions;
+
+const initialState: SimState = {
+  profiles: [],
+  activeProfileId: null,
+  activeStateId: null,
+  snapshot: null,
+  isConnected: false,
+  isReconnecting: false,
+  reconnectAttempt: 0,
+  lastError: null,
+  mode: 'LIVE',
+  speedMultiplier: 1.0,
+  selectedEntityId: null,
+  selectedEntityType: null,
+  selectedEntityDetail: null,
+  isLoadingEntityDetail: false,
+  isOrderModalOpen: false,
+  isSavingState: false,
+  replaySimTime: null,
+  timelineData: null,
+};
+
+let activeWsClient: SimWebSocketClient | null = null;
+
+export const useSimStore = create<SimStore>((set, get) => ({
+  ...initialState,
+
+  getWsClient: () => activeWsClient,
+
+  reset: () => {
+    if (activeWsClient) {
+      activeWsClient.disconnect();
+      activeWsClient = null;
+    }
+    set({ ...initialState });
+  },
+
+  fetchProfiles: async () => {
+    try {
+      const profiles = await api.getProfiles();
+      set({ profiles, lastError: null });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      set({ lastError: message });
+      throw err;
+    }
+  },
+
+  loadProfile: async (profileName: string, stateId?: string) => {
+    try {
+      const snapshot = await api.loadProfile({
+        profile_name: profileName,
+        state_id: stateId,
+      });
+
+      set({
+        snapshot,
+        activeProfileId: profileName,
+        activeStateId: snapshot.state_id,
+        mode: snapshot.mode,
+        speedMultiplier: snapshot.speed_multiplier,
+        lastError: null,
+      });
+
+      get().connectWebSocket(profileName, snapshot.state_id);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      set({ lastError: message });
+      throw err;
+    }
+  },
+
+  connectWebSocket: (profileId: string, stateId?: string) => {
+    if (activeWsClient) {
+      activeWsClient.disconnect();
+      activeWsClient = null;
+    }
+
+    set({
+      isConnected: false,
+      isReconnecting: false,
+      reconnectAttempt: 0,
+      lastError: null,
+    });
+
+    activeWsClient = new SimWebSocketClient(profileId, stateId, {
+      onSnapshot: (snapshot: WarehouseSnapshotPayload) => {
+        set({
+          snapshot,
+          isConnected: true,
+          isReconnecting: false,
+          reconnectAttempt: 0,
+          mode: snapshot.mode,
+          speedMultiplier: snapshot.speed_multiplier,
+        });
+      },
+      onError: (error) => {
+        set({ lastError: error.message });
+      },
+      onOpen: () => {
+        set({
+          isConnected: true,
+          isReconnecting: false,
+          reconnectAttempt: 0,
+        });
+      },
+      onClose: () => {
+        // Keep existing snapshot rendered during disconnect/reconnect
+        set({ isConnected: false });
+      },
+      onReconnecting: (attempt: number) => {
+        // Keep existing snapshot; mark reconnecting for UI warning banner
+        set({
+          isConnected: false,
+          isReconnecting: true,
+          reconnectAttempt: attempt,
+        });
+      },
+    });
+  },
+
+  disconnectWebSocket: () => {
+    if (activeWsClient) {
+      activeWsClient.disconnect();
+      activeWsClient = null;
+    }
+    set({ isConnected: false, isReconnecting: false });
+  },
+
+  play: async () => {
+    const { activeProfileId, snapshot } = get();
+    if (!activeProfileId) return;
+
+    const action = snapshot?.run_status === 'INITIALIZED' ? 'start' : 'resume';
+    if (activeWsClient?.isConnected()) {
+      activeWsClient.send({ action });
+    } else {
+      const updated = await api.controlSimulation(activeProfileId, { action });
+      set({
+        snapshot: updated,
+        speedMultiplier: updated.speed_multiplier,
+        mode: updated.mode,
+      });
+    }
+  },
+
+  pause: async () => {
+    const { activeProfileId } = get();
+    if (!activeProfileId) return;
+
+    if (activeWsClient?.isConnected()) {
+      activeWsClient.send({ action: 'pause' });
+    } else {
+      const updated = await api.controlSimulation(activeProfileId, { action: 'pause' });
+      set({
+        snapshot: updated,
+        speedMultiplier: updated.speed_multiplier,
+        mode: updated.mode,
+      });
+    }
+  },
+
+  step: async (stepSeconds?: number) => {
+    const { activeProfileId } = get();
+    if (!activeProfileId) return;
+
+    const seconds = stepSeconds ?? 10;
+    if (activeWsClient?.isConnected()) {
+      activeWsClient.send({ action: 'step', step_seconds: seconds });
+    } else {
+      const updated = await api.controlSimulation(activeProfileId, {
+        action: 'step',
+        step_seconds: seconds,
+      });
+      set({
+        snapshot: updated,
+        speedMultiplier: updated.speed_multiplier,
+        mode: updated.mode,
+      });
+    }
+  },
+
+  setSpeed: async (speed: number) => {
+    const { activeProfileId } = get();
+    if (!activeProfileId) return;
+
+    set({ speedMultiplier: speed });
+    if (activeWsClient?.isConnected()) {
+      activeWsClient.send({ action: 'set_speed', speed });
+    } else {
+      const updated = await api.controlSimulation(activeProfileId, {
+        action: 'set_speed',
+        speed,
+      });
+      set({ snapshot: updated, speedMultiplier: updated.speed_multiplier });
+    }
+  },
+
+  saveState: async (checkpointName: string) => {
+    const { activeProfileId } = get();
+    if (!activeProfileId) return;
+
+    set({ isSavingState: true, lastError: null });
+    try {
+      const updated = await api.controlSimulation(activeProfileId, {
+        action: 'save_state',
+        checkpoint_name: checkpointName,
+      });
+      set({ snapshot: updated, isSavingState: false });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      set({ isSavingState: false, lastError: message });
+      throw err;
+    }
+  },
+
+  generateOrders: async (req: GenerateOrdersRequest) => {
+    const { activeProfileId } = get();
+    if (!activeProfileId) {
+      throw new Error('Cannot generate orders: no active profile.');
+    }
+
+    try {
+      const res = await api.generateOrders(activeProfileId, req);
+      set({ snapshot: res.snapshot, lastError: null });
+      return res;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      set({ lastError: message });
+      throw err;
+    }
+  },
+
+  setMode: (mode: SimMode) => {
+    set({ mode });
+  },
+
+  scrubToTime: async (simTime: number) => {
+    const { activeProfileId } = get();
+    if (!activeProfileId) return;
+
+    set({ mode: 'REPLAY', replaySimTime: simTime });
+    if (activeWsClient?.isConnected()) {
+      activeWsClient.send({ action: 'scrub', sim_time: simTime });
+    } else {
+      const scrubSnapshot = await api.getSimulationState(activeProfileId, simTime);
+      set({ snapshot: scrubSnapshot, mode: 'REPLAY' });
+    }
+  },
+
+  selectEntity: async (entityId: string, entityType: EntityType) => {
+    const { activeProfileId, snapshot } = get();
+    set({
+      selectedEntityId: entityId,
+      selectedEntityType: entityType,
+      selectedEntityDetail: null,
+      isLoadingEntityDetail: true,
+      lastError: null,
+    });
+
+    if (!activeProfileId) {
+      set({ isLoadingEntityDetail: false });
+      return;
+    }
+
+    try {
+      const detail = await api.getEntityDetail(activeProfileId, entityId, snapshot?.sim_time);
+      if (get().selectedEntityId === entityId) {
+        set({ selectedEntityDetail: detail, isLoadingEntityDetail: false });
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (get().selectedEntityId === entityId) {
+        set({ isLoadingEntityDetail: false, lastError: message });
+      }
+    }
+  },
+
+  clearSelectedEntity: () => {
+    set({
+      selectedEntityId: null,
+      selectedEntityType: null,
+      selectedEntityDetail: null,
+      isLoadingEntityDetail: false,
+    });
+  },
+
+  setOrderModalOpen: (open: boolean) => {
+    set({ isOrderModalOpen: open });
+  },
+
+  fetchTimeline: async (maxPoints?: number) => {
+    const { activeProfileId, activeStateId } = get();
+    if (!activeProfileId) return;
+
+    try {
+      const timelineData = await api.getTimeline(
+        activeProfileId,
+        activeStateId || undefined,
+        maxPoints,
+      );
+      set({ timelineData, lastError: null });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      set({ lastError: message });
+    }
+  },
+}));
+
+export default useSimStore;
