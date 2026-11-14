@@ -128,7 +128,7 @@ def test_bootstrap_default_warehouse(db: DatabaseManager):
         event_types = {e.event_type for e in events}
         assert "PIO_WAVE_ARRIVAL" in event_types
         assert "SCHEDULER_TICK" in event_types
-        assert "AUTO_SAVE_CHECKPOINT" in event_types
+        assert "AUTO_SAVE_CHECKPOINT" not in event_types
 
         # Verify event sequence ordering
         seq_ids = [e.sequence_id for e in events]
@@ -246,3 +246,25 @@ def test_bootstrap_high_throughput_warehouse(db: DatabaseManager):
         chk = uow.states.get_checkpoint(state.genesis_checkpoint_id)
         assert chk is not None
         assert chk.checkpoint_type == CheckpointType.GENESIS
+
+
+def test_bootstrap_auto_checkpoints_when_enabled(db: DatabaseManager):
+    """Verify that setting enable_auto_checkpoints=True schedules AUTO_SAVE_CHECKPOINT at bootstrap."""
+    config = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    config.clock.enable_auto_checkpoints = True
+
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default_warehouse",
+            state_name="auto_chk_active",
+            config=config,
+            master_seed=42,
+        )
+
+        events = uow.states.get_events(state.id)
+        event_types = {e.event_type for e in events}
+        assert "AUTO_SAVE_CHECKPOINT" in event_types
+        assert "PIO_WAVE_ARRIVAL" in event_types
+        assert "SCHEDULER_TICK" in event_types
+
