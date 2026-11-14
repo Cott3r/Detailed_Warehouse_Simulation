@@ -112,7 +112,7 @@ export const ControlHeader: React.FC = () => {
             <Boxes className="w-5 h-5 text-sky-400" />
             <div className="flex flex-col">
               <span className="font-bold text-xs tracking-wider text-slate-100 uppercase">
-                Warehouse Digital Twin
+                WAREHOUSE DIGITAL TWIN
               </span>
               <span className="text-[10px] text-slate-400 font-mono leading-none">
                 {snapshot?.profile_name || activeProfileId || 'SCP Engine'}
