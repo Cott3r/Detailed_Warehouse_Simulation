@@ -1,49 +1,49 @@
 # Technology Stack
 
-> Refreshed on 2026-11-13 after Milestone `v1.0` completion
+> Refreshed on 2026-11-14 after Milestone `v2.0` completion
 
 ## Runtime
 
-### Implemented (`warehouse_sim/` v1.0)
-| Technology | Version | Purpose |
-|------------|---------|---------|
-| Python | `3.13.18` | `warehouse_sim/.venv` runtime for simulation core, ORM, service facade, CLI, and tests |
-| SQLite | Embedded (stdlib `sqlite3` / SQLAlchemy) | Multi-state persistence (`WAL` mode, `PRAGMA foreign_keys=ON`, `busy_timeout=5000`) at `warehouse_sim/data/warehouse_sim.db` |
-| Bash / PowerShell | Host shell | GSD validation & search scripts (`scripts/*.sh`, `scripts/*.ps1`) |
+| Technology | Version / Location | Purpose |
+|------------|--------------------|---------|
+| Python | `3.13.18` (`warehouse_sim/.venv`) | Simulation core, ORM, FastAPI backend, CLI, and `pytest` suite |
+| SQLite | Embedded (`WAL` mode, `PRAGMA foreign_keys=ON`) | Multi-state persistence & interval replay logs (`warehouse_sim/src/data/warehouse_sim.db`) |
+| FastAPI / Uvicorn | `warehouse_sim/requirements.txt` | REST API and 20–30 Hz throttled WebSocket server (`warehouse_sim/backend/`) |
+| Node.js / Vite / React 18+ / TypeScript | `warehouse_sim/frontend/package.json` | Digital Twin SPA (`warehouse_sim/frontend/`) |
 
-### Deferred to v2.0
-| Technology | Version | Purpose |
-|------------|---------|---------|
-| FastAPI / Uvicorn | Unpinned | REST & throttled WebSocket server (`warehouse_sim/backend/`, `Documentation/06`) |
-| Node.js / Vite / React 18+ / TypeScript | Unpinned | Digital Twin SPA (`warehouse_sim/frontend/`, `Documentation/07`) |
+## Key Dependencies
 
-## Dependencies (`warehouse_sim/requirements.txt`)
+### Backend (`warehouse_sim/requirements.txt`)
+- `sqlmodel` (`>=0.0.16`), `sqlalchemy` (`>=2.0.25`) — State-partitioned ORM and `UnitOfWork`
+- `pydantic` (`>=2.6.0`), `pyyaml` (`>=6.0.1`) — Config validation and REST/WS schemas
+- `numpy` (`>=2.1.0`) — Deterministic `PCG64` PRNG and statistical PIO generation
+- `fastapi`, `uvicorn[standard]`, `websockets`, `httpx` — Web API, WS broadcaster, and `TestClient`
+- `rich` (`>=13.7.0`), `pytest` (`>=8.0.0`) — CLI output and automated testing
 
-| Package | Constraint | Purpose |
-|---------|------------|---------|
-| `sqlmodel` | `>=0.0.16` | SQLModel ORM models partitioned by `state_id` |
-| `sqlalchemy` | `>=2.0.25` | SQLAlchemy 2.0 engine, `BEGIN IMMEDIATE` transactions, and `UnitOfWork` |
-| `pydantic` | `>=2.6.0` | YAML config validation (`config_schema.py`) and service DTOs (`sim_service.py`) |
-| `pyyaml` | `>=6.0.1` | Parsing `warehouse_sim/config/*.yaml` warehouse profiles |
-| `numpy` | `>=2.1.0` | Deterministic `PCG64` PRNG and statistical order distributions |
-| `rich` | `>=13.7.0` | CLI telemetry summary tables and `--demo-multi-state` output |
-| `pytest` | `>=8.0.0` | Automated unit, integration, concurrency, CLI, and E2E determinism suite (`128` tests across `12` modules) |
+### Frontend (`warehouse_sim/frontend/package.json`)
+- `react` (`^18.x`), `typescript`, `vite` — SPA runtime & build (`tsc && vite build`)
+- `tailwindcss` — Industrial dark-mode HMI styling
+- `zustand` — `useSimStore` state & WebSocket management
+- `lucide-react` — Equipment, operator, and control iconography
+- `vitest`, `@testing-library/react`, `jsdom` — Frontend unit & component tests (`12` files / `97` tests)
 
 ## Repository Structure Inventory
 
 | Area | Contents | Purpose |
 |------|----------|---------|
-| `warehouse_sim/src/` | `config_schema.py`, `database.py`, `models.py`, `generators/`, `simulation/`, `services/` | Core simulation engine, persistence, PIO generator, and service facade |
+| `warehouse_sim/src/` | `config_schema.py`, `database.py`, `models.py`, `generators/`, `simulation/`, `services/` | Core simulation engine, `MovementRecorder`, persistence, and service facade |
+| `warehouse_sim/backend/` | `main.py`, `routes.py`, `runtime.py`, `schemas.py`, `websocket.py` | FastAPI REST + WebSocket server |
+| `warehouse_sim/frontend/` | `src/types/`, `src/services/`, `src/store/`, `src/components/`, `src/__tests__/` | React 18+ TypeScript Digital Twin SPA |
 | `warehouse_sim/config/` | `default_warehouse.yaml`, `high_throughput_warehouse.yaml` | Validated warehouse profile definitions |
-| `warehouse_sim/tests/` | 12 `test_*.py` modules (`128` tests) | Unit, integration, CLI, concurrency, and E2E determinism tests (~15 min full run) |
-| `warehouse_sim/main.py` | CLI entrypoint | Single-run simulation runner and `--demo-multi-state` verifier |
-| `Documentation/` | 8 specification files (`README.md`, `01`–`07`) | Technical specifications for v1.0 (`01`–`05`) and v2.0 (`06`–`07`) |
-| `.gsd/` | `SPEC.md`, `ROADMAP.md`, `STATE.md`, `milestones/v1.0/` | GSD specs, refreshed architecture/stack, and archived v1.0 milestone artifacts |
+| `warehouse_sim/tests/` | Python `pytest` suite | Unit, integration, rewind determinism, and full-stack E2E tests |
+| `AGENTS.md` | Workspace agent rules | Forbids polling long-running background test tasks |
+| `.gsd/` | `SPEC.md`, `ROADMAP.md`, `STATE.md`, `milestones/v1.0/`, `milestones/v2.0/` | GSD specs, refreshed architecture/stack, and archived milestone artifacts |
 
 ## Operational Notes
-- **Repository:** Local git repository (`master`, tag `v1.0`); no `git remote -v` configured.
-- **Test Execution:** Run full regression suite with `warehouse_sim/.venv/bin/pytest` (~15 minutes runtime; allow completion without premature timeout).
+- **Test Execution:**
+  - Frontend: `npm --prefix warehouse_sim/frontend test` & `npm --prefix warehouse_sim/frontend run build`
+  - Backend (full): `warehouse_sim/.venv/bin/pytest` takes **>15 minutes**; run in background and wait for completion notification without polling (see `AGENTS.md`).
 
 ---
 
-*Last updated: 2026-11-13 (Milestone v1.0)*
+*Last updated: 2026-11-14 (Milestone v2.0)*
