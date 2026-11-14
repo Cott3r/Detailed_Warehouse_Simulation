@@ -82,6 +82,7 @@ def test_checkpoint_creation_and_restoration(test_db, small_config):
 
 def test_auto_save_retention_pruning(test_db, small_config):
     """Auto checkpoint retention limit prunes oldest AUTO checkpoints while preserving GENESIS and MANUAL."""
+    small_config.clock.enable_auto_checkpoints = True
     small_config.clock.checkpoint_interval_sim_s = 20.0
     small_config.clock.max_retained_auto_checkpoints = 3
 
