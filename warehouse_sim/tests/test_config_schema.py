@@ -209,6 +209,8 @@ def test_reference_profiles_default_warehouse():
     assert cfg.stations.repacking_robot.count == 2
     assert cfg.stations.repacking_worker.count == 1
     assert cfg.stations.picking_robot.count == 2
+    assert cfg.corridor_b_paths == 3
+    assert cfg.corridor_c_paths == 2
     assert len(cfg.items) == 8
     # Verify initial reserve sum <= max trays
     assert sum(item.initial_picking_reserve_cases for item in cfg.items) <= cfg.storage.picking_reserve_max_trays
@@ -222,7 +224,37 @@ def test_reference_profiles_high_throughput_warehouse():
     assert cfg.stations.repacking_robot.count == 8
     assert cfg.stations.repacking_worker.count == 3
     assert cfg.stations.picking_robot.count == 10
+    assert cfg.corridor_b_paths == 11
+    assert cfg.corridor_c_paths == 10
     assert len(cfg.items) == 18
     # Verify initial reserve sum <= max trays
     assert sum(item.initial_picking_reserve_cases for item in cfg.items) <= cfg.storage.picking_reserve_max_trays
+
+
+def test_corridor_c_paths_default_fallback():
+    cfg_dict = make_valid_config_dict()
+    assert "corridor_c_paths" not in cfg_dict["transport"]
+    cfg = WarehouseConfig.model_validate(cfg_dict)
+    assert cfg.transport.corridor_c_paths == cfg.stations.picking_robot.count
+    assert cfg.corridor_c_paths == cfg.stations.picking_robot.count
+    assert cfg.corridor_b_paths == cfg.stations.repacking_robot.count + cfg.stations.repacking_worker.count
+
+
+def test_corridor_c_paths_explicit_override():
+    cfg_dict = make_valid_config_dict()
+    cfg_dict["transport"]["corridor_c_paths"] = 4
+    cfg = WarehouseConfig.model_validate(cfg_dict)
+    assert cfg.transport.corridor_c_paths == 4
+    assert cfg.corridor_c_paths == 4
+
+
+def test_corridor_c_paths_invalid_raises():
+    cfg_dict = make_valid_config_dict()
+    cfg_dict["transport"]["corridor_c_paths"] = 0
+    with pytest.raises(ValidationError):
+        WarehouseConfig.model_validate(cfg_dict)
+
+    cfg_dict["transport"]["corridor_c_paths"] = -1
+    with pytest.raises(ValidationError):
+        WarehouseConfig.model_validate(cfg_dict)
 

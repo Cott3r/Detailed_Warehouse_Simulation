@@ -35,6 +35,7 @@ transport:
   repacking_to_picking_reserve_s: 30.0
   picking_reserve_to_picking_s: 20.0
   picking_to_shipping_buffer_s: 45.0
+  corridor_c_paths: 2
 
 loading_aids:
   - code: PALLET-EURO

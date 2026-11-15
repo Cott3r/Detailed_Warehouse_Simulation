@@ -62,6 +62,10 @@ class StationsConfig(BaseModel):
     picking_robot: PickingStationGroupConfig
     global_robot_compatibility_rate: float = Field(default=0.85, ge=0.0, le=1.0)
 
+    @property
+    def total_repacking_stations(self) -> int:
+        return self.repacking_robot.count + self.repacking_worker.count
+
 
 class TransportDurationsConfig(BaseModel):
     high_bay_to_repacking_s: float = Field(..., gt=0.0)
@@ -69,6 +73,11 @@ class TransportDurationsConfig(BaseModel):
     repacking_to_picking_reserve_s: float = Field(..., gt=0.0)
     picking_reserve_to_picking_s: float = Field(..., gt=0.0)
     picking_to_shipping_buffer_s: float = Field(..., gt=0.0)
+    corridor_c_paths: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Number of parallel movement paths for Corridor C (Picking Reserve -> Picking). Defaults to picking_robot.count.",
+    )
 
 
 class LoadingAidConfig(BaseModel):
@@ -222,7 +231,7 @@ class WarehouseConfig(BaseModel):
                         )
 
         # 5. Station fleet viability
-        total_repacking = self.stations.repacking_robot.count + self.stations.repacking_worker.count
+        total_repacking = self.stations.total_repacking_stations
         if total_repacking < 1:
             raise ConfigValidationError("At least one repacking station (robot or worker) must be configured")
 
@@ -239,7 +248,19 @@ class WarehouseConfig(BaseModel):
                             f"PKV '{pkv.version_code}' has robot_depalletizable == False"
                         )
 
+        # 6. Default corridor_c_paths to picking_robot.count if omitted
+        if self.transport.corridor_c_paths is None:
+            self.transport.corridor_c_paths = self.stations.picking_robot.count
+
         return self
+
+    @property
+    def corridor_b_paths(self) -> int:
+        return self.stations.total_repacking_stations
+
+    @property
+    def corridor_c_paths(self) -> int:
+        return self.transport.corridor_c_paths or self.stations.picking_robot.count
 
 
 def load_warehouse_config(yaml_path: str | Path) -> WarehouseConfig:
