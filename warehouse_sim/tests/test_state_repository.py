@@ -434,3 +434,50 @@ def test_clone_state_isolation(db: DatabaseManager):
         refetched_s2 = uow.states.get_by_id(s2.id)
         assert refetched_s2 is not None
         assert refetched_s2.sim_time == 10.0
+
+
+def test_transport_order_lane_index_clone_restore_and_digest(db: DatabaseManager):
+    """Verifies that lane_index on TransportOrder persists, clones, restores, and alters digest."""
+    with db.unit_of_work() as uow:
+        profile = SimulationProfile(profile_name="prof_lane", config_yaml="", config_hash="h1")
+        uow.profiles.save(profile)
+        state = SimulationState(profile_id=profile.id, state_name="state_lane")
+        uow.states.save(state)
+
+        tpo = TransportOrder(
+            state_id=state.id,
+            tpo_number="TPO-LANE-001",
+            source_zone="PICKING_RESERVE",
+            target_zone="PICKING-01",
+            transit_duration_s=20.0,
+            status=OrderStatus.IN_PROGRESS,
+            lane_index=1,
+        )
+        uow.orders.save_transport_order(tpo)
+
+        digest_lane_1 = uow.states.compute_state_digest(state.id)
+
+        # Checkpoint clone preserves lane_index and digest
+        cp = uow.states.create_checkpoint(state.id, "cp_lane", CheckpointType.AUTO)
+        assert cp.state_digest == digest_lane_1
+
+        # Check cloned snapshot state
+        cloned_tpos = uow.orders.get_transport_orders(cp.snapshot_state_id)
+        assert len(cloned_tpos) == 1
+        assert cloned_tpos[0].lane_index == 1
+        snapshot_digest = uow.states.compute_state_digest(cp.snapshot_state_id)
+        assert snapshot_digest == digest_lane_1
+
+        # Mutate lane_index in active state
+        tpo.lane_index = 2
+        uow.orders.save_transport_order(tpo)
+        digest_lane_2 = uow.states.compute_state_digest(state.id)
+        assert digest_lane_2 != digest_lane_1
+
+        # Restore checkpoint and verify lane_index reverted to 1 and digest restored
+        uow.states.restore_checkpoint_into_active(state.id, cp.id)
+        restored_tpos = uow.orders.get_transport_orders(state.id)
+        assert len(restored_tpos) == 1
+        assert restored_tpos[0].lane_index == 1
+        restored_digest = uow.states.compute_state_digest(state.id)
+        assert restored_digest == digest_lane_1

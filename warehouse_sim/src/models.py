@@ -431,6 +431,12 @@ class TransportOrder(SQLModel, table=True):
     release_time: float = Field(default=0.0, ge=0.0)
     start_time: Optional[float] = Field(default=None)
     arrival_time: Optional[float] = Field(default=None)
+    lane_index: Optional[int] = Field(
+        default=None,
+        ge=0,
+        nullable=True,
+        description="Assigned parallel lane index in corridor (0-indexed). None when queued.",
+    )
 
 
 class MovementLog(SQLModel, table=True):
@@ -463,6 +469,12 @@ class MovementLog(SQLModel, table=True):
     exit_sim_time: Optional[float] = Field(default=None)
     order_id: Optional[UUID] = Field(default=None)
     order_number: Optional[str] = Field(default=None)
+    lane_index: Optional[int] = Field(
+        default=None,
+        ge=0,
+        nullable=True,
+        description="Assigned parallel lane index in corridor (0-indexed).",
+    )
 
 
 class TelemetrySample(SQLModel, table=True):

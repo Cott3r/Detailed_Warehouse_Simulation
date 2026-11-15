@@ -89,6 +89,14 @@ class DatabaseManager:
 
         SQLModel.metadata.create_all(self.engine)
 
+        if self.db_url.startswith("sqlite"):
+            with self.engine.begin() as conn:
+                for table in ("transportorder", "movementlog"):
+                    result = conn.exec_driver_sql(f"PRAGMA table_info({table})")
+                    columns = [row[1] for row in result.fetchall()]
+                    if columns and "lane_index" not in columns:
+                        conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN lane_index INTEGER")
+
     def get_session(self) -> Session:
         """Returns a new SQLModel Session."""
         return Session(self.engine, expire_on_commit=False)
@@ -462,6 +470,7 @@ class StateRepository:
                 release_time=tpo.release_time,
                 start_time=tpo.start_time,
                 arrival_time=tpo.arrival_time,
+                lane_index=tpo.lane_index,
             ))
 
         for ev in events:
@@ -920,6 +929,7 @@ class StateRepository:
                 "release_time": round(tpo.release_time, 6),
                 "start_time": round(tpo.start_time, 6) if tpo.start_time is not None else None,
                 "arrival_time": round(tpo.arrival_time, 6) if tpo.arrival_time is not None else None,
+                "lane_index": tpo.lane_index,
             })
         tpo_list.sort(key=lambda x: x["tpo_number"])
 

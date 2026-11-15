@@ -294,3 +294,116 @@ def test_compute_state_digest_invariance(tmp_path: Path):
         assert digest_before == digest_after, (
             "compute_state_digest must remain strictly invariant to MovementLog and TelemetrySample"
         )
+
+
+def test_movement_log_lane_index(tmp_path: Path):
+    """Verify lane_index can be persisted and retrieved on MovementLog."""
+    db_file = tmp_path / "lane_test.db"
+    db = DatabaseManager(f"sqlite:///{db_file}")
+    db.create_db_and_tables()
+
+    with db.unit_of_work() as uow:
+        profile = SimulationProfile(
+            profile_name="test_prof",
+            config_yaml="{}",
+            config_hash="hash1",
+        )
+        uow.profiles.save(profile)
+
+        state = SimulationState(
+            profile_id=profile.id,
+            state_name="test_state",
+        )
+        uow.states.save(state)
+
+        movement = MovementLog(
+            profile_id=profile.id,
+            state_id=state.id,
+            lu_id=uuid4(),
+            lu_barcode="LU-LANE-1",
+            loading_aid_type=LoadingAidType.TRAY,
+            item_number="ITEM-1",
+            pkv_code="PKV-1",
+            quantity_cases=1,
+            quantity_layers=0.1,
+            is_full_pallet=False,
+            is_homogeneous=True,
+            is_robot_compatible=True,
+            state_type=LUStateType.IN_TRANSIT,
+            location_or_source="CORRIDOR_B",
+            corridor_id=CorridorId.CORRIDOR_B,
+            enter_sim_time=10.0,
+            exit_sim_time=20.0,
+            lane_index=2,
+        )
+        uow.replay.add_movement_log(movement)
+
+    with db.unit_of_work() as uow:
+        logs = uow.replay.get_movement_logs(state.id, start_time=15.0, end_time=15.0)
+        assert len(logs) == 1
+        assert logs[0].lane_index == 2
+
+
+def test_database_migration_lane_index(tmp_path: Path):
+    """Verify create_db_and_tables auto-migrates existing SQLite tables missing lane_index."""
+    import sqlite3
+    db_file = tmp_path / "legacy.db"
+    # Create legacy tables manually without lane_index
+    conn = sqlite3.connect(db_file)
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE transportorder (
+            id TEXT PRIMARY KEY,
+            state_id TEXT,
+            tpo_number TEXT,
+            lu_id TEXT,
+            related_rpo_id TEXT,
+            related_pio_id TEXT,
+            source_zone TEXT,
+            target_zone TEXT,
+            priority INTEGER,
+            transit_duration_s REAL,
+            status TEXT,
+            release_time REAL,
+            start_time REAL,
+            arrival_time REAL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE movementlog (
+            id TEXT PRIMARY KEY,
+            profile_id TEXT,
+            state_id TEXT,
+            lu_id TEXT,
+            lu_barcode TEXT,
+            loading_aid_type TEXT,
+            item_id TEXT,
+            item_number TEXT,
+            pkv_code TEXT,
+            quantity_cases INTEGER,
+            quantity_layers REAL,
+            is_full_pallet INTEGER,
+            is_homogeneous INTEGER,
+            is_robot_compatible INTEGER,
+            state_type TEXT,
+            location_or_source TEXT,
+            target_location TEXT,
+            corridor_id TEXT,
+            enter_sim_time REAL,
+            exit_sim_time REAL,
+            order_id TEXT,
+            order_number TEXT
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+    # Now run DatabaseManager.create_db_and_tables on this file
+    db = DatabaseManager(f"sqlite:///{db_file}")
+    db.create_db_and_tables()
+
+    inspector = inspect(db.engine)
+    tpo_cols = {col["name"] for col in inspector.get_columns("transportorder")}
+    mov_cols = {col["name"] for col in inspector.get_columns("movementlog")}
+    assert "lane_index" in tpo_cols
+    assert "lane_index" in mov_cols
