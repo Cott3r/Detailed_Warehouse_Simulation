@@ -97,6 +97,21 @@ class InTransitLU(BaseModel):
     lane_index: Optional[int] = Field(default=None, description="Corridor lane index (0-indexed)")
 
 
+class QueuedLU(BaseModel):
+    """Loading unit queued and waiting for corridor transport."""
+
+    tpo_id: UUID
+    tpo_number: str
+    related_order_number: Optional[str] = None
+    loading_aid_type: Literal["PALLET", "TRAY"]
+    item_number: str
+    quantity_cases: int
+    source_zone: str
+    target_zone: str
+    priority: int
+    release_time: float
+
+
 class CorridorTelemetry(BaseModel):
     """Telemetry and active loading units for one corridor lane."""
 
@@ -109,6 +124,20 @@ class CorridorTelemetry(BaseModel):
     flow_rate_lus_per_min: float
     high_speed_aggregated_mode: bool
     in_transit_lus: List[InTransitLU]
+    lane_count: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Number of parallel lanes (n for Corridor B, m for Corridor C, None for unconstrained)",
+    )
+    queued_count: int = Field(
+        default=0,
+        ge=0,
+        description="Total number of LUs currently queued waiting for transport",
+    )
+    queued_lus: List[QueuedLU] = Field(
+        default_factory=list,
+        description="Capped list of queued LUs waiting for a free lane",
+    )
 
 
 class StationCardState(BaseModel):
@@ -1159,6 +1188,68 @@ class MovementRecorder:
             ),
         ]
 
+        # Derive corridor lane counts from profile config
+        corridor_b_lanes: Optional[int] = None
+        corridor_c_lanes: Optional[int] = None
+        if profile and profile.config_yaml:
+            try:
+                cfg_dict = yaml.safe_load(profile.config_yaml) or {}
+                stations_cfg = cfg_dict.get("stations", {})
+                r_robot = stations_cfg.get("repacking_robot", {}).get("count", 0)
+                r_worker = stations_cfg.get("repacking_worker", {}).get("count", 0)
+                if r_robot + r_worker > 0:
+                    corridor_b_lanes = r_robot + r_worker
+
+                transport_cfg = cfg_dict.get("transport", {})
+                c_paths = transport_cfg.get("corridor_c_paths")
+                if c_paths is not None:
+                    corridor_c_lanes = int(c_paths)
+                else:
+                    p_robot = stations_cfg.get("picking_robot", {}).get("count", 0)
+                    if p_robot > 0:
+                        corridor_c_lanes = p_robot
+            except Exception:
+                pass
+
+        if corridor_b_lanes is None:
+            repack_count = sum(1 for s in stations if s.station_type == StationType.REPACKING)
+            corridor_b_lanes = repack_count if repack_count > 0 else None
+        if corridor_c_lanes is None:
+            picking_count = sum(1 for s in stations if s.station_type == StationType.PICKING)
+            corridor_c_lanes = picking_count if picking_count > 0 else None
+
+        # Build fast order maps and single-pass queued TPO categorization
+        pio_map = {p.id: p.pio_number for p in uow.orders.get_picking_orders(state_id)}
+        rpo_map = {r.id: r.rpo_number for r in uow.orders.get_repacking_orders(state_id)}
+        all_tpos = list(uow.orders.get_transport_orders(state_id))
+        tpo_map = {t.id: t for t in all_tpos}
+
+        queued_by_corridor: Dict[CorridorId, List[TransportOrder]] = {
+            cid_item: [] for cid_item, _, _, _, _ in corridor_definitions
+        }
+        is_live_queue = (mode == "LIVE" or T >= state.sim_time)
+        for tpo in all_tpos:
+            try:
+                tpo_cid = self.resolve_corridor_id(tpo.source_zone, tpo.target_zone)
+            except Exception:
+                continue
+
+            if tpo_cid not in queued_by_corridor:
+                continue
+
+            if is_live_queue:
+                if tpo.status == OrderStatus.WAITING_FOR_TRANSPORT:
+                    queued_by_corridor[tpo_cid].append(tpo)
+            else:
+                rel_time = tpo.release_time if tpo.release_time is not None else 0.0
+                st_time = tpo.start_time
+                if (
+                    rel_time <= T
+                    and (st_time is None or st_time > T)
+                    and tpo.status != OrderStatus.CANCELLED
+                ):
+                    queued_by_corridor[tpo_cid].append(tpo)
+
         high_speed_aggregation = (mode == "LIVE" and state.speed_multiplier >= 1000.0)
         t_flow_start = max(0.0, T - 60.0)
         corridors_map: Dict[CorridorId, CorridorTelemetry] = {}
@@ -1185,16 +1276,20 @@ class MovementRecorder:
             in_transit_list: List[InTransitLU] = []
             for ml in c_logs:
                 st_time = ml.enter_sim_time
+                tpo = tpo_map.get(ml.order_id) if ml.order_id else None
                 if ml.exit_sim_time is not None:
                     en_time = ml.exit_sim_time
-                elif ml.order_id:
-                    tpo = uow.session.get(TransportOrder, ml.order_id)
-                    en_time = tpo.arrival_time if (tpo and tpo.arrival_time) else st_time + 10.0
+                elif tpo and tpo.arrival_time:
+                    en_time = tpo.arrival_time
                 else:
                     en_time = st_time + 10.0
 
                 dur = max(1e-6, en_time - st_time)
                 progress = min(1.0, max(0.0, (T - st_time) / dur))
+
+                related_order_no: Optional[str] = None
+                if tpo:
+                    related_order_no = pio_map.get(tpo.related_pio_id) or rpo_map.get(tpo.related_rpo_id)
 
                 in_transit_list.append(
                     InTransitLU(
@@ -1202,7 +1297,7 @@ class MovementRecorder:
                         lu_barcode=ml.lu_barcode,
                         tpo_id=ml.order_id or ml.id,
                         tpo_number=ml.order_number or f"TPO-{str(ml.id)[:8]}",
-                        related_order_number=None,
+                        related_order_number=related_order_no,
                         loading_aid_type="PALLET" if ml.loading_aid_type == LoadingAidType.PALLET else "TRAY",
                         is_full_pallet=ml.is_full_pallet,
                         is_homogeneous=ml.is_homogeneous,
@@ -1224,6 +1319,53 @@ class MovementRecorder:
             if high_speed_aggregation and len(in_transit_list) > 50:
                 in_transit_list = in_transit_list[:50]
 
+            # Corridor lane count and queued LUs
+            if cid == CorridorId.CORRIDOR_B:
+                c_lane_count = corridor_b_lanes
+            elif cid == CorridorId.CORRIDOR_C:
+                c_lane_count = corridor_c_lanes
+            else:
+                c_lane_count = None
+
+            matching_queued = queued_by_corridor.get(cid, [])
+            matching_queued.sort(
+                key=lambda t: (
+                    t.release_time if t.release_time is not None else 0.0,
+                    t.priority if t.priority is not None else 0,
+                    t.tpo_number or "",
+                )
+            )
+            q_count = len(matching_queued)
+            q_lus: List[QueuedLU] = []
+            if not high_speed_aggregation:
+                for q_tpo in matching_queued[:20]:
+                    lu_obj = uow.session.get(LoadingUnit, q_tpo.lu_id) if q_tpo.lu_id else None
+                    if lu_obj:
+                        attrs = self._extract_lu_attributes(uow, lu_obj)
+                        q_aid_type = "PALLET" if str(attrs["aid_type"]).endswith("PALLET") else "TRAY"
+                        q_item_num = attrs["item_number"]
+                        q_qty_cases = attrs["quantity_cases"]
+                    else:
+                        q_aid_type = "PALLET" if aid_t == "PALLET" else "TRAY"
+                        q_item_num = "UNKNOWN"
+                        q_qty_cases = 0
+
+                    q_rel_order = pio_map.get(q_tpo.related_pio_id) or rpo_map.get(q_tpo.related_rpo_id)
+                    q_lus.append(
+                        QueuedLU(
+                            tpo_id=q_tpo.id,
+                            tpo_number=q_tpo.tpo_number,
+                            related_order_number=q_rel_order,
+                            loading_aid_type=q_aid_type,
+                            item_number=q_item_num,
+                            quantity_cases=q_qty_cases,
+                            source_zone=q_tpo.source_zone,
+                            target_zone=q_tpo.target_zone,
+                            priority=q_tpo.priority,
+                            release_time=q_tpo.release_time if q_tpo.release_time is not None else 0.0,
+                        )
+                    )
+
             corridors_map[cid] = CorridorTelemetry(
                 corridor_id=cid,
                 source_zone=src_z,
@@ -1234,6 +1376,9 @@ class MovementRecorder:
                 flow_rate_lus_per_min=flow_count,
                 high_speed_aggregated_mode=high_speed_aggregation,
                 in_transit_lus=in_transit_list,
+                lane_count=c_lane_count,
+                queued_count=q_count,
+                queued_lus=q_lus,
             )
 
         return WarehouseSnapshotPayload(
@@ -1336,3 +1481,21 @@ class MovementRecorder:
             series=series,
             markers=markers,
         )
+
+
+__all__ = [
+    "CorridorTelemetry",
+    "HighBayZoneState",
+    "InTransitLU",
+    "MovementRecorder",
+    "QueuedLU",
+    "SCPReserveZoneState",
+    "SKUBreakdownItem",
+    "ShippingBufferZoneState",
+    "StationCardState",
+    "StationaryLUSummary",
+    "TimelineEventMarker",
+    "TimelinePoint",
+    "TimelineResponse",
+    "WarehouseSnapshotPayload",
+]
