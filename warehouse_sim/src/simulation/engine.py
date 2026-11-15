@@ -144,6 +144,145 @@ class SCPEngine:
         uow.session.flush()
 
     # =========================================================================
+    # Parallel Lane Allocation & Dispatch Helpers
+    # =========================================================================
+
+    def _get_corridor_capacity(self, corridor_id: CorridorId) -> int:
+        """Returns maximum parallel lanes for a given corridor."""
+        if corridor_id == CorridorId.CORRIDOR_B:
+            return getattr(self.config, "corridor_b_paths", 2)
+        elif corridor_id == CorridorId.CORRIDOR_C:
+            return getattr(self.config, "corridor_c_paths", 2)
+        return 1_000_000
+
+    def _resolve_tpo_corridor_id(self, tpo: TransportOrder) -> Optional[CorridorId]:
+        """Maps a transport order's source and target zone to a CorridorId."""
+        try:
+            return self.recorder.resolve_corridor_id(tpo.source_zone, tpo.target_zone)
+        except Exception:
+            return None
+
+    def _get_occupied_lanes(self, uow: UnitOfWork, corridor_id: CorridorId) -> set[int]:
+        """Returns set of occupied lane indices for active IN_PROGRESS orders in corridor."""
+        active_tpos = uow.orders.get_transport_orders(
+            self.state_id, status=OrderStatus.IN_PROGRESS
+        )
+        return {
+            t.lane_index
+            for t in active_tpos
+            if t.lane_index is not None and self._resolve_tpo_corridor_id(t) == corridor_id
+        }
+
+    def _dispatch_or_queue_corridor_tpo(
+        self,
+        uow: UnitOfWork,
+        state: SimulationState,
+        tpo: TransportOrder,
+        lu: Optional[LoadingUnit],
+        corridor_id: CorridorId,
+        sim_time: float,
+    ) -> bool:
+        """Assigns parallel lane and dispatches TPO if capacity allows, otherwise queues order."""
+        if corridor_id in (CorridorId.CORRIDOR_B, CorridorId.CORRIDOR_C):
+            capacity = self._get_corridor_capacity(corridor_id)
+            occupied = self._get_occupied_lanes(uow, corridor_id)
+            free_lanes = [i for i in range(capacity) if i not in occupied]
+
+            if free_lanes:
+                tpo.lane_index = min(free_lanes)
+                tpo.status = OrderStatus.IN_PROGRESS
+                tpo.start_time = sim_time
+                tpo.arrival_time = round(sim_time + tpo.transit_duration_s, 6)
+                uow.orders.save_transport_order(tpo)
+
+                if lu:
+                    lu.current_area_type = None
+                    lu.current_station_id = None
+                    lu.in_transit_tpo_id = tpo.id
+                    uow.inventory.save_loading_unit(lu)
+
+                    try:
+                        self.recorder.record_lu_transit_start(
+                            uow,
+                            lu,
+                            tpo,
+                            corridor_id,
+                            sim_time,
+                            tpo.arrival_time,
+                            lane_index=tpo.lane_index,
+                        )
+                    except TypeError:
+                        self.recorder.record_lu_transit_start(
+                            uow, lu, tpo, corridor_id, sim_time, tpo.arrival_time
+                        )
+
+                seq = uow.states.next_event_sequence_id(state)
+                self.schedule_event(
+                    SimEvent(
+                        sim_time=tpo.arrival_time,
+                        priority=20,
+                        sequence_id=seq,
+                        event_type=EventType.TPO_ARRIVAL,
+                        entity_id=tpo.id,
+                    )
+                )
+                return True
+            else:
+                tpo.status = OrderStatus.WAITING_FOR_TRANSPORT
+                tpo.lane_index = None
+                tpo.start_time = None
+                tpo.arrival_time = None
+                uow.orders.save_transport_order(tpo)
+
+                if lu:
+                    lu.in_transit_tpo_id = tpo.id
+                    if corridor_id == CorridorId.CORRIDOR_C:
+                        lu.current_area_type = StorageAreaType.PICKING_RESERVE
+                        lu.current_station_id = None
+                    elif corridor_id == CorridorId.CORRIDOR_B:
+                        if lu.current_station_id is None and tpo.source_zone:
+                            st = uow.stations.get_station_by_code(self.state_id, tpo.source_zone)
+                            if st:
+                                lu.current_station_id = st.id
+                        lu.current_area_type = None
+                    uow.inventory.save_loading_unit(lu)
+
+                return False
+        else:
+            tpo.status = OrderStatus.IN_PROGRESS
+            tpo.start_time = sim_time
+            tpo.arrival_time = round(sim_time + tpo.transit_duration_s, 6)
+            tpo.lane_index = None
+            uow.orders.save_transport_order(tpo)
+
+            if lu:
+                lu.current_area_type = None
+                lu.current_station_id = None
+                lu.in_transit_tpo_id = tpo.id
+                uow.inventory.save_loading_unit(lu)
+
+                try:
+                    self.recorder.record_lu_transit_start(
+                        uow, lu, tpo, corridor_id, sim_time, tpo.arrival_time
+                    )
+                except TypeError:
+                    self.recorder.record_lu_transit_start(
+                        uow, lu, tpo, corridor_id, sim_time, tpo.arrival_time
+                    )
+
+            seq = uow.states.next_event_sequence_id(state)
+            self.schedule_event(
+                SimEvent(
+                    sim_time=tpo.arrival_time,
+                    priority=20,
+                    sequence_id=seq,
+                    event_type=EventType.TPO_ARRIVAL,
+                    entity_id=tpo.id,
+                )
+            )
+            return True
+
+    # =========================================================================
     # Recurring Event Handlers
     # =========================================================================
 
@@ -197,23 +336,19 @@ class SCPEngine:
             for tpo_id in report.dispatched_tpos:
                 tpo = tpo_map.get(tpo_id)
                 if tpo:
-                    arrival_time = round(event.sim_time + tpo.transit_duration_s, 6)
-                    seq = uow.states.next_event_sequence_id(state)
-                    self.schedule_event(
-                        SimEvent(
-                            sim_time=arrival_time,
-                            priority=20,
-                            sequence_id=seq,
-                            event_type=EventType.TPO_ARRIVAL,
-                            entity_id=tpo.id,
-                        )
+                    cid = self.recorder.resolve_corridor_id(tpo.source_zone, tpo.target_zone)
+                    lu = uow.session.get(LoadingUnit, tpo.lu_id) if tpo.lu_id else None
+                    dispatched = self._dispatch_or_queue_corridor_tpo(
+                        uow, state, tpo, lu, cid, event.sim_time
                     )
-                    lu = uow.session.get(LoadingUnit, tpo.lu_id)
-                    if lu:
-                        cid = self.recorder.resolve_corridor_id(tpo.source_zone, tpo.target_zone)
-                        self.recorder.record_lu_transit_start(
-                            uow, lu, tpo, cid, event.sim_time, arrival_time
+                    if cid == CorridorId.CORRIDOR_C and not dispatched:
+                        # Restore picking_reserve count since tray did not leave reserve yet
+                        picking_reserve = uow.inventory.get_storage_area_by_type(
+                            self.state_id, StorageAreaType.PICKING_RESERVE
                         )
+                        if picking_reserve:
+                            picking_reserve.current_units_count += 1
+                            uow.inventory.save_storage_area(picking_reserve)
 
         self.recorder.record_telemetry_sample(uow, state, event.sim_time)
 
@@ -424,6 +559,90 @@ class SCPEngine:
                     uow, outbound_pallet, StorageAreaType.SHIPPING_BUFFER, event.sim_time, order_number=pio.pio_number if pio else None
                 )
 
+        # Release parallel lane and dispatch queued TPO(s) if any
+        cid = self._resolve_tpo_corridor_id(tpo)
+        if cid in (CorridorId.CORRIDOR_B, CorridorId.CORRIDOR_C):
+            capacity = self._get_corridor_capacity(cid)
+            occupied = self._get_occupied_lanes(uow, cid)
+            free_lanes = sorted([i for i in range(capacity) if i not in occupied])
+            if free_lanes:
+                queued = [
+                    t
+                    for t in uow.orders.get_transport_orders(
+                        self.state_id, status=OrderStatus.WAITING_FOR_TRANSPORT
+                    )
+                    if self._resolve_tpo_corridor_id(t) == cid
+                ]
+                queued.sort(
+                    key=lambda t: (
+                        t.release_time if t.release_time is not None else 0.0,
+                        t.priority,
+                        t.tpo_number,
+                    )
+                )
+                for assigned_lane, next_tpo in zip(free_lanes, queued):
+                    next_tpo.lane_index = assigned_lane
+                    next_tpo.status = OrderStatus.IN_PROGRESS
+                    next_tpo.start_time = event.sim_time
+                    next_tpo.arrival_time = round(
+                        event.sim_time + next_tpo.transit_duration_s, 6
+                    )
+                    uow.orders.save_transport_order(next_tpo)
+
+                    next_lu = (
+                        uow.session.get(LoadingUnit, next_tpo.lu_id)
+                        if next_tpo.lu_id
+                        else None
+                    )
+                    if next_lu:
+                        next_lu.current_area_type = None
+                        next_lu.current_station_id = None
+                        next_lu.in_transit_tpo_id = next_tpo.id
+                        uow.inventory.save_loading_unit(next_lu)
+
+                    if cid == CorridorId.CORRIDOR_C:
+                        picking_reserve = uow.inventory.get_storage_area_by_type(
+                            self.state_id, StorageAreaType.PICKING_RESERVE
+                        )
+                        if picking_reserve:
+                            picking_reserve.current_units_count = max(
+                                0, picking_reserve.current_units_count - 1
+                            )
+                            uow.inventory.save_storage_area(picking_reserve)
+
+                    if next_lu:
+                        try:
+                            self.recorder.record_lu_transit_start(
+                                uow,
+                                next_lu,
+                                next_tpo,
+                                cid,
+                                event.sim_time,
+                                next_tpo.arrival_time,
+                                lane_index=next_tpo.lane_index,
+                            )
+                        except TypeError:
+                            self.recorder.record_lu_transit_start(
+                                uow,
+                                next_lu,
+                                next_tpo,
+                                cid,
+                                event.sim_time,
+                                next_tpo.arrival_time,
+                            )
+
+                    state = uow.states.get_by_id(self.state_id)
+                    seq = uow.states.next_event_sequence_id(state)
+                    self.schedule_event(
+                        SimEvent(
+                            sim_time=next_tpo.arrival_time,
+                            priority=20,
+                            sequence_id=seq,
+                            event_type=EventType.TPO_ARRIVAL,
+                            entity_id=next_tpo.id,
+                        )
+                    )
+
     def _handle_rpo_layer_complete(self, event: SimEvent, uow: UnitOfWork) -> None:
         """Processes layer depalletization, creates single-case trays, and handles source pallet completion/return."""
         rpo = uow.session.get(RepackingOrder, event.entity_id)
@@ -488,12 +707,11 @@ class SCPEngine:
 
             tpo_id, tpo_seq = uow.states.generate_deterministic_id(state, "TPO")
             transit_duration = self.config.transport.repacking_to_picking_reserve_s
-            arrival_time = round(event.sim_time + transit_duration, 6)
             tpo = TransportOrder(
                 id=tpo_id,
                 state_id=self.state_id,
                 tpo_number=f"TPO-{tpo_seq:06d}",
-                status=OrderStatus.IN_PROGRESS,
+                status=OrderStatus.PLANNED,
                 priority=20,
                 lu_id=tray.id,
                 related_rpo_id=rpo.id,
@@ -501,28 +719,18 @@ class SCPEngine:
                 target_zone=StorageAreaType.PICKING_RESERVE.value,
                 transit_duration_s=transit_duration,
                 release_time=event.sim_time,
-                start_time=event.sim_time,
-                arrival_time=arrival_time,
+                start_time=None,
+                arrival_time=None,
             )
             uow.orders.save_transport_order(tpo)
-            tray.current_station_id = None
-            tray.in_transit_tpo_id = tpo.id
-            uow.inventory.save_loading_unit(tray)
 
-            self.recorder.record_lu_transit_start(
-                uow, tray, tpo, CorridorId.CORRIDOR_B, event.sim_time, arrival_time
+            dispatched = self._dispatch_or_queue_corridor_tpo(
+                uow, state, tpo, tray, CorridorId.CORRIDOR_B, event.sim_time
             )
-
-            arr_seq = uow.states.next_event_sequence_id(state)
-            self.schedule_event(
-                SimEvent(
-                    sim_time=arrival_time,
-                    priority=20,
-                    sequence_id=arr_seq,
-                    event_type=EventType.TPO_ARRIVAL,
-                    entity_id=tpo.id,
+            if not dispatched and station:
+                self.recorder.record_lu_station_enter(
+                    uow, tray, station, rpo.rpo_number, event.sim_time
                 )
-            )
 
         layers_done = event.payload.get("layer", 1)
         rpo.layers_completed = layers_done
@@ -695,12 +903,11 @@ class SCPEngine:
             if chosen_tray and station:
                 t_id, t_seq = uow.states.generate_deterministic_id(state, "TPO")
                 transit_duration = self.config.transport.picking_reserve_to_picking_s
-                arrival_time = round(event.sim_time + transit_duration, 6)
                 tpo = TransportOrder(
                     id=t_id,
                     state_id=self.state_id,
                     tpo_number=f"TPO-{t_seq:06d}",
-                    status=OrderStatus.IN_PROGRESS,
+                    status=OrderStatus.PLANNED,
                     priority=30,
                     lu_id=chosen_tray.id,
                     related_pio_id=pio.id,
@@ -708,37 +915,23 @@ class SCPEngine:
                     target_zone=station.station_code,
                     transit_duration_s=transit_duration,
                     release_time=event.sim_time,
-                    start_time=event.sim_time,
-                    arrival_time=arrival_time,
+                    start_time=None,
+                    arrival_time=None,
                 )
                 uow.orders.save_transport_order(tpo)
-                chosen_tray.current_area_type = None
-                chosen_tray.in_transit_tpo_id = tpo.id
-                uow.inventory.save_loading_unit(chosen_tray)
 
-                self.recorder.record_lu_transit_start(
-                    uow, chosen_tray, tpo, CorridorId.CORRIDOR_C, event.sim_time, arrival_time
+                dispatched = self._dispatch_or_queue_corridor_tpo(
+                    uow, state, tpo, chosen_tray, CorridorId.CORRIDOR_C, event.sim_time
                 )
-
-                picking_reserve = uow.inventory.get_storage_area_by_type(
-                    self.state_id, StorageAreaType.PICKING_RESERVE
-                )
-                if picking_reserve:
-                    picking_reserve.current_units_count = max(
-                        0, picking_reserve.current_units_count - 1
+                if dispatched:
+                    picking_reserve = uow.inventory.get_storage_area_by_type(
+                        self.state_id, StorageAreaType.PICKING_RESERVE
                     )
-                    uow.inventory.save_storage_area(picking_reserve)
-
-                seq = uow.states.next_event_sequence_id(state)
-                self.schedule_event(
-                    SimEvent(
-                        sim_time=arrival_time,
-                        priority=20,
-                        sequence_id=seq,
-                        event_type=EventType.TPO_ARRIVAL,
-                        entity_id=tpo.id,
-                    )
-                )
+                    if picking_reserve:
+                        picking_reserve.current_units_count = max(
+                            0, picking_reserve.current_units_count - 1
+                        )
+                        uow.inventory.save_storage_area(picking_reserve)
         else:
             # All cases picked for this order -> trigger PIO_COMPLETE
             seq = uow.states.next_event_sequence_id(state)

@@ -10,6 +10,7 @@ import pytest
 from warehouse_sim.src.config_schema import load_warehouse_config
 from warehouse_sim.src.database import DatabaseManager
 from warehouse_sim.src.models import (
+    CorridorId,
     LoadingAidType,
     LoadingUnit,
     LoadingUnitItem,
@@ -659,3 +660,246 @@ def test_picking_reserve_capacity_bounds(db: DatabaseManager, default_config):
         max_trays = default_config.storage.picking_reserve_max_trays
         assert pr.current_units_count <= max_trays
         assert pr.current_units_count + pr.reserved_inbound_count <= max_trays
+
+
+def test_corridor_b_parallel_lane_allocation_and_queuing(db: DatabaseManager, default_config):
+    """Verify Corridor B enforces lane limit, queues excess TPOs as WAITING_FOR_TRANSPORT, and releases lanes on TPO_ARRIVAL."""
+    # Ensure corridor_b_paths is 2
+    default_config.stations.repacking_robot.count = 1
+    default_config.stations.repacking_worker.count = 1
+    assert default_config.corridor_b_paths == 2
+
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="lane_test_b",
+            config=default_config,
+            master_seed=42,
+        )
+        hb_pallets = uow.inventory.get_loading_units(state.id, StorageAreaType.HIGH_BAY_RESERVE)
+        source_pallet = hb_pallets[0]
+        pallet_item = uow.inventory.get_loading_unit_items(source_pallet.id)[0]
+        pkv = uow.session.get(PackagingVersion, pallet_item.pkv_id)
+        pkv.cases_per_layer = 4  # 4 cases depalletized in one layer
+        pkv.layers_per_pallet = 4
+        pkv.cases_per_pallet = 16
+        uow.inventory.save_packaging_version(pkv)
+        pallet_item.case_quantity = 16
+        pallet_item.layer_quantity = 4.0
+        uow.inventory.save_loading_unit_item(pallet_item)
+
+        stations = uow.stations.get_stations(state.id, StationType.REPACKING)
+        station = stations[0]
+        source_pallet.current_station_id = station.id
+        source_pallet.current_area_type = None
+        uow.inventory.save_loading_unit(source_pallet)
+
+        loading_aids = uow.inventory.get_loading_aids(state.id)
+        tray_aid = next(la for la in loading_aids if la.aid_type == LoadingAidType.TRAY)
+        cubatures = uow.inventory.get_cubatures(state.id)
+        tray_cub = next(c for c in cubatures if c.loading_aid_id == tray_aid.id)
+
+        rpo_id, rpo_seq = uow.states.generate_deterministic_id(state, "RPO")
+        rpo = RepackingOrder(
+            id=rpo_id,
+            state_id=state.id,
+            rpo_number=f"RPO-{rpo_seq:06d}",
+            item_id=pallet_item.item_id,
+            pkv_id=pkv.id,
+            source_lu_id=source_pallet.id,
+            target_station_id=station.id,
+            target_loading_aid_id=tray_aid.id,
+            target_cubature_id=tray_cub.id,
+            layers_to_repack=1,
+            cases_to_yield=4,
+            layers_completed=0,
+            status=OrderStatus.IN_PROGRESS,
+            actual_start_time=0.0,
+            planned_start_time=0.0,
+            estimated_duration=40.0,
+            planned_finish_time=40.0,
+            latest_finish_time=100.0,
+        )
+        uow.orders.save_repacking_order(rpo)
+
+        pr = uow.inventory.get_storage_area_by_type(state.id, StorageAreaType.PICKING_RESERVE)
+        pr.reserved_inbound_count += 4
+        uow.inventory.save_storage_area(pr)
+
+    engine = SCPEngine(state_id=state.id, config=default_config, db=db, auto_generate_pios=False)
+    engine.events.clear()
+
+    # Trigger layer completion at sim_time=25.0
+    layer_event = SimEvent(
+        sim_time=25.0,
+        priority=30,
+        sequence_id=1,
+        event_type=EventType.RPO_LAYER_COMPLETE,
+        entity_id=rpo.id,
+        payload={"layer": 1},
+    )
+    with db.unit_of_work() as uow:
+        engine._handle_rpo_layer_complete(layer_event, uow)
+
+    with db.unit_of_work() as uow:
+        tpos = uow.orders.get_transport_orders(state.id)
+        corridor_b_tpos = [
+            t for t in tpos
+            if t.related_rpo_id == rpo.id and t.target_zone == StorageAreaType.PICKING_RESERVE.value
+        ]
+        assert len(corridor_b_tpos) == 4
+
+        # Exactly 2 should be IN_PROGRESS, and 2 should be WAITING_FOR_TRANSPORT
+        in_progress = [t for t in corridor_b_tpos if t.status == OrderStatus.IN_PROGRESS]
+        waiting = [t for t in corridor_b_tpos if t.status == OrderStatus.WAITING_FOR_TRANSPORT]
+        assert len(in_progress) == 2
+        assert len(waiting) == 2
+
+        # In-progress TPOs must occupy distinct lanes {0, 1}
+        lanes = {t.lane_index for t in in_progress}
+        assert lanes == {0, 1}
+
+        # Waiting TPOs must have lane_index=None
+        for t in waiting:
+            assert t.lane_index is None
+            assert t.start_time is None
+            assert t.arrival_time is None
+            tray = uow.session.get(LoadingUnit, t.lu_id)
+            assert tray.current_station_id == station.id
+
+    initial_in_progress_ids = {t.id for t in in_progress}
+    # Now simulate arrival of the first in-progress TPO
+    first_arriving = sorted(in_progress, key=lambda t: t.arrival_time)[0]
+    arrival_event = SimEvent(
+        sim_time=first_arriving.arrival_time,
+        priority=20,
+        sequence_id=2,
+        event_type=EventType.TPO_ARRIVAL,
+        entity_id=first_arriving.id,
+    )
+    with db.unit_of_work() as uow:
+        engine._handle_tpo_arrival(arrival_event, uow)
+
+    # After arrival, one waiting TPO should have been promoted to IN_PROGRESS on the freed lane
+    with db.unit_of_work() as uow:
+        tpos = uow.orders.get_transport_orders(state.id)
+        corridor_b_tpos = [
+            t for t in tpos
+            if t.related_rpo_id == rpo.id and t.target_zone == StorageAreaType.PICKING_RESERVE.value
+        ]
+        completed = [t for t in corridor_b_tpos if t.status == OrderStatus.COMPLETED]
+        in_progress = [t for t in corridor_b_tpos if t.status == OrderStatus.IN_PROGRESS]
+        waiting = [t for t in corridor_b_tpos if t.status == OrderStatus.WAITING_FOR_TRANSPORT]
+
+        assert len(completed) == 1
+        assert len(in_progress) == 2
+        assert len(waiting) == 1
+
+        # The newly promoted TPO should have taken the freed lane
+        newly_promoted = [t for t in in_progress if t.id not in initial_in_progress_ids]
+        assert len(newly_promoted) == 1
+        assert newly_promoted[0].lane_index == first_arriving.lane_index
+        assert newly_promoted[0].start_time == first_arriving.arrival_time
+
+
+def test_corridor_c_parallel_lane_allocation_and_fifo_release(db: DatabaseManager, default_config):
+    """Verify Corridor C enforces lane capacity and releases lanes in strict deterministic FIFO order."""
+    # Override corridor_c_paths to 1 to strictly enforce sequential lane usage
+    default_config.transport.corridor_c_paths = 1
+    assert default_config.corridor_c_paths == 1
+
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="lane_test_c",
+            config=default_config,
+            master_seed=42,
+        )
+        items = uow.inventory.get_items(state.id)
+        target_item = items[0]
+        pkvs = uow.inventory.get_packaging_versions(state.id, target_item.id)
+        target_pkv = pkvs[0]
+
+        picking_stations = uow.stations.get_stations(state.id, StationType.PICKING)
+        picking_robot = picking_stations[0]
+
+        loading_aids = uow.inventory.get_loading_aids(state.id)
+        tray_aid = next(la for la in loading_aids if la.aid_type == LoadingAidType.TRAY)
+        cubatures = uow.inventory.get_cubatures(state.id)
+        tray_cub = next(c for c in cubatures if c.loading_aid_id == tray_aid.id)
+
+        # Create 3 trays in PICKING_RESERVE
+        trays = []
+        for i in range(3):
+            tid, tseq = uow.states.generate_deterministic_id(state, "TRY")
+            tr = LoadingUnit(
+                id=tid,
+                state_id=state.id,
+                lu_barcode=f"TRY-C-{tseq:06d}",
+                loading_aid_id=tray_aid.id,
+                cubature_id=tray_cub.id,
+                current_area_type=StorageAreaType.PICKING_RESERVE,
+            )
+            uow.inventory.save_loading_unit(tr)
+            trays.append(tr)
+
+        pr = uow.inventory.get_storage_area_by_type(state.id, StorageAreaType.PICKING_RESERVE)
+        pr.current_units_count += 3
+        uow.inventory.save_storage_area(pr)
+
+    engine = SCPEngine(state_id=state.id, config=default_config, db=db, auto_generate_pios=False)
+    engine.events.clear()
+
+    # Dispatch 3 TPOs for Corridor C at sim_time=10.0
+    with db.unit_of_work() as uow:
+        tpos = []
+        for i, tr in enumerate(trays):
+            t_id, t_seq = uow.states.generate_deterministic_id(state, "TPO")
+            tpo = TransportOrder(
+                id=t_id,
+                state_id=state.id,
+                tpo_number=f"TPO-C-{t_seq:06d}",
+                status=OrderStatus.PLANNED,
+                priority=20 + i,
+                lu_id=tr.id,
+                source_zone=StorageAreaType.PICKING_RESERVE.value,
+                target_zone=picking_robot.station_code,
+                transit_duration_s=10.0,
+                release_time=10.0 + i * 0.1,  # strictly distinct release_time for FIFO check
+                start_time=None,
+                arrival_time=None,
+            )
+            uow.orders.save_transport_order(tpo)
+            tpos.append(tpo)
+            engine._dispatch_or_queue_corridor_tpo(
+                uow, state, tpo, tr, CorridorId.CORRIDOR_C, 10.0
+            )
+
+    with db.unit_of_work() as uow:
+        all_c_tpos = [uow.session.get(TransportOrder, t.id) for t in tpos]
+        assert all_c_tpos[0].status == OrderStatus.IN_PROGRESS
+        assert all_c_tpos[0].lane_index == 0
+        assert all_c_tpos[1].status == OrderStatus.WAITING_FOR_TRANSPORT
+        assert all_c_tpos[2].status == OrderStatus.WAITING_FOR_TRANSPORT
+
+    # Complete the first TPO arrival at sim_time=20.0
+    arrival_ev = SimEvent(
+        sim_time=20.0,
+        priority=20,
+        sequence_id=10,
+        event_type=EventType.TPO_ARRIVAL,
+        entity_id=tpos[0].id,
+    )
+    with db.unit_of_work() as uow:
+        engine._handle_tpo_arrival(arrival_ev, uow)
+
+    # After arrival, tpos[1] (earlier release_time) should be promoted next
+    with db.unit_of_work() as uow:
+        all_c_tpos = [uow.session.get(TransportOrder, t.id) for t in tpos]
+        assert all_c_tpos[0].status == OrderStatus.COMPLETED
+        assert all_c_tpos[1].status == OrderStatus.IN_PROGRESS
+        assert all_c_tpos[1].lane_index == 0
+        assert all_c_tpos[1].start_time == 20.0
+        assert all_c_tpos[2].status == OrderStatus.WAITING_FOR_TRANSPORT
