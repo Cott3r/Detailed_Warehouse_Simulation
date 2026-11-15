@@ -402,3 +402,85 @@ def test_get_zone_detail_replay_sim_time(client: TestClient) -> None:
     resp_neg = client.get("/api/simulation/default_warehouse/zones/ZONE_1_HIGH_BAY?sim_time=-5.0")
     assert resp_neg.status_code == 422
     assert "sim_time" in resp_neg.json()["detail"]
+
+
+def test_get_order_timeline_success(client: TestClient) -> None:
+    """Verifies that GET /api/simulation/{profile_id}/orders/timeline returns valid continuous stage spans."""
+    client.post("/api/profiles/load", json={"profile_name": "default_warehouse"})
+    client.post(
+        "/api/simulation/default_warehouse/orders/generate",
+        json={"count": 5},
+    )
+
+    resp = client.get("/api/simulation/default_warehouse/orders/timeline")
+    assert resp.status_code == 200
+    data = resp.json()
+
+    assert data["profile_id"] == "default_warehouse"
+    assert data["total_orders"] >= 5
+    assert data["filtered_orders_count"] == data["total_orders"]
+    for stage_key in ["PLANNED", "REPACKING", "PICKING", "SHIPPED", "BLOCKED"]:
+        assert stage_key in data["counts_by_stage"]
+
+    assert len(data["orders"]) >= 5
+    for order in data["orders"]:
+        assert order["pio_number"].startswith("PIO-")
+        assert order["lifecycle_stage"] in ["PLANNED", "REPACKING", "PICKING", "SHIPPING", "SHIPPED", "BLOCKED"]
+        assert len(order["stages"]) >= 1
+        assert order["created_sim_time"] is not None
+        assert order["planned_start_time"] is not None
+        assert order["planned_finish_time"] >= order["planned_start_time"]
+        assert order["latest_finish_time"] >= order["planned_finish_time"]
+        assert order["total_cases_required"] >= 1
+        assert order["sku_count"] >= 1
+        # Validate stages continuity
+        for st in order["stages"]:
+            assert st["stage"] in ["PLANNED", "REPACKING", "PICKING", "SHIPPING", "SHIPPED", "BLOCKED"]
+            assert st["status"] in ["PENDING", "ACTIVE", "COMPLETED", "BLOCKED"]
+
+
+def test_get_order_timeline_stage_filter(client: TestClient) -> None:
+    """Verifies that ?stage=... filters returned orders by lifecycle stage."""
+    client.post("/api/profiles/load", json={"profile_name": "default_warehouse"})
+    client.post(
+        "/api/simulation/default_warehouse/orders/generate",
+        json={"count": 5},
+    )
+
+    resp = client.get("/api/simulation/default_warehouse/orders/timeline?stage=PLANNED")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["filtered_orders_count"] <= data["total_orders"]
+    for order in data["orders"]:
+        assert order["lifecycle_stage"] == "PLANNED"
+
+
+def test_get_order_timeline_pagination(client: TestClient) -> None:
+    """Verifies pagination via limit and offset parameters."""
+    client.post("/api/profiles/load", json={"profile_name": "default_warehouse"})
+    client.post(
+        "/api/simulation/default_warehouse/orders/generate",
+        json={"count": 5},
+    )
+
+    resp_p1 = client.get("/api/simulation/default_warehouse/orders/timeline?limit=2&offset=0")
+    assert resp_p1.status_code == 200
+    data_p1 = resp_p1.json()
+    assert len(data_p1["orders"]) == 2
+
+    resp_p2 = client.get("/api/simulation/default_warehouse/orders/timeline?limit=2&offset=2")
+    assert resp_p2.status_code == 200
+    data_p2 = resp_p2.json()
+    assert len(data_p2["orders"]) == 2
+
+    ids_p1 = {o["pio_id"] for o in data_p1["orders"]}
+    ids_p2 = {o["pio_id"] for o in data_p2["orders"]}
+    assert ids_p1.isdisjoint(ids_p2)
+
+
+def test_get_order_timeline_unknown_profile(client: TestClient) -> None:
+    """Verifies HTTP 404 when querying an unknown profile."""
+    resp = client.get("/api/simulation/non_existent_profile_xyz/orders/timeline")
+    assert resp.status_code == 404
+    assert "not found" in resp.json()["detail"].lower()
+

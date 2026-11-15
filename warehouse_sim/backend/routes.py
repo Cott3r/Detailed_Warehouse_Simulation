@@ -9,6 +9,7 @@ from typing import Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import status as http_status
 
 from warehouse_sim.backend.runtime import EntityNotFoundError, RunnerRegistry
 from warehouse_sim.backend.schemas import (
@@ -16,6 +17,7 @@ from warehouse_sim.backend.schemas import (
     GenerateOrdersRequest,
     GenerateOrdersResponse,
     LoadProfileRequest,
+    OrderTimelineResponse,
     ProfileWithStatesDTO,
     SimulationControlRequest,
     TimelineResponse,
@@ -308,3 +310,37 @@ async def get_zone_detail(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
     except StateNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+
+
+@api_router.get(
+    "/simulation/{profile_id}/orders/timeline",
+    response_model=OrderTimelineResponse,
+)
+async def get_order_timeline(
+    profile_id: str,
+    state_id: Optional[UUID] = Query(default=None, description="Optional target state UUID"),
+    status: Optional[str] = Query(default=None, description="Filter by OrderStatus string"),
+    stage: Optional[str] = Query(default=None, description="Filter by lifecycle stage (PLANNED, REPACKING, PICKING, SHIPPING, SHIPPED, BLOCKED)"),
+    limit: int = Query(default=500, ge=1, le=5000),
+    offset: int = Query(default=0, ge=0),
+    registry: RunnerRegistry = Depends(get_registry),
+) -> OrderTimelineResponse:
+    """Returns all Picking Orders (PIOs) with continuous sim_time stage spans and essential summary info."""
+    runner = registry.get_runner(profile_id)
+    if runner is None:
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail=f"Profile runner '{profile_id}' not found.",
+        )
+
+    try:
+        return await runner.get_order_timeline(
+            state_id=state_id,
+            status=status,
+            stage=stage,
+            limit=limit,
+            offset=offset,
+        )
+    except StateNotFoundError as exc:
+        raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail=str(exc))
+
