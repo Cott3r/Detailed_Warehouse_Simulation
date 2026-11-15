@@ -31,6 +31,10 @@ from warehouse_sim.backend.schemas import (
     WarehouseMetricsSnapshot,
     WarehouseSnapshotPayload,
     WSClientCommand,
+    StationVisualStatus,
+    ZoneDetailResponse,
+    ZoneQueueSummary,
+    ZoneStationDetail,
 )
 
 
@@ -426,3 +430,79 @@ def test_reexports_availability():
     assert SKUBreakdownItem is not None
     assert StationaryLUSummary is not None
     assert WarehouseMetricsSnapshot is not None
+    assert ZoneStationDetail is not None
+    assert ZoneQueueSummary is not None
+    assert ZoneDetailResponse is not None
+    assert StationVisualStatus is not None
+
+
+class TestZoneDetailSchemas:
+    def test_zone_station_detail_valid(self):
+        sid = uuid4()
+        oid = uuid4()
+        st = ZoneStationDetail(
+            station_id=sid,
+            station_code="RS-01",
+            station_type="REPACKING",
+            operator_type="ROBOT",
+            status=StationVisualStatus.REPACKING,
+            is_busy=True,
+            active_order_id=oid,
+            active_order_number="RPO-0001",
+            order_type="RPO",
+            current_lu_id=None,
+            current_lu_barcode=None,
+            progress_completed=2,
+            progress_total=4,
+            progress_pct=50.0,
+            processing_time_per_unit_s=15.0,
+            staging_countdown_s=120.0,
+            order_details={"layers_to_repack": 4, "layers_completed": 2},
+        )
+        assert st.station_code == "RS-01"
+        assert st.status == StationVisualStatus.REPACKING
+        assert st.is_busy is True
+        assert st.order_type == "RPO"
+        assert st.order_details["layers_completed"] == 2
+        dumped = st.model_dump()
+        assert dumped["station_type"] == "REPACKING"
+
+    def test_zone_queue_summary_valid(self):
+        q = ZoneQueueSummary(
+            corridor_id="CORRIDOR_A",
+            direction="ZONE_1 -> ZONE_2",
+            queued_count=5,
+            active_transit_count=2,
+            flow_rate_lus_per_min=12.5,
+            queued_lus=[],
+        )
+        assert q.corridor_id == "CORRIDOR_A"
+        assert q.direction == "ZONE_1 -> ZONE_2"
+        assert q.queued_count == 5
+        assert q.active_transit_count == 2
+        assert q.flow_rate_lus_per_min == 12.5
+
+    def test_zone_detail_response_valid(self):
+        sid = uuid4()
+        resp = ZoneDetailResponse(
+            profile_id="default_warehouse",
+            state_id=sid,
+            sim_time=45.0,
+            sim_time_formatted="00:00:45",
+            zone_id="ZONE_1_HIGH_BAY",
+            zone_name="High Bay Pallet Reserve",
+            metrics={"total_pallets": 100, "total_cases": 5000},
+            sku_breakdown=[],
+            stationary_lus=[],
+            total_lus_count=0,
+            stations=[],
+            inbound_queues=[],
+            outbound_queues=[],
+            extra={},
+        )
+        assert resp.zone_id == "ZONE_1_HIGH_BAY"
+        assert resp.zone_name == "High Bay Pallet Reserve"
+        assert resp.metrics["total_pallets"] == 100
+        assert resp.sim_time == 45.0
+        json_data = resp.model_dump_json()
+        assert "ZONE_1_HIGH_BAY" in json_data

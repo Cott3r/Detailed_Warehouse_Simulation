@@ -730,6 +730,39 @@ class MovementRecorder:
                     count += 1
         return count
 
+    def get_active_movement_logs(
+        self,
+        uow: any,
+        state_id: UUID,
+        sim_time: float,
+    ) -> List[MovementLog]:
+        """Returns deduplicated active MovementLog rows at simulation timestamp sim_time."""
+        ml_stmt = (
+            select(MovementLog)
+            .where(
+                MovementLog.state_id == state_id,
+                MovementLog.enter_sim_time <= sim_time,
+            )
+            .where(
+                (MovementLog.exit_sim_time.is_(None)) | (MovementLog.exit_sim_time >= sim_time)
+            )
+        )
+        raw_logs = list(uow.session.exec(ml_stmt).all())
+
+        by_lu: dict[UUID, MovementLog] = {}
+        for ml in raw_logs:
+            if ml.lu_id not in by_lu:
+                by_lu[ml.lu_id] = ml
+            else:
+                existing = by_lu[ml.lu_id]
+                if ml.enter_sim_time > existing.enter_sim_time:
+                    by_lu[ml.lu_id] = ml
+                elif ml.enter_sim_time == existing.enter_sim_time:
+                    if existing.exit_sim_time == sim_time and ml.exit_sim_time != sim_time:
+                        by_lu[ml.lu_id] = ml
+
+        return list(by_lu.values())
+
     # -----------------------------------------------------------------
     # Snapshot Reconstruction
     # -----------------------------------------------------------------
@@ -780,33 +813,7 @@ class MovementRecorder:
         max_trays = pr_area.max_capacity_units if (pr_area and pr_area.max_capacity_units) else max_trays_config
 
         # Query active MovementLog rows at timestamp T
-        ml_stmt = (
-            select(MovementLog)
-            .where(
-                MovementLog.state_id == state_id,
-                MovementLog.enter_sim_time <= T,
-            )
-            .where(
-                (MovementLog.exit_sim_time.is_(None)) | (MovementLog.exit_sim_time >= T)
-            )
-        )
-        raw_logs = list(uow.session.exec(ml_stmt).all())
-
-        # Deduplicate at boundary transitions (group by lu_id and take latest enter_sim_time)
-        by_lu: dict[UUID, MovementLog] = {}
-        for ml in raw_logs:
-            if ml.lu_id not in by_lu:
-                by_lu[ml.lu_id] = ml
-            else:
-                existing = by_lu[ml.lu_id]
-                if ml.enter_sim_time > existing.enter_sim_time:
-                    by_lu[ml.lu_id] = ml
-                elif ml.enter_sim_time == existing.enter_sim_time:
-                    # Prefer open / non-closing state over closing transit
-                    if existing.exit_sim_time == T and ml.exit_sim_time != T:
-                        by_lu[ml.lu_id] = ml
-
-        active_logs = list(by_lu.values())
+        active_logs = self.get_active_movement_logs(uow, state_id, T)
 
         # Categorize into zones
         high_bay_logs = [

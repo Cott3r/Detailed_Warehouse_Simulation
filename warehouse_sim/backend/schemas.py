@@ -8,7 +8,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from warehouse_sim.src.models import SimulationRunStatus
+from warehouse_sim.src.models import SimulationRunStatus, StationVisualStatus
 from warehouse_sim.src.services.sim_service import (
     CheckpointSummaryDTO,
     StateSummaryDTO,
@@ -101,6 +101,63 @@ class ProfileWithStatesDTO(BaseModel):
 
 
 # =============================================================================
+# Zone Detail REST API Schemas
+# =============================================================================
+
+
+class ZoneStationDetail(BaseModel):
+    """Detailed visual, operational, and active order state for a repacking or picking station."""
+
+    station_id: UUID
+    station_code: str
+    station_type: Literal["REPACKING", "PICKING"]
+    operator_type: Literal["ROBOT", "WORKER"]
+    status: StationVisualStatus
+    is_busy: bool
+    active_order_id: Optional[UUID] = None
+    active_order_number: Optional[str] = None
+    order_type: Optional[Literal["RPO", "PIO"]] = None
+    current_lu_id: Optional[UUID] = None
+    current_lu_barcode: Optional[str] = None
+    progress_completed: int
+    progress_total: int
+    progress_pct: float
+    processing_time_per_unit_s: Optional[float] = None
+    staging_countdown_s: Optional[float] = None
+    order_details: Optional[dict[str, Any]] = None
+
+
+class ZoneQueueSummary(BaseModel):
+    """Corridor queue and transit summary for zone inbound/outbound lanes."""
+
+    corridor_id: str
+    direction: str
+    queued_count: int
+    active_transit_count: int
+    flow_rate_lus_per_min: float
+    queued_lus: list[QueuedLU] = Field(default_factory=list)
+
+
+class ZoneDetailResponse(BaseModel):
+    """Full uncapped inventory, station, and queue state for a warehouse zone."""
+
+    profile_id: str
+    state_id: UUID
+    sim_time: float
+    sim_time_formatted: str
+    zone_id: str
+    zone_name: str
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    sku_breakdown: list[SKUBreakdownItem] = Field(default_factory=list)
+    stationary_lus: list[StationaryLUSummary] = Field(default_factory=list)
+    total_lus_count: int = 0
+    stations: list[ZoneStationDetail] = Field(default_factory=list)
+    inbound_queues: list[ZoneQueueSummary] = Field(default_factory=list)
+    outbound_queues: list[ZoneQueueSummary] = Field(default_factory=list)
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+# =============================================================================
 # WebSocket Control & Entity Inspection Schemas
 # =============================================================================
 
@@ -157,4 +214,8 @@ __all__ = [
     "ProfileWithStatesDTO",
     "WSClientCommand",
     "EntityInspectorDetail",
+    "StationVisualStatus",
+    "ZoneStationDetail",
+    "ZoneQueueSummary",
+    "ZoneDetailResponse",
 ]

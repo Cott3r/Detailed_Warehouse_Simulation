@@ -8,7 +8,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 from uuid import UUID
 
 import yaml
@@ -22,27 +22,39 @@ from warehouse_sim.src.models import (
     CheckpointType,
     DomainError,
     InvalidRewindTargetError,
+    LoadingAidType,
     LoadingUnit,
     LoadingUnitItem,
+    LUStateType,
     OperatorType,
     OrderStatus,
     PickingOrder,
     RepackingOrder,
+    RepackingStation,
     SimulationCheckpoint,
     SimulationProfile,
     SimulationRunStatus,
     SimulationState,
     StationType,
+    StationVisualStatus,
     StorageAreaType,
     TransportOrder,
 )
 from warehouse_sim.src.simulation.bootstrap import StateBootstrapper
 from warehouse_sim.src.simulation.engine import SCPEngine
 from warehouse_sim.src.simulation.recorder import (
+    CorridorId,
+    MovementLog,
     MovementRecorder,
+    QueuedLU,
+    SKUBreakdownItem,
+    StationaryLUSummary,
     TimelineResponse,
     WarehouseSnapshotPayload,
 )
+
+if TYPE_CHECKING:
+    from warehouse_sim.backend.schemas import ZoneDetailResponse
 
 logger = logging.getLogger(__name__)
 
@@ -923,6 +935,471 @@ class SimulationManager:
                     raise StateNotFoundError(f"State {target_state_id} not found.")
 
                 return self.recorder.get_timeline_response(uow, target_state_id, max_points=max_points)
+
+    def get_zone_detail(
+        self,
+        zone_id: str,
+        state_id: Optional[UUID] = None,
+        sim_time: Optional[float] = None,
+    ) -> ZoneDetailResponse:
+        """Returns uncapped Zone details (SKUs, Pallets, Trays, Workers, Robots, Stations) for one of the 5 warehouse zones."""
+        from warehouse_sim.backend.schemas import (
+            ZoneDetailResponse,
+            ZoneQueueSummary,
+            ZoneStationDetail,
+        )
+
+        canonical_map: dict[str, str] = {
+            # Zone 1
+            "zone_1_high_bay": "ZONE_1_HIGH_BAY",
+            "zone-1-high-bay": "ZONE_1_HIGH_BAY",
+            "high_bay": "ZONE_1_HIGH_BAY",
+            "high_bay_reserve": "ZONE_1_HIGH_BAY",
+            "zone_1": "ZONE_1_HIGH_BAY",
+            "zone-1": "ZONE_1_HIGH_BAY",
+            "high-bay": "ZONE_1_HIGH_BAY",
+            "high-bay-reserve": "ZONE_1_HIGH_BAY",
+            # Zone 2
+            "zone_2_repacking": "ZONE_2_REPACKING",
+            "zone-2-repacking": "ZONE_2_REPACKING",
+            "repacking": "ZONE_2_REPACKING",
+            "repacking_stations": "ZONE_2_REPACKING",
+            "zone_2": "ZONE_2_REPACKING",
+            "zone-2": "ZONE_2_REPACKING",
+            "repacking-stations": "ZONE_2_REPACKING",
+            # Zone 3
+            "zone_3_scp_reserve": "ZONE_3_SCP_RESERVE",
+            "zone-3-scp-reserve": "ZONE_3_SCP_RESERVE",
+            "scp_reserve": "ZONE_3_SCP_RESERVE",
+            "picking_reserve": "ZONE_3_SCP_RESERVE",
+            "reserve": "ZONE_3_SCP_RESERVE",
+            "zone_3": "ZONE_3_SCP_RESERVE",
+            "zone-3": "ZONE_3_SCP_RESERVE",
+            "scp-reserve": "ZONE_3_SCP_RESERVE",
+            "picking-reserve": "ZONE_3_SCP_RESERVE",
+            # Zone 4
+            "zone_4_picking": "ZONE_4_PICKING",
+            "zone-4-picking": "ZONE_4_PICKING",
+            "picking": "ZONE_4_PICKING",
+            "picking_stations": "ZONE_4_PICKING",
+            "zone_4": "ZONE_4_PICKING",
+            "zone-4": "ZONE_4_PICKING",
+            "picking-stations": "ZONE_4_PICKING",
+            # Zone 5
+            "zone_5_shipping_buffer": "ZONE_5_SHIPPING_BUFFER",
+            "zone-5-shipping-buffer": "ZONE_5_SHIPPING_BUFFER",
+            "shipping": "ZONE_5_SHIPPING_BUFFER",
+            "shipping_buffer": "ZONE_5_SHIPPING_BUFFER",
+            "zone_5": "ZONE_5_SHIPPING_BUFFER",
+            "zone-5": "ZONE_5_SHIPPING_BUFFER",
+            "shipping-buffer": "ZONE_5_SHIPPING_BUFFER",
+        }
+        canonical_ids = {
+            "ZONE_1_HIGH_BAY",
+            "ZONE_2_REPACKING",
+            "ZONE_3_SCP_RESERVE",
+            "ZONE_4_PICKING",
+            "ZONE_5_SHIPPING_BUFFER",
+        }
+        display_names = {
+            "ZONE_1_HIGH_BAY": "High Bay Pallet Reserve",
+            "ZONE_2_REPACKING": "Repacking Stations",
+            "ZONE_3_SCP_RESERVE": "SCP Picking Reserve",
+            "ZONE_4_PICKING": "Picking Stations",
+            "ZONE_5_SHIPPING_BUFFER": "Shipping Buffer",
+        }
+
+        cleaned = zone_id.strip()
+        cleaned_upper = cleaned.upper().replace("-", "_")
+        if cleaned_upper in canonical_ids:
+            canonical_id = cleaned_upper
+        else:
+            normalized = cleaned.lower()
+            if normalized in canonical_map:
+                canonical_id = canonical_map[normalized]
+            else:
+                raise ValueError(f"Unknown zone_id: '{zone_id}'")
+
+        target_state_id = state_id or self._active_state_id
+        if target_state_id is None:
+            raise StateNotFoundError("No active state initialized and no state_id provided.")
+
+        with self._lock:
+            with self.db.unit_of_work() as uow:
+                st = uow.states.get_by_id(target_state_id)
+                if st is None:
+                    raise StateNotFoundError(f"State {target_state_id} not found.")
+
+                if sim_time is not None:
+                    T = min(float(sim_time), float(st.sim_time))
+                else:
+                    T = float(st.sim_time)
+
+                sim_time_formatted = format_sim_time(T)
+                mode = "REPLAY" if sim_time is not None else "LIVE"
+
+                # Reconstruct base snapshot for metrics, station statuses, and corridor telemetries
+                snapshot = self.recorder.reconstruct_snapshot_at(
+                    uow, target_state_id, T, mode=mode
+                )
+
+                # Query deduplicated active movement logs for uncapped entity assembly
+                active_logs = self.recorder.get_active_movement_logs(uow, target_state_id, T)
+
+                profile_id_str = self._active_profile_name or st.state_name
+
+                def _make_queue(cid: CorridorId, direction: str) -> ZoneQueueSummary:
+                    c_tel = snapshot.corridors.get(cid)
+                    if c_tel:
+                        return ZoneQueueSummary(
+                            corridor_id=cid.value,
+                            direction=direction,
+                            queued_count=c_tel.queued_count,
+                            active_transit_count=c_tel.active_transit_count,
+                            flow_rate_lus_per_min=c_tel.flow_rate_lus_per_min,
+                            queued_lus=c_tel.queued_lus,
+                        )
+                    return ZoneQueueSummary(
+                        corridor_id=cid.value,
+                        direction=direction,
+                        queued_count=0,
+                        active_transit_count=0,
+                        flow_rate_lus_per_min=0.0,
+                        queued_lus=[],
+                    )
+
+                sku_breakdown: list[SKUBreakdownItem] = []
+                stationary_lus: list[StationaryLUSummary] = []
+                stations: list[ZoneStationDetail] = []
+                inbound_queues: list[ZoneQueueSummary] = []
+                outbound_queues: list[ZoneQueueSummary] = []
+                metrics: dict[str, Any] = {}
+                extra: dict[str, Any] = {}
+
+                if canonical_id == "ZONE_1_HIGH_BAY":
+                    inbound_queues = [_make_queue(CorridorId.CORRIDOR_A_RETURN, "ZONE_2 -> ZONE_1")]
+                    outbound_queues = [_make_queue(CorridorId.CORRIDOR_A_FORWARD, "ZONE_1 -> ZONE_2")]
+                    high_bay_logs = [
+                        ml for ml in active_logs
+                        if ml.state_type == LUStateType.IN_STORAGE
+                        and ml.location_or_source == StorageAreaType.HIGH_BAY_RESERVE.value
+                    ]
+                    sorted_hb_logs = sorted(
+                        high_bay_logs, key=lambda ml: (ml.is_full_pallet, ml.lu_barcode)
+                    )
+                    stationary_lus = [
+                        StationaryLUSummary(
+                            lu_id=ml.lu_id,
+                            lu_barcode=ml.lu_barcode,
+                            loading_aid_type="PALLET" if ml.loading_aid_type == LoadingAidType.PALLET else "TRAY",
+                            is_full_pallet=ml.is_full_pallet,
+                            is_homogeneous=ml.is_homogeneous,
+                            is_robot_compatible=ml.is_robot_compatible,
+                            item_number=ml.item_number,
+                            pkv_code=ml.pkv_code,
+                            cubature_name="STANDARD_PALLET",
+                            quantity_cases=ml.quantity_cases,
+                            quantity_layers=ml.quantity_layers,
+                            current_load_volume_m3=0.0,
+                            max_load_volume_m3=1.5,
+                            allocated_order_number=ml.order_number,
+                            enter_sim_time=ml.enter_sim_time,
+                        )
+                        for ml in sorted_hb_logs
+                    ]
+                    sku_breakdown = snapshot.high_bay_zone.sku_breakdown
+                    metrics = {
+                        "total_pallets": snapshot.high_bay_zone.total_pallets,
+                        "full_pallets_count": snapshot.high_bay_zone.full_pallets_count,
+                        "partial_pallets_count": snapshot.high_bay_zone.partial_pallets_count,
+                        "total_cases": snapshot.high_bay_zone.total_cases,
+                    }
+
+                elif canonical_id == "ZONE_2_REPACKING":
+                    inbound_queues = [_make_queue(CorridorId.CORRIDOR_A_FORWARD, "ZONE_1 -> ZONE_2")]
+                    outbound_queues = [
+                        _make_queue(CorridorId.CORRIDOR_B, "ZONE_2 -> ZONE_3"),
+                        _make_queue(CorridorId.CORRIDOR_A_RETURN, "ZONE_2 -> ZONE_1"),
+                    ]
+                    sta_stmt = select(RepackingStation).where(
+                        RepackingStation.state_id == target_state_id,
+                        RepackingStation.station_type == StationType.REPACKING,
+                    ).order_by(RepackingStation.station_code)
+                    sta_entities = list(uow.session.exec(sta_stmt).all())
+                    card_by_id = {c.station_id: c for c in snapshot.repacking_stations}
+
+                    station_details = []
+                    for st_ent in sta_entities:
+                        c = card_by_id.get(st_ent.id)
+                        active_order_id = c.active_order_id if c else st_ent.active_order_id
+                        active_order_num = c.active_order_number if c else None
+                        order_type = "RPO" if active_order_id else None
+                        order_details = None
+                        if active_order_id:
+                            rpo = uow.session.get(RepackingOrder, active_order_id)
+                            if rpo:
+                                active_order_num = rpo.rpo_number
+                                order_details = {
+                                    "order_id": str(rpo.id),
+                                    "rpo_number": rpo.rpo_number,
+                                    "item_id": str(rpo.item_id) if rpo.item_id else None,
+                                    "layers_to_repack": rpo.layers_to_repack,
+                                    "layers_completed": rpo.layers_completed,
+                                    "cases_to_yield": rpo.cases_to_yield,
+                                    "cases_yielded": rpo.cases_yielded,
+                                    "status": rpo.status.value if hasattr(rpo.status, "value") else str(rpo.status),
+                                }
+
+                        station_details.append(
+                            ZoneStationDetail(
+                                station_id=st_ent.id,
+                                station_code=st_ent.station_code,
+                                station_type="REPACKING",
+                                operator_type="ROBOT" if st_ent.operator_type.value == "ROBOT" else "WORKER",
+                                status=c.status if c else (StationVisualStatus.REPACKING if st_ent.is_busy else StationVisualStatus.IDLE),
+                                is_busy=st_ent.is_busy,
+                                active_order_id=active_order_id,
+                                active_order_number=active_order_num,
+                                order_type=order_type,
+                                current_lu_id=c.current_lu_id if c else None,
+                                current_lu_barcode=c.current_lu_barcode if c else None,
+                                progress_completed=c.progress_completed if c else 0,
+                                progress_total=c.progress_total if c else 1,
+                                progress_pct=c.progress_pct if c else 0.0,
+                                processing_time_per_unit_s=st_ent.processing_time_per_unit_s,
+                                staging_countdown_s=c.staging_countdown_s if c else None,
+                                order_details=order_details,
+                            )
+                        )
+                    stations = station_details
+                    st_codes = {st.station_code for st in sta_entities}
+                    station_logs = [
+                        ml for ml in active_logs
+                        if ml.state_type == LUStateType.AT_STATION and ml.location_or_source in st_codes
+                    ]
+                    stationary_lus = [
+                        StationaryLUSummary(
+                            lu_id=ml.lu_id,
+                            lu_barcode=ml.lu_barcode,
+                            loading_aid_type="PALLET" if ml.loading_aid_type == LoadingAidType.PALLET else "TRAY",
+                            is_full_pallet=ml.is_full_pallet,
+                            is_homogeneous=ml.is_homogeneous,
+                            is_robot_compatible=ml.is_robot_compatible,
+                            item_number=ml.item_number,
+                            pkv_code=ml.pkv_code,
+                            cubature_name=ml.location_or_source,
+                            quantity_cases=ml.quantity_cases,
+                            quantity_layers=ml.quantity_layers,
+                            current_load_volume_m3=0.0,
+                            max_load_volume_m3=1.5 if ml.loading_aid_type == LoadingAidType.PALLET else 0.05,
+                            allocated_order_number=ml.order_number,
+                            enter_sim_time=ml.enter_sim_time,
+                        )
+                        for ml in station_logs
+                    ]
+                    metrics = {
+                        "total_stations": len(sta_entities),
+                        "busy_stations": sum(1 for s in sta_entities if s.is_busy),
+                        "idle_stations": sum(1 for s in sta_entities if not s.is_busy),
+                        "robot_stations": sum(1 for s in sta_entities if s.operator_type.value == "ROBOT"),
+                        "worker_stations": sum(1 for s in sta_entities if s.operator_type.value == "WORKER"),
+                    }
+
+                elif canonical_id == "ZONE_3_SCP_RESERVE":
+                    inbound_queues = [_make_queue(CorridorId.CORRIDOR_B, "ZONE_2 -> ZONE_3")]
+                    outbound_queues = [_make_queue(CorridorId.CORRIDOR_C, "ZONE_3 -> ZONE_4")]
+                    reserve_logs = [
+                        ml for ml in active_logs
+                        if ml.state_type == LUStateType.IN_STORAGE
+                        and ml.location_or_source == StorageAreaType.PICKING_RESERVE.value
+                    ]
+                    sorted_res_logs = sorted(reserve_logs, key=lambda ml: ml.lu_barcode)
+                    stationary_lus = [
+                        StationaryLUSummary(
+                            lu_id=ml.lu_id,
+                            lu_barcode=ml.lu_barcode,
+                            loading_aid_type="TRAY",
+                            is_full_pallet=False,
+                            is_homogeneous=ml.is_homogeneous,
+                            is_robot_compatible=ml.is_robot_compatible,
+                            item_number=ml.item_number,
+                            pkv_code=ml.pkv_code,
+                            cubature_name="STANDARD_TRAY",
+                            quantity_cases=ml.quantity_cases,
+                            quantity_layers=ml.quantity_layers,
+                            current_load_volume_m3=0.0,
+                            max_load_volume_m3=0.05,
+                            allocated_order_number=ml.order_number,
+                            enter_sim_time=ml.enter_sim_time,
+                        )
+                        for ml in sorted_res_logs
+                    ]
+                    metrics = {
+                        "current_trays": snapshot.scp_reserve_zone.current_trays,
+                        "inbound_reserved_trays": snapshot.scp_reserve_zone.inbound_reserved_trays,
+                        "max_trays": snapshot.scp_reserve_zone.max_trays,
+                        "utilization_pct": snapshot.scp_reserve_zone.utilization_pct,
+                        "hours_of_supply": snapshot.scp_reserve_zone.hours_of_supply,
+                        "target_hours_of_supply": snapshot.scp_reserve_zone.target_hours_of_supply,
+                        "health_level": snapshot.scp_reserve_zone.health_level,
+                        "sku_tray_counts": snapshot.scp_reserve_zone.sku_tray_counts,
+                    }
+
+                elif canonical_id == "ZONE_4_PICKING":
+                    inbound_queues = [_make_queue(CorridorId.CORRIDOR_C, "ZONE_3 -> ZONE_4")]
+                    outbound_queues = [_make_queue(CorridorId.CORRIDOR_D, "ZONE_4 -> ZONE_5")]
+                    sta_stmt = select(RepackingStation).where(
+                        RepackingStation.state_id == target_state_id,
+                        RepackingStation.station_type == StationType.PICKING,
+                    ).order_by(RepackingStation.station_code)
+                    sta_entities = list(uow.session.exec(sta_stmt).all())
+                    card_by_id = {c.station_id: c for c in snapshot.picking_stations}
+
+                    station_details = []
+                    for st_ent in sta_entities:
+                        c = card_by_id.get(st_ent.id)
+                        active_order_id = c.active_order_id if c else st_ent.active_order_id
+                        active_order_num = c.active_order_number if c else None
+                        order_type = "PIO" if active_order_id else None
+                        order_details = None
+                        if active_order_id:
+                            pio = uow.session.get(PickingOrder, active_order_id)
+                            if pio:
+                                active_order_num = pio.pio_number
+                                order_details = {
+                                    "order_id": str(pio.id),
+                                    "pio_number": pio.pio_number,
+                                    "customer_number": pio.customer_number,
+                                    "status": pio.status.value if hasattr(pio.status, "value") else str(pio.status),
+                                    "cases_required": c.progress_total if c else 1,
+                                    "cases_picked": c.progress_completed if c else 0,
+                                }
+
+                        station_details.append(
+                            ZoneStationDetail(
+                                station_id=st_ent.id,
+                                station_code=st_ent.station_code,
+                                station_type="PICKING",
+                                operator_type="ROBOT" if st_ent.operator_type.value == "ROBOT" else "WORKER",
+                                status=c.status if c else (StationVisualStatus.PICKING if st_ent.is_busy else StationVisualStatus.IDLE),
+                                is_busy=st_ent.is_busy,
+                                active_order_id=active_order_id,
+                                active_order_number=active_order_num,
+                                order_type=order_type,
+                                current_lu_id=c.current_lu_id if c else None,
+                                current_lu_barcode=c.current_lu_barcode if c else None,
+                                progress_completed=c.progress_completed if c else 0,
+                                progress_total=c.progress_total if c else 1,
+                                progress_pct=c.progress_pct if c else 0.0,
+                                processing_time_per_unit_s=st_ent.processing_time_per_unit_s,
+                                staging_countdown_s=c.staging_countdown_s if c else None,
+                                order_details=order_details,
+                            )
+                        )
+                    stations = station_details
+                    st_codes = {st.station_code for st in sta_entities}
+                    station_logs = [
+                        ml for ml in active_logs
+                        if ml.state_type == LUStateType.AT_STATION and ml.location_or_source in st_codes
+                    ]
+                    stationary_lus = [
+                        StationaryLUSummary(
+                            lu_id=ml.lu_id,
+                            lu_barcode=ml.lu_barcode,
+                            loading_aid_type="PALLET" if ml.loading_aid_type == LoadingAidType.PALLET else "TRAY",
+                            is_full_pallet=ml.is_full_pallet,
+                            is_homogeneous=ml.is_homogeneous,
+                            is_robot_compatible=ml.is_robot_compatible,
+                            item_number=ml.item_number,
+                            pkv_code=ml.pkv_code,
+                            cubature_name=ml.location_or_source,
+                            quantity_cases=ml.quantity_cases,
+                            quantity_layers=ml.quantity_layers,
+                            current_load_volume_m3=0.0,
+                            max_load_volume_m3=1.5 if ml.loading_aid_type == LoadingAidType.PALLET else 0.05,
+                            allocated_order_number=ml.order_number,
+                            enter_sim_time=ml.enter_sim_time,
+                        )
+                        for ml in station_logs
+                    ]
+                    metrics = {
+                        "total_stations": len(sta_entities),
+                        "busy_stations": sum(1 for s in sta_entities if s.is_busy),
+                        "idle_stations": sum(1 for s in sta_entities if not s.is_busy),
+                        "robot_stations": sum(1 for s in sta_entities if s.operator_type.value == "ROBOT"),
+                        "worker_stations": sum(1 for s in sta_entities if s.operator_type.value == "WORKER"),
+                    }
+
+                elif canonical_id == "ZONE_5_SHIPPING_BUFFER":
+                    inbound_queues = [_make_queue(CorridorId.CORRIDOR_D, "ZONE_4 -> ZONE_5")]
+                    shipping_logs = [
+                        ml for ml in active_logs
+                        if ml.state_type == LUStateType.IN_STORAGE
+                        and ml.location_or_source == StorageAreaType.SHIPPING_BUFFER.value
+                    ]
+                    sorted_ship_logs = sorted(shipping_logs, key=lambda ml: ml.lu_barcode)
+                    stationary_lus = [
+                        StationaryLUSummary(
+                            lu_id=ml.lu_id,
+                            lu_barcode=ml.lu_barcode,
+                            loading_aid_type="PALLET",
+                            is_full_pallet=ml.is_full_pallet,
+                            is_homogeneous=ml.is_homogeneous,
+                            is_robot_compatible=ml.is_robot_compatible,
+                            item_number=ml.item_number,
+                            pkv_code=ml.pkv_code,
+                            cubature_name="OUTBOUND_PALLET",
+                            quantity_cases=ml.quantity_cases,
+                            quantity_layers=ml.quantity_layers,
+                            current_load_volume_m3=0.0,
+                            max_load_volume_m3=1.5,
+                            allocated_order_number=ml.order_number,
+                            enter_sim_time=ml.enter_sim_time,
+                        )
+                        for ml in sorted_ship_logs
+                    ]
+                    completed_pios_stmt = select(PickingOrder).where(
+                        PickingOrder.state_id == target_state_id,
+                        PickingOrder.actual_finish_time.is_not(None),
+                        PickingOrder.actual_finish_time <= T,
+                    )
+                    completed_pios = list(uow.session.exec(completed_pios_stmt).all())
+                    if completed_pios:
+                        on_time_count = sum(
+                            1 for p in completed_pios if p.actual_finish_time <= p.latest_finish_time
+                        )
+                        late_count = len(completed_pios) - on_time_count
+                        on_time_pct = round(100.0 * on_time_count / len(completed_pios), 2)
+                    else:
+                        on_time_count = 0
+                        late_count = 0
+                        on_time_pct = 100.0
+
+                    metrics = {
+                        "completed_pallets_count": len(shipping_logs),
+                        "total_cases_shipped": sum(ml.quantity_cases for ml in shipping_logs),
+                        "on_time_pct": on_time_pct,
+                        "on_time_count": on_time_count,
+                        "late_count": late_count,
+                        "completed_orders_count": len(completed_pios),
+                    }
+
+                return ZoneDetailResponse(
+                    profile_id=profile_id_str,
+                    state_id=target_state_id,
+                    sim_time=T,
+                    sim_time_formatted=sim_time_formatted,
+                    zone_id=canonical_id,
+                    zone_name=display_names[canonical_id],
+                    metrics=metrics,
+                    sku_breakdown=sku_breakdown,
+                    stationary_lus=stationary_lus,
+                    total_lus_count=len(stationary_lus),
+                    stations=stations,
+                    inbound_queues=inbound_queues,
+                    outbound_queues=outbound_queues,
+                    extra=extra,
+                )
 
     # -------------------------------------------------------------------------
     # Background Execution Thread

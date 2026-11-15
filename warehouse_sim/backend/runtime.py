@@ -19,6 +19,7 @@ from warehouse_sim.backend.schemas import (
     ProfileWithStatesDTO,
     SavedStateItem,
     WarehouseSnapshotPayload,
+    ZoneDetailResponse,
 )
 from warehouse_sim.src.config_schema import load_warehouse_config
 from warehouse_sim.src.database import DatabaseManager
@@ -257,6 +258,20 @@ class ProfileRunner:
     ) -> EntityInspectorDetail:
         """Resolves deep inspection metadata for Loading Units, Stations, Orders, or Zones."""
         return await asyncio.to_thread(self._inspect_entity_sync, entity_id, sim_time)
+
+    async def get_zone_detail(
+        self,
+        zone_id: str,
+        sim_time: Optional[float] = None,
+        state_id: Optional[UUID] = None,
+    ) -> ZoneDetailResponse:
+        """Returns uncapped Zone details (SKUs, Pallets, Trays, Workers, Robots, Stations) for one of the 5 warehouse zones."""
+        return await asyncio.to_thread(
+            self.manager.get_zone_detail,
+            zone_id=zone_id,
+            state_id=state_id,
+            sim_time=sim_time,
+        )
 
     def _inspect_entity_sync(
         self, entity_id: str, sim_time: Optional[float] = None
