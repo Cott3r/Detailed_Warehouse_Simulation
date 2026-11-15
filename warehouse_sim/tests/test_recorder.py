@@ -43,6 +43,7 @@ from warehouse_sim.src.simulation.recorder import (
     CorridorTelemetry,
     InTransitLU,
     MovementRecorder,
+    QueuedLU,
     StationCardState,
     WarehouseSnapshotPayload,
 )
@@ -986,3 +987,279 @@ def test_rewind_pruning_preserves_lane_index(db: DatabaseManager, base_setup: di
         assert len(logs) == 1
         assert logs[0].exit_sim_time is None
         assert logs[0].lane_index == 1
+
+
+def test_reconstruct_snapshot_corridor_lane_counts(db: DatabaseManager, base_setup: dict):
+    """Verify reconstruct_snapshot_at sets lane_count for Corridor B (n) and C (m) while leaving A and D as None."""
+    recorder = MovementRecorder()
+    state = base_setup["state"]
+
+    with db.unit_of_work() as uow:
+        snapshot = recorder.reconstruct_snapshot_at(uow, state.id, target_sim_time=50.0)
+
+        # Corridor B has 1 repacking_robot + 1 repacking_worker = 2 lanes
+        corr_b = snapshot.corridors[CorridorId.CORRIDOR_B]
+        assert corr_b.lane_count == 2
+
+        # Corridor C has 1 picking_robot = 1 lane
+        corr_c = snapshot.corridors[CorridorId.CORRIDOR_C]
+        assert corr_c.lane_count == 1
+
+        # Corridors A and D are unconstrained (None)
+        assert snapshot.corridors[CorridorId.CORRIDOR_A_FORWARD].lane_count is None
+        assert snapshot.corridors[CorridorId.CORRIDOR_A_RETURN].lane_count is None
+        assert snapshot.corridors[CorridorId.CORRIDOR_D].lane_count is None
+
+
+def test_reconstruct_snapshot_queued_lus_and_fifo_order(db: DatabaseManager, base_setup: dict):
+    """Verify queued_count matches get_corridor_queued_count exactly and queued_lus are ordered by (release_time, priority, tpo_number)."""
+    recorder = MovementRecorder()
+    state = base_setup["state"]
+    tray_aid = base_setup["tray_aid"]
+    tray_cub = base_setup["tray_cub"]
+    item = base_setup["item"]
+    pkv = base_setup["pkv"]
+
+    with db.unit_of_work() as uow:
+        # Create 3 queued orders with specific release_time and priority
+        # Order 1: rel 15.0, prio 20
+        # Order 2: rel 10.0, prio 30
+        # Order 3: rel 10.0, prio 10 -> Should be first
+        orders_data = [
+            ("TPO-Q-01", 15.0, 20),
+            ("TPO-Q-02", 10.0, 30),
+            ("TPO-Q-03", 10.0, 10),
+        ]
+        for tpo_num, rel_time, prio in orders_data:
+            lu = LoadingUnit(
+                id=uuid4(),
+                state_id=state.id,
+                lu_barcode=f"TRY-{tpo_num}",
+                loading_aid_id=tray_aid.id,
+                cubature_id=tray_cub.id,
+                current_area_type=StorageAreaType.PICKING_RESERVE,
+            )
+            uow.inventory.save_loading_unit(lu)
+            lui = LoadingUnitItem(
+                id=uuid4(),
+                state_id=state.id,
+                lu_id=lu.id,
+                item_id=item.id,
+                pkv_id=pkv.id,
+                case_quantity=12,
+                layer_quantity=1.2,
+            )
+            uow.inventory.save_loading_unit_item(lui)
+            tpo = TransportOrder(
+                id=uuid4(),
+                state_id=state.id,
+                tpo_number=tpo_num,
+                status=OrderStatus.WAITING_FOR_TRANSPORT,
+                lu_id=lu.id,
+                source_zone="ZONE_2_REPACKING",
+                target_zone="ZONE_3_SCP_RESERVE",
+                transit_duration_s=15.0,
+                release_time=rel_time,
+                priority=prio,
+                start_time=None,
+                arrival_time=None,
+            )
+            uow.orders.save_transport_order(tpo)
+
+        # Snapshot at T=50.0 (Replay mode)
+        snapshot = recorder.reconstruct_snapshot_at(uow, state.id, target_sim_time=50.0)
+        corr_b = snapshot.corridors[CorridorId.CORRIDOR_B]
+
+        assert corr_b.queued_count == 3
+        assert corr_b.queued_count == recorder.get_corridor_queued_count(uow, state.id, CorridorId.CORRIDOR_B, target_sim_time=50.0)
+        assert len(corr_b.queued_lus) == 3
+
+        # Deterministic FIFO order: TPO-Q-03 (10.0, 10), then TPO-Q-02 (10.0, 30), then TPO-Q-01 (15.0, 20)
+        assert corr_b.queued_lus[0].tpo_number == "TPO-Q-03"
+        assert corr_b.queued_lus[0].priority == 10
+        assert corr_b.queued_lus[0].item_number == item.item_number
+        assert corr_b.queued_lus[0].quantity_cases == 12
+        assert corr_b.queued_lus[0].loading_aid_type == "TRAY"
+
+        assert corr_b.queued_lus[1].tpo_number == "TPO-Q-02"
+        assert corr_b.queued_lus[1].priority == 30
+
+        assert corr_b.queued_lus[2].tpo_number == "TPO-Q-01"
+        assert corr_b.queued_lus[2].priority == 20
+
+
+def test_reconstruct_snapshot_intransit_related_order_numbers(db: DatabaseManager, base_setup: dict):
+    """Verify InTransitLU populates related_order_number from linked PIO/RPO."""
+    recorder = MovementRecorder()
+    state = base_setup["state"]
+    tray_aid = base_setup["tray_aid"]
+    tray_cub = base_setup["tray_cub"]
+    rs_station = base_setup["rs_station"]
+    ps_station = base_setup["ps_station"]
+
+    with db.unit_of_work() as uow:
+        # 1. Repacking order RPO-TEST-01
+        rpo = RepackingOrder(
+            id=uuid4(),
+            state_id=state.id,
+            rpo_number="RPO-TEST-01",
+            item_id=base_setup["item"].id,
+            pkv_id=base_setup["pkv"].id,
+            target_loading_aid_id=tray_aid.id,
+            target_cubature_id=tray_cub.id,
+            layers_to_repack=3,
+            status=OrderStatus.IN_PROGRESS,
+            target_station_id=rs_station.id,
+        )
+        uow.orders.save_repacking_order(rpo)
+
+        # 2. Picking order PIO-TEST-01
+        pio = PickingOrder(
+            id=uuid4(),
+            state_id=state.id,
+            pio_number="PIO-TEST-01",
+            target_cubature_id=base_setup["pal_cub"].id,
+            total_cases_required=20,
+            status=OrderStatus.IN_PROGRESS,
+            target_station_id=ps_station.id,
+        )
+        uow.orders.save_picking_order(pio)
+
+        # TPO 1 linked to RPO in Corridor B
+        lu1 = LoadingUnit(
+            id=uuid4(),
+            state_id=state.id,
+            lu_barcode="TRY-RPO-LINK",
+            loading_aid_id=tray_aid.id,
+            cubature_id=tray_cub.id,
+        )
+        uow.inventory.save_loading_unit(lu1)
+        tpo1 = TransportOrder(
+            id=uuid4(),
+            state_id=state.id,
+            tpo_number="TPO-RPO-01",
+            lu_id=lu1.id,
+            related_rpo_id=rpo.id,
+            source_zone="ZONE_2_REPACKING",
+            target_zone="ZONE_3_SCP_RESERVE",
+            transit_duration_s=20.0,
+            start_time=10.0,
+            arrival_time=30.0,
+            lane_index=0,
+            status=OrderStatus.IN_PROGRESS,
+        )
+        uow.orders.save_transport_order(tpo1)
+        recorder.record_lu_transit_start(uow, lu1, tpo1, CorridorId.CORRIDOR_B, 10.0, 30.0, lane_index=0)
+
+        # TPO 2 linked to PIO in Corridor C
+        lu2 = LoadingUnit(
+            id=uuid4(),
+            state_id=state.id,
+            lu_barcode="TRY-PIO-LINK",
+            loading_aid_id=tray_aid.id,
+            cubature_id=tray_cub.id,
+        )
+        uow.inventory.save_loading_unit(lu2)
+        tpo2 = TransportOrder(
+            id=uuid4(),
+            state_id=state.id,
+            tpo_number="TPO-PIO-01",
+            lu_id=lu2.id,
+            related_pio_id=pio.id,
+            source_zone="ZONE_3_SCP_RESERVE",
+            target_zone="ZONE_4_PICKING",
+            transit_duration_s=20.0,
+            start_time=10.0,
+            arrival_time=30.0,
+            lane_index=0,
+            status=OrderStatus.IN_PROGRESS,
+        )
+        uow.orders.save_transport_order(tpo2)
+        recorder.record_lu_transit_start(uow, lu2, tpo2, CorridorId.CORRIDOR_C, 10.0, 30.0, lane_index=0)
+
+        # Reconstruct snapshot at T=20.0
+        snapshot = recorder.reconstruct_snapshot_at(uow, state.id, target_sim_time=20.0)
+        corr_b = snapshot.corridors[CorridorId.CORRIDOR_B]
+        corr_c = snapshot.corridors[CorridorId.CORRIDOR_C]
+
+        assert len(corr_b.in_transit_lus) == 1
+        assert corr_b.in_transit_lus[0].related_order_number == "RPO-TEST-01"
+
+        assert len(corr_c.in_transit_lus) == 1
+        assert corr_c.in_transit_lus[0].related_order_number == "PIO-TEST-01"
+
+
+def test_reconstruct_snapshot_high_speed_budget_and_empty_queued_lus(db: DatabaseManager, base_setup: dict):
+    """Verify high-speed mode suppresses queued_lus and keeps snapshot payload strictly < 64 KB."""
+    recorder = MovementRecorder()
+    state = base_setup["state"]
+    tray_aid = base_setup["tray_aid"]
+    tray_cub = base_setup["tray_cub"]
+
+    with db.unit_of_work() as uow:
+        # Set speed multiplier >= 1000.0
+        state.speed_multiplier = 1000.0
+        uow.states.save(state)
+
+        # Create 60 transit logs in Corridor B
+        for i in range(60):
+            lu = LoadingUnit(
+                id=uuid4(),
+                state_id=state.id,
+                lu_barcode=f"TRY-HS-TRANSIT-{i:03d}",
+                loading_aid_id=tray_aid.id,
+                cubature_id=tray_cub.id,
+            )
+            uow.inventory.save_loading_unit(lu)
+            tpo = TransportOrder(
+                id=uuid4(),
+                state_id=state.id,
+                tpo_number=f"TPO-HS-T-{i:03d}",
+                lu_id=lu.id,
+                source_zone="ZONE_2_REPACKING",
+                target_zone="ZONE_3_SCP_RESERVE",
+                transit_duration_s=20.0,
+                start_time=10.0,
+                arrival_time=30.0,
+                lane_index=i % 2,
+                status=OrderStatus.IN_PROGRESS,
+            )
+            uow.orders.save_transport_order(tpo)
+            recorder.record_lu_transit_start(uow, lu, tpo, CorridorId.CORRIDOR_B, 10.0, 30.0, lane_index=i % 2)
+
+        # Create 30 queued transport orders in Corridor B
+        for i in range(30):
+            lu = LoadingUnit(
+                id=uuid4(),
+                state_id=state.id,
+                lu_barcode=f"TRY-HS-QUEUE-{i:03d}",
+                loading_aid_id=tray_aid.id,
+                cubature_id=tray_cub.id,
+            )
+            uow.inventory.save_loading_unit(lu)
+            tpo = TransportOrder(
+                id=uuid4(),
+                state_id=state.id,
+                tpo_number=f"TPO-HS-Q-{i:03d}",
+                lu_id=lu.id,
+                source_zone="ZONE_2_REPACKING",
+                target_zone="ZONE_3_SCP_RESERVE",
+                transit_duration_s=15.0,
+                release_time=10.0,
+                status=OrderStatus.WAITING_FOR_TRANSPORT,
+            )
+            uow.orders.save_transport_order(tpo)
+
+        # Reconstruct live snapshot at T=20.0
+        snapshot = recorder.reconstruct_snapshot_at(uow, state.id, target_sim_time=20.0, mode="LIVE")
+        assert snapshot.high_speed_aggregation_active is True
+
+        corr_b = snapshot.corridors[CorridorId.CORRIDOR_B]
+        assert corr_b.high_speed_aggregated_mode is True
+        assert corr_b.active_transit_count == 60
+        assert len(corr_b.in_transit_lus) == 50  # Capped at 50 in high speed
+        assert corr_b.queued_count == 30  # Exact count preserved
+        assert corr_b.queued_lus == []  # Suppressed in high speed
+
+        payload_bytes = snapshot.model_dump_json().encode("utf-8")
+        assert len(payload_bytes) < 65536, f"Payload size {len(payload_bytes)} bytes exceeded 64 KB limit"

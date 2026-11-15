@@ -16,6 +16,7 @@ from warehouse_sim.backend.schemas import (
     InTransitLU,
     LoadProfileRequest,
     ProfileWithStatesDTO,
+    QueuedLU,
     SavedStateItem,
     SCPReserveZoneState,
     ShippingBufferZoneState,
@@ -279,6 +280,136 @@ class TestEntityInspectorDetail:
         assert loaded.packaging_version["width_mm"] == 800
 
 
+class TestCorridorTelemetryAndQueuedLU:
+    """Tests for CorridorTelemetry parallel lane fields and QueuedLU schemas."""
+
+    def test_corridor_telemetry_defaults_backwards_compatible(self):
+        """Instantiating CorridorTelemetry without new fields defaults to None/0/[] preserving compatibility."""
+        ct = CorridorTelemetry(
+            corridor_id="CORRIDOR_B",
+            source_zone="ZONE_2_REPACKING",
+            target_zone="ZONE_3_SCP_RESERVE",
+            direction="UNIDIRECTIONAL",
+            loading_aid_type="TRAY",
+            active_transit_count=2,
+            flow_rate_lus_per_min=10.0,
+            high_speed_aggregated_mode=False,
+            in_transit_lus=[],
+        )
+        assert ct.lane_count is None
+        assert ct.queued_count == 0
+        assert ct.queued_lus == []
+
+    def test_corridor_telemetry_explicit_lanes_and_queues(self):
+        """CorridorTelemetry accepts explicit lane_count, queued_count, and queued_lus and serializes correctly."""
+        tpo_id = uuid4()
+        queued_item = QueuedLU(
+            tpo_id=tpo_id,
+            tpo_number="TPO-000001",
+            related_order_number="RPO-000001",
+            loading_aid_type="TRAY",
+            item_number="ITEM-01",
+            quantity_cases=12,
+            source_zone="ZONE_2_REPACKING",
+            target_zone="ZONE_3_SCP_RESERVE",
+            priority=20,
+            release_time=15.5,
+        )
+        ct = CorridorTelemetry(
+            corridor_id="CORRIDOR_B",
+            source_zone="ZONE_2_REPACKING",
+            target_zone="ZONE_3_SCP_RESERVE",
+            direction="UNIDIRECTIONAL",
+            loading_aid_type="TRAY",
+            active_transit_count=1,
+            flow_rate_lus_per_min=5.0,
+            high_speed_aggregated_mode=False,
+            in_transit_lus=[],
+            lane_count=3,
+            queued_count=1,
+            queued_lus=[queued_item],
+        )
+        assert ct.lane_count == 3
+        assert ct.queued_count == 1
+        assert len(ct.queued_lus) == 1
+        assert ct.queued_lus[0].tpo_number == "TPO-000001"
+
+        # Round-trip JSON serialization
+        json_data = ct.model_dump_json()
+        loaded = CorridorTelemetry.model_validate_json(json_data)
+        assert loaded.lane_count == 3
+        assert loaded.queued_count == 1
+        assert len(loaded.queued_lus) == 1
+        assert loaded.queued_lus[0].tpo_id == tpo_id
+        assert loaded.queued_lus[0].related_order_number == "RPO-000001"
+
+    def test_corridor_telemetry_validation_constraints(self):
+        """lane_count must be >= 1 and queued_count must be >= 0."""
+        with pytest.raises(ValidationError):
+            CorridorTelemetry(
+                corridor_id="CORRIDOR_B",
+                source_zone="ZONE_2_REPACKING",
+                target_zone="ZONE_3_SCP_RESERVE",
+                direction="UNIDIRECTIONAL",
+                loading_aid_type="TRAY",
+                active_transit_count=0,
+                flow_rate_lus_per_min=0.0,
+                high_speed_aggregated_mode=False,
+                in_transit_lus=[],
+                lane_count=0,  # ge=1 violated
+            )
+
+        with pytest.raises(ValidationError):
+            CorridorTelemetry(
+                corridor_id="CORRIDOR_B",
+                source_zone="ZONE_2_REPACKING",
+                target_zone="ZONE_3_SCP_RESERVE",
+                direction="UNIDIRECTIONAL",
+                loading_aid_type="TRAY",
+                active_transit_count=0,
+                flow_rate_lus_per_min=0.0,
+                high_speed_aggregated_mode=False,
+                in_transit_lus=[],
+                queued_count=-1,  # ge=0 violated
+            )
+
+    def test_queued_lu_validation_and_json_schema(self):
+        """QueuedLU validates literal aid type, generates complete JSON schema, and round-trips."""
+        schema = QueuedLU.model_json_schema()
+        assert "tpo_id" in schema["properties"]
+        assert "loading_aid_type" in schema["properties"]
+        assert "lane_count" not in schema["properties"]
+
+        qlu = QueuedLU(
+            tpo_id=uuid4(),
+            tpo_number="TPO-100",
+            related_order_number=None,
+            loading_aid_type="PALLET",
+            item_number="SKU-99",
+            quantity_cases=50,
+            source_zone="ZONE_1_HIGH_BAY",
+            target_zone="ZONE_2_REPACKING",
+            priority=50,
+            release_time=0.0,
+        )
+        assert qlu.loading_aid_type == "PALLET"
+        assert qlu.related_order_number is None
+
+        # Invalid loading aid type
+        with pytest.raises(ValidationError):
+            QueuedLU(
+                tpo_id=uuid4(),
+                tpo_number="TPO-100",
+                loading_aid_type="BOX",  # type: ignore
+                item_number="SKU-99",
+                quantity_cases=50,
+                source_zone="ZONE_1_HIGH_BAY",
+                target_zone="ZONE_2_REPACKING",
+                priority=50,
+                release_time=0.0,
+            )
+
+
 def test_reexports_availability():
     """Verify all re-exported symbols are directly importable from backend.schemas."""
     assert WarehouseSnapshotPayload is not None
@@ -288,6 +419,7 @@ def test_reexports_availability():
     assert ShippingBufferZoneState is not None
     assert CorridorTelemetry is not None
     assert InTransitLU is not None
+    assert QueuedLU is not None
     assert TimelinePoint is not None
     assert TimelineEventMarker is not None
     assert TimelineResponse is not None

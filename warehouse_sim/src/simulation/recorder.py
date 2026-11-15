@@ -363,20 +363,36 @@ class MovementRecorder:
 
     def map_zones_to_corridor(self, source_zone: str, target_zone: str) -> CorridorId:
         """Deterministically maps source and target zones to one of 5 corridor lanes."""
-        is_repacking_target = target_zone.startswith(("RS-", "REP-")) or target_zone == "REPACKING"
-        is_repacking_source = source_zone.startswith(("RS-", "REP-")) or source_zone == "REPACKING"
-        is_picking_target = target_zone.startswith(("PS-", "PICK-")) or target_zone == "PICKING"
-        is_picking_source = source_zone.startswith(("PS-", "PICK-")) or source_zone == "PICKING"
+        is_repacking_target = (
+            target_zone.startswith(("RS-", "REP-", "ZONE_2"))
+            or target_zone in ("REPACKING", "ZONE_2_REPACKING")
+        )
+        is_repacking_source = (
+            source_zone.startswith(("RS-", "REP-", "ZONE_2"))
+            or source_zone in ("REPACKING", "ZONE_2_REPACKING")
+        )
+        is_picking_target = (
+            target_zone.startswith(("PS-", "PICK-", "ZONE_4"))
+            or target_zone in ("PICKING", "ZONE_4_PICKING")
+        )
+        is_picking_source = (
+            source_zone.startswith(("PS-", "PICK-", "ZONE_4"))
+            or source_zone in ("PICKING", "ZONE_4_PICKING")
+        )
 
-        if source_zone == "HIGH_BAY_RESERVE" and is_repacking_target:
+        is_high_bay = lambda z: z in ("HIGH_BAY_RESERVE", "ZONE_1_HIGH_BAY")
+        is_scp_reserve = lambda z: z in ("PICKING_RESERVE", "ZONE_3_SCP_RESERVE")
+        is_shipping = lambda z: z in ("SHIPPING_BUFFER", "ZONE_5_SHIPPING_BUFFER")
+
+        if is_high_bay(source_zone) and is_repacking_target:
             return CorridorId.CORRIDOR_A_FORWARD
-        if is_repacking_source and target_zone == "HIGH_BAY_RESERVE":
+        if is_repacking_source and is_high_bay(target_zone):
             return CorridorId.CORRIDOR_A_RETURN
-        if is_repacking_source and target_zone == "PICKING_RESERVE":
+        if is_repacking_source and is_scp_reserve(target_zone):
             return CorridorId.CORRIDOR_B
-        if source_zone == "PICKING_RESERVE" and is_picking_target:
+        if is_scp_reserve(source_zone) and is_picking_target:
             return CorridorId.CORRIDOR_C
-        if is_picking_source and target_zone == "SHIPPING_BUFFER":
+        if is_picking_source and is_shipping(target_zone):
             return CorridorId.CORRIDOR_D
 
         raise ValueError(f"Cannot map route '{source_zone}' -> '{target_zone}' to CorridorId")
