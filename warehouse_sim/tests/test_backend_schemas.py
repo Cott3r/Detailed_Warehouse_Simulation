@@ -35,7 +35,11 @@ from warehouse_sim.backend.schemas import (
     ZoneDetailResponse,
     ZoneQueueSummary,
     ZoneStationDetail,
+    OrderTimelineStage,
+    OrderTimelineItem,
+    OrderTimelineResponse,
 )
+from warehouse_sim.src.models import OrderStatus
 
 
 def _make_dummy_snapshot() -> WarehouseSnapshotPayload:
@@ -434,6 +438,9 @@ def test_reexports_availability():
     assert ZoneQueueSummary is not None
     assert ZoneDetailResponse is not None
     assert StationVisualStatus is not None
+    assert OrderTimelineStage is not None
+    assert OrderTimelineItem is not None
+    assert OrderTimelineResponse is not None
 
 
 class TestZoneDetailSchemas:
@@ -506,3 +513,91 @@ class TestZoneDetailSchemas:
         assert resp.sim_time == 45.0
         json_data = resp.model_dump_json()
         assert "ZONE_1_HIGH_BAY" in json_data
+
+
+class TestOrderTimelineSchemas:
+    def test_order_timeline_stage_valid(self):
+        st = OrderTimelineStage(
+            stage="REPACKING",
+            status="COMPLETED",
+            start_sim_time=10.0,
+            end_sim_time=35.5,
+            duration_s=25.5,
+        )
+        assert st.stage == "REPACKING"
+        assert st.status == "COMPLETED"
+        assert st.start_sim_time == 10.0
+        assert st.end_sim_time == 35.5
+        assert st.duration_s == 25.5
+        dumped = st.model_dump()
+        assert dumped["stage"] == "REPACKING"
+
+    def test_order_timeline_stage_defaults(self):
+        st = OrderTimelineStage(stage="PLANNED", status="PENDING")
+        assert st.start_sim_time is None
+        assert st.end_sim_time is None
+        assert st.duration_s is None
+
+    def test_order_timeline_item_valid(self):
+        pio_id = uuid4()
+        item = OrderTimelineItem(
+            pio_id=pio_id,
+            pio_number="PIO-0001",
+            status=OrderStatus.RELEASED,
+            lifecycle_stage="REPACKING",
+            total_cases_required=10,
+            total_cases_picked=0,
+            sku_count=2,
+            target_station_code="PS-01",
+            created_sim_time=0.0,
+            planned_start_time=60.0,
+            planned_finish_time=120.0,
+            latest_finish_time=180.0,
+            actual_start_time=None,
+            actual_finish_time=None,
+            repacking_start_time=60.0,
+            repacking_end_time=None,
+            picking_start_time=None,
+            picking_end_time=None,
+            shipped_sim_time=None,
+            is_on_time=True,
+            linked_rpo_count=1,
+            stages=[
+                OrderTimelineStage(
+                    stage="PLANNED",
+                    status="COMPLETED",
+                    start_sim_time=0.0,
+                    end_sim_time=60.0,
+                    duration_s=60.0,
+                ),
+                OrderTimelineStage(
+                    stage="REPACKING",
+                    status="ACTIVE",
+                    start_sim_time=60.0,
+                    end_sim_time=None,
+                    duration_s=None,
+                ),
+            ],
+        )
+        assert item.pio_number == "PIO-0001"
+        assert item.lifecycle_stage == "REPACKING"
+        assert len(item.stages) == 2
+        assert item.linked_rpo_count == 1
+        data = item.model_dump()
+        assert data["status"] == "RELEASED"
+
+    def test_order_timeline_response_valid(self):
+        sid = uuid4()
+        resp = OrderTimelineResponse(
+            profile_id="default_warehouse",
+            state_id=sid,
+            current_sim_time=75.0,
+            total_orders=1,
+            filtered_orders_count=1,
+            counts_by_stage={"PLANNED": 0, "REPACKING": 1, "PICKING": 0, "SHIPPING": 0, "SHIPPED": 0, "BLOCKED": 0},
+            orders=[],
+        )
+        assert resp.total_orders == 1
+        assert resp.counts_by_stage["REPACKING"] == 1
+        json_data = resp.model_dump_json()
+        assert "default_warehouse" in json_data

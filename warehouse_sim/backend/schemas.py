@@ -8,7 +8,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from warehouse_sim.src.models import SimulationRunStatus, StationVisualStatus
+from warehouse_sim.src.models import OrderStatus, SimulationRunStatus, StationVisualStatus
 from warehouse_sim.src.services.sim_service import (
     CheckpointSummaryDTO,
     StateSummaryDTO,
@@ -157,6 +157,55 @@ class ZoneDetailResponse(BaseModel):
     extra: dict[str, Any] = Field(default_factory=dict)
 
 
+class OrderTimelineStage(BaseModel):
+    """Execution stage span within a picking order's end-to-end lifecycle."""
+
+    stage: Literal["PLANNED", "REPACKING", "PICKING", "SHIPPING", "SHIPPED", "BLOCKED"]
+    status: Literal["PENDING", "ACTIVE", "COMPLETED", "BLOCKED"]
+    start_sim_time: Optional[float] = None
+    end_sim_time: Optional[float] = None
+    duration_s: Optional[float] = None
+
+
+class OrderTimelineItem(BaseModel):
+    """Essential order summary and continuous sim_time processing stages for a PIO."""
+
+    pio_id: UUID
+    pio_number: str
+    status: OrderStatus
+    lifecycle_stage: Literal["PLANNED", "REPACKING", "PICKING", "SHIPPING", "SHIPPED", "BLOCKED"]
+    total_cases_required: int
+    total_cases_picked: int
+    sku_count: int
+    target_station_code: Optional[str] = None
+    created_sim_time: float
+    planned_start_time: float
+    planned_finish_time: float
+    latest_finish_time: float
+    actual_start_time: Optional[float] = None
+    actual_finish_time: Optional[float] = None
+    repacking_start_time: Optional[float] = None
+    repacking_end_time: Optional[float] = None
+    picking_start_time: Optional[float] = None
+    picking_end_time: Optional[float] = None
+    shipped_sim_time: Optional[float] = None
+    is_on_time: Optional[bool] = None
+    linked_rpo_count: int = 0
+    stages: list[OrderTimelineStage] = Field(default_factory=list)
+
+
+class OrderTimelineResponse(BaseModel):
+    """Response payload for continuous picking order processing timelines."""
+
+    profile_id: str
+    state_id: UUID
+    current_sim_time: float
+    total_orders: int
+    filtered_orders_count: int
+    counts_by_stage: dict[str, int] = Field(default_factory=dict)
+    orders: list[OrderTimelineItem] = Field(default_factory=list)
+
+
 # =============================================================================
 # WebSocket Control & Entity Inspection Schemas
 # =============================================================================
@@ -218,4 +267,7 @@ __all__ = [
     "ZoneStationDetail",
     "ZoneQueueSummary",
     "ZoneDetailResponse",
+    "OrderTimelineStage",
+    "OrderTimelineItem",
+    "OrderTimelineResponse",
 ]

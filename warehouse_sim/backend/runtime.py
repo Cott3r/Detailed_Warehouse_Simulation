@@ -16,6 +16,7 @@ from starlette.websockets import WebSocket
 from warehouse_sim.backend.schemas import (
     CheckpointSummaryDTO,
     EntityInspectorDetail,
+    OrderTimelineResponse,
     ProfileWithStatesDTO,
     SavedStateItem,
     WarehouseSnapshotPayload,
@@ -271,6 +272,24 @@ class ProfileRunner:
             zone_id=zone_id,
             state_id=state_id,
             sim_time=sim_time,
+        )
+
+    async def get_order_timeline(
+        self,
+        state_id: Optional[UUID] = None,
+        status: Optional[str] = None,
+        stage: Optional[str] = None,
+        limit: int = 500,
+        offset: int = 0,
+    ) -> OrderTimelineResponse:
+        """Returns all Picking Orders (PIOs) with continuous sim_time stage spans."""
+        return await asyncio.to_thread(
+            self.manager.get_order_timeline,
+            state_id=state_id,
+            status=status,
+            stage=stage,
+            limit=limit,
+            offset=offset,
         )
 
     def _inspect_entity_sync(

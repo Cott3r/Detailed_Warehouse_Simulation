@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import threading
 import time
@@ -29,9 +30,11 @@ from warehouse_sim.src.models import (
     OperatorType,
     OrderStatus,
     PickingOrder,
+    PickingOrderLine,
     RepackingOrder,
     RepackingStation,
     SimulationCheckpoint,
+    SimulationEventRecord,
     SimulationProfile,
     SimulationRunStatus,
     SimulationState,
@@ -54,7 +57,7 @@ from warehouse_sim.src.simulation.recorder import (
 )
 
 if TYPE_CHECKING:
-    from warehouse_sim.backend.schemas import ZoneDetailResponse
+    from warehouse_sim.backend.schemas import OrderTimelineResponse, ZoneDetailResponse
 
 logger = logging.getLogger(__name__)
 
@@ -1399,6 +1402,454 @@ class SimulationManager:
                     inbound_queues=inbound_queues,
                     outbound_queues=outbound_queues,
                     extra=extra,
+                )
+
+    def get_order_timeline(
+        self,
+        state_id: Optional[UUID] = None,
+        status: Optional[str] = None,
+        stage: Optional[str] = None,
+        limit: int = 500,
+        offset: int = 0,
+    ) -> OrderTimelineResponse:
+        """Returns all Picking Orders (PIOs) with continuous sim_time stage spans and essential summary fields."""
+        from warehouse_sim.backend.schemas import (
+            OrderTimelineItem,
+            OrderTimelineResponse,
+            OrderTimelineStage,
+        )
+
+        target_state_id = state_id or self._active_state_id
+        if target_state_id is None:
+            raise StateNotFoundError("No active state initialized and no state_id provided.")
+
+        with self._lock:
+            with self.db.unit_of_work() as uow:
+                st = uow.states.get_by_id(target_state_id)
+                if st is None:
+                    raise StateNotFoundError(f"State {target_state_id} not found.")
+
+                current_sim_time = float(st.sim_time)
+                profile_id_str = self._active_profile_name or st.state_name
+
+                # Batch single-pass queries (no N+1 database queries)
+                pios = uow.orders.get_picking_orders(target_state_id)
+                lines = list(
+                    uow.session.exec(
+                        select(PickingOrderLine).where(PickingOrderLine.state_id == target_state_id)
+                    ).all()
+                )
+                tpos = uow.orders.get_transport_orders(target_state_id)
+                rpos = uow.orders.get_repacking_orders(target_state_id)
+                stations = list(
+                    uow.session.exec(
+                        select(RepackingStation).where(RepackingStation.state_id == target_state_id)
+                    ).all()
+                )
+                events = list(
+                    uow.session.exec(
+                        select(SimulationEventRecord).where(
+                            SimulationEventRecord.state_id == target_state_id,
+                            SimulationEventRecord.event_type == "PIO_BATCH_GENERATED",
+                        )
+                    ).all()
+                )
+
+                # Build indexes
+                lines_by_pio: dict[UUID, list[PickingOrderLine]] = {}
+                for line in lines:
+                    lines_by_pio.setdefault(line.pio_id, []).append(line)
+
+                station_map: dict[UUID, str] = {s.id: s.station_code for s in stations}
+                rpo_map: dict[UUID, RepackingOrder] = {r.id: r for r in rpos}
+
+                tpos_by_pio: dict[UUID, list[TransportOrder]] = {}
+                for t in tpos:
+                    if t.related_pio_id is not None:
+                        tpos_by_pio.setdefault(t.related_pio_id, []).append(t)
+
+                corridor_b_tpos_by_rpo: dict[UUID, list[TransportOrder]] = {}
+                for t in tpos:
+                    if t.related_rpo_id is not None and (
+                        t.target_zone in ("PICKING_RESERVE", "ZONE_3_SCP_RESERVE")
+                        or (t.source_zone and t.source_zone.startswith(("RS-", "REP-", "ZONE_2")))
+                    ):
+                        corridor_b_tpos_by_rpo.setdefault(t.related_rpo_id, []).append(t)
+
+                creation_time_map: dict[str, float] = {}
+                for evt in events:
+                    try:
+                        payload = (
+                            json.loads(evt.payload_json)
+                            if isinstance(evt.payload_json, str)
+                            else evt.payload_json
+                        )
+                        order_numbers = payload.get("order_numbers", [])
+                        for num in order_numbers:
+                            creation_time_map[num] = float(evt.sim_time)
+                    except Exception:
+                        pass
+
+                items: list[OrderTimelineItem] = []
+
+                for pio in pios:
+                    # Created sim time
+                    created_sim_time = creation_time_map.get(
+                        pio.pio_number, max(0.0, float(pio.planned_start_time) - 120.0)
+                    )
+
+                    # Linked RPOs via TPOs
+                    pio_tpos = tpos_by_pio.get(pio.id, [])
+                    linked_rpo_ids = {
+                        t.related_rpo_id for t in pio_tpos if t.related_rpo_id is not None
+                    }
+                    linked_rpos = [rpo_map[r_id] for r_id in linked_rpo_ids if r_id in rpo_map]
+                    linked_rpo_count = len(linked_rpos)
+
+                    # Repacking start and end times
+                    repacking_start_time: Optional[float] = None
+                    repacking_end_time: Optional[float] = None
+                    if linked_rpos:
+                        candidate_starts: list[float] = []
+                        for r in linked_rpos:
+                            if r.actual_start_time is not None:
+                                candidate_starts.append(float(r.actual_start_time))
+                            else:
+                                for t in pio_tpos:
+                                    if t.related_rpo_id == r.id:
+                                        if t.start_time is not None:
+                                            candidate_starts.append(float(t.start_time))
+                                        elif t.release_time is not None:
+                                            candidate_starts.append(float(t.release_time))
+                                candidate_starts.append(float(pio.planned_start_time))
+                        repacking_start_time = (
+                            min(candidate_starts)
+                            if candidate_starts
+                            else float(pio.planned_start_time)
+                        )
+
+                        all_completed = all(r.status == OrderStatus.COMPLETED for r in linked_rpos)
+                        if all_completed:
+                            candidate_ends: list[float] = []
+                            for r in linked_rpos:
+                                for b_tpo in corridor_b_tpos_by_rpo.get(r.id, []):
+                                    if b_tpo.arrival_time is not None:
+                                        candidate_ends.append(float(b_tpo.arrival_time))
+                                    elif b_tpo.start_time is not None:
+                                        candidate_ends.append(float(b_tpo.start_time))
+                                if r.actual_finish_time is not None:
+                                    candidate_ends.append(float(r.actual_finish_time))
+                            if candidate_ends:
+                                repacking_end_time = max(candidate_ends)
+                            else:
+                                repacking_end_time = float(
+                                    pio.actual_start_time or pio.planned_start_time
+                                )
+                        else:
+                            repacking_end_time = None
+
+                    # Picking start and end times
+                    picking_start_time = (
+                        float(pio.actual_start_time)
+                        if pio.actual_start_time is not None
+                        else None
+                    )
+                    picking_end_time = (
+                        float(pio.actual_finish_time)
+                        if pio.actual_finish_time is not None
+                        else None
+                    )
+
+                    # Corridor D TPO (shipping)
+                    corridor_d_tpo: Optional[TransportOrder] = None
+                    for t in pio_tpos:
+                        if t.target_zone in ("SHIPPING_BUFFER", "ZONE_5_SHIPPING_BUFFER"):
+                            corridor_d_tpo = t
+                            break
+
+                    shipped_sim_time: Optional[float] = None
+                    if corridor_d_tpo is not None and corridor_d_tpo.status == OrderStatus.COMPLETED:
+                        shipped_sim_time = float(
+                            corridor_d_tpo.arrival_time
+                            or corridor_d_tpo.start_time
+                            or (pio.actual_finish_time or current_sim_time)
+                        )
+                    elif (
+                        corridor_d_tpo is None
+                        and pio.status == OrderStatus.COMPLETED
+                        and picking_end_time is not None
+                    ):
+                        shipped_sim_time = picking_end_time
+
+                    # Determine lifecycle_stage
+                    if pio.status == OrderStatus.BLOCKED:
+                        lifecycle_stage = "BLOCKED"
+                    elif corridor_d_tpo is not None and corridor_d_tpo.status == OrderStatus.COMPLETED:
+                        lifecycle_stage = "SHIPPED"
+                    elif (
+                        corridor_d_tpo is not None
+                        and corridor_d_tpo.status
+                        in (OrderStatus.IN_PROGRESS, OrderStatus.WAITING_FOR_TRANSPORT)
+                    ):
+                        lifecycle_stage = "SHIPPING"
+                    elif pio.status == OrderStatus.COMPLETED:
+                        lifecycle_stage = "SHIPPED"
+                    elif pio.status == OrderStatus.IN_PROGRESS:
+                        lifecycle_stage = "PICKING"
+                    elif (
+                        pio.status == OrderStatus.RELEASED
+                        or (
+                            linked_rpos
+                            and any(
+                                r.status in (OrderStatus.RELEASED, OrderStatus.IN_PROGRESS)
+                                for r in linked_rpos
+                            )
+                        )
+                    ):
+                        lifecycle_stage = "REPACKING"
+                    else:
+                        lifecycle_stage = "PLANNED"
+
+                    # Determine is_on_time
+                    if shipped_sim_time is not None:
+                        is_on_time = shipped_sim_time <= float(pio.latest_finish_time)
+                    elif pio.actual_finish_time is not None:
+                        is_on_time = float(pio.actual_finish_time) <= float(pio.latest_finish_time)
+                    elif pio.status == OrderStatus.BLOCKED:
+                        is_on_time = False
+                    else:
+                        is_on_time = current_sim_time <= float(pio.latest_finish_time)
+
+                    # Assemble stages
+                    stages: list[OrderTimelineStage] = []
+
+                    # Stage 1: PLANNED
+                    if lifecycle_stage == "PLANNED":
+                        p_status = "ACTIVE"
+                        p_start = created_sim_time
+                        p_end = current_sim_time
+                    elif (
+                        lifecycle_stage == "BLOCKED"
+                        and repacking_start_time is None
+                        and picking_start_time is None
+                    ):
+                        p_status = "BLOCKED"
+                        p_start = created_sim_time
+                        p_end = current_sim_time
+                    else:
+                        p_status = "COMPLETED"
+                        p_start = created_sim_time
+                        p_end = (
+                            repacking_start_time
+                            or picking_start_time
+                            or float(pio.planned_start_time)
+                        )
+
+                    stages.append(
+                        OrderTimelineStage(
+                            stage="PLANNED",
+                            status=p_status,
+                            start_sim_time=p_start,
+                            end_sim_time=p_end,
+                            duration_s=(
+                                round(p_end - p_start, 3)
+                                if (p_start is not None and p_end is not None)
+                                else None
+                            ),
+                        )
+                    )
+
+                    # Stage 2: REPACKING (if linked RPOs exist)
+                    if linked_rpo_count > 0:
+                        if repacking_start_time is None:
+                            r_status = "PENDING"
+                            r_start = None
+                            r_end = None
+                        elif repacking_end_time is not None:
+                            r_status = "COMPLETED"
+                            r_start = repacking_start_time
+                            r_end = repacking_end_time
+                        elif lifecycle_stage == "BLOCKED":
+                            r_status = "BLOCKED"
+                            r_start = repacking_start_time
+                            r_end = current_sim_time
+                        else:
+                            r_status = "ACTIVE"
+                            r_start = repacking_start_time
+                            r_end = current_sim_time
+
+                        stages.append(
+                            OrderTimelineStage(
+                                stage="REPACKING",
+                                status=r_status,
+                                start_sim_time=r_start,
+                                end_sim_time=r_end,
+                                duration_s=(
+                                    round(r_end - r_start, 3)
+                                    if (r_start is not None and r_end is not None)
+                                    else None
+                                ),
+                            )
+                        )
+
+                    # Stage 3: PICKING
+                    if picking_start_time is None:
+                        k_status = "PENDING"
+                        k_start = None
+                        k_end = None
+                    elif picking_end_time is not None:
+                        k_status = "COMPLETED"
+                        k_start = picking_start_time
+                        k_end = picking_end_time
+                    elif lifecycle_stage == "BLOCKED":
+                        k_status = "BLOCKED"
+                        k_start = picking_start_time
+                        k_end = current_sim_time
+                    else:
+                        k_status = "ACTIVE"
+                        k_start = picking_start_time
+                        k_end = current_sim_time
+
+                    stages.append(
+                        OrderTimelineStage(
+                            stage="PICKING",
+                            status=k_status,
+                            start_sim_time=k_start,
+                            end_sim_time=k_end,
+                            duration_s=(
+                                round(k_end - k_start, 3)
+                                if (k_start is not None and k_end is not None)
+                                else None
+                            ),
+                        )
+                    )
+
+                    # Stage 4: SHIPPING / SHIPPED
+                    if picking_end_time is None:
+                        s_stage = "SHIPPING"
+                        s_status = "PENDING"
+                        s_start = None
+                        s_end = None
+                    elif shipped_sim_time is not None:
+                        s_stage = "SHIPPED"
+                        s_status = "COMPLETED"
+                        s_start = picking_end_time
+                        s_end = shipped_sim_time
+                    else:
+                        s_stage = "SHIPPING"
+                        s_status = "ACTIVE"
+                        s_start = picking_end_time
+                        s_end = current_sim_time
+
+                    stages.append(
+                        OrderTimelineStage(
+                            stage=s_stage,
+                            status=s_status,
+                            start_sim_time=s_start,
+                            end_sim_time=s_end,
+                            duration_s=(
+                                round(s_end - s_start, 3)
+                                if (s_start is not None and s_end is not None)
+                                else None
+                            ),
+                        )
+                    )
+
+                    # Stage 5: BLOCKED (if blocked)
+                    if lifecycle_stage == "BLOCKED":
+                        stages.append(
+                            OrderTimelineStage(
+                                stage="BLOCKED",
+                                status="BLOCKED",
+                                start_sim_time=repacking_start_time or float(pio.planned_start_time),
+                                end_sim_time=None,
+                                duration_s=None,
+                            )
+                        )
+
+                    sku_count = len(lines_by_pio.get(pio.id, []))
+                    target_station_code = (
+                        station_map.get(pio.target_station_id)
+                        if pio.target_station_id
+                        else None
+                    )
+
+                    item = OrderTimelineItem(
+                        pio_id=pio.id,
+                        pio_number=pio.pio_number,
+                        status=pio.status,
+                        lifecycle_stage=lifecycle_stage,
+                        total_cases_required=pio.total_cases_required,
+                        total_cases_picked=pio.total_cases_picked,
+                        sku_count=sku_count,
+                        target_station_code=target_station_code,
+                        created_sim_time=created_sim_time,
+                        planned_start_time=float(pio.planned_start_time),
+                        planned_finish_time=float(pio.planned_finish_time),
+                        latest_finish_time=float(pio.latest_finish_time),
+                        actual_start_time=picking_start_time,
+                        actual_finish_time=picking_end_time,
+                        repacking_start_time=repacking_start_time,
+                        repacking_end_time=repacking_end_time,
+                        picking_start_time=picking_start_time,
+                        picking_end_time=picking_end_time,
+                        shipped_sim_time=shipped_sim_time,
+                        is_on_time=is_on_time,
+                        linked_rpo_count=linked_rpo_count,
+                        stages=stages,
+                    )
+                    items.append(item)
+
+                # Sort all items deterministically by (planned_start_time, pio_number)
+                items.sort(key=lambda x: (x.planned_start_time, x.pio_number))
+
+                total_orders = len(items)
+
+                # Compute counts_by_stage across all items
+                counts_by_stage: dict[str, int] = {
+                    "PLANNED": 0,
+                    "REPACKING": 0,
+                    "PICKING": 0,
+                    "SHIPPING": 0,
+                    "SHIPPED": 0,
+                    "BLOCKED": 0,
+                }
+                for it in items:
+                    counts_by_stage[it.lifecycle_stage] = (
+                        counts_by_stage.get(it.lifecycle_stage, 0) + 1
+                    )
+
+                # Filter if status or stage is provided
+                filtered_items = items
+                if status is not None:
+                    st_str = status.strip().upper()
+                    filtered_items = [
+                        it
+                        for it in filtered_items
+                        if (it.status.value.upper() == st_str or it.status.name.upper() == st_str)
+                    ]
+
+                if stage is not None:
+                    stage_str = stage.strip().upper()
+                    filtered_items = [
+                        it
+                        for it in filtered_items
+                        if it.lifecycle_stage.upper() == stage_str
+                    ]
+
+                filtered_orders_count = len(filtered_items)
+
+                # Apply offset and limit
+                paginated_items = filtered_items[offset : offset + limit]
+
+                return OrderTimelineResponse(
+                    profile_id=profile_id_str,
+                    state_id=target_state_id,
+                    current_sim_time=current_sim_time,
+                    total_orders=total_orders,
+                    filtered_orders_count=filtered_orders_count,
+                    counts_by_stage=counts_by_stage,
+                    orders=paginated_items,
                 )
 
     # -------------------------------------------------------------------------
