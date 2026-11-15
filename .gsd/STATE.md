@@ -1,21 +1,22 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-14 15:22
-> **Milestone**: `v2.0` (Complete & Archived)
+> **Last Updated**: 2026-11-15 11:09
+> **Milestone**: `v3.0` (Planned)
 
 ## Current Position
-- **Milestone**: `v2.0` — Complete
-- **Phase**: All 5 phases complete & verified
-- **Status**: Milestone `v2.0` archived and tagged
+- **Milestone**: `v3.0` — Parallel Corridor Lanes, Simplified Zone Overview, Zone Detail Routes & Order Timeline
+- **Phase**: Not started (Phase 1 of 5 next)
+- **Status**: Milestone planned
 
 ## Last Session Summary
-- Completed and verified **Phase 5** (`01-PLAN.md`–`05-PLAN.md`, 4/4 must-haves verified): disabled default auto-checkpoints (`ClockConfig.enable_auto_checkpoints = False`), removed Save State / Live-Replay toggle / `ReplayTimeline` from active UI while preserving background logic, widened `ZoneCard` & `foreignObject` containers, and enabled dynamic sum-based SVG `viewBox` sizing with full scrolling.
-- Added workspace rule [AGENTS.md](file:///home/gsoc-thomas/Documents/Master_Thesis/Detailed_Warehouse/AGENTS.md) forbidding polling of long-running background test tasks.
-- Archived Milestone `v2.0` into `.gsd/milestones/v2.0/` and `.gsd/milestones/v2.0-SUMMARY.md`.
+- Defined and planned Milestone `v3.0` (`Phases 1–5`):
+  - Corridor B (`n` = total Repacking Stations) and Corridor C (`m` = configured in warehouse profile, default = Picking Stations) parallel movement paths with 1 LU/lane capacity and deterministic queuing.
+  - Simplified Overview removing individual SKU/Pallet/Tray/Worker/Robot displays in favor of live operational summaries.
+  - Dedicated detail routes for all 5 Zones (High Bay Reserve, Repacking Stations, Picking Reserve, Picking Stations, Shipping Buffer).
+  - New continuous `sim_time` Order Processing Timeline route for all Picking Orders (PIOs).
 
 ## Blockers
 - None
 
 ## Next Steps
-1. Run `/new-milestone` to define the next milestone, or `/audit-milestone v2.0` to review milestone quality.
-2. Optional live smoke check: `uvicorn warehouse_sim.backend.main:app --port 8000` + `npm --prefix warehouse_sim/frontend run dev`.
+1. Run `/plan 1` to create Phase 1 execution plans (`Warehouse Config & Parallel Corridor Lane Logic`).
