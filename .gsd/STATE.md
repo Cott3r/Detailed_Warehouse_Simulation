@@ -1,23 +1,22 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-15 12:27
+> **Last Updated**: 2026-11-15 13:07
 > **Milestone**: `v3.0` (In Progress)
 
 ## Current Position
 - **Milestone**: `v3.0` — Parallel Corridor Lanes, Simplified Zone Overview, Zone Detail Routes & Order Timeline
-- **Phase**: 2 (`Backend Schemas, Order Timeline API & Lane Telemetry`)
-- **Task**: Planning complete (`01-PLAN.md`–`03-PLAN.md` across 3 waves)
-- **Status**: Ready for execution
+- **Phase**: 2 (completed)
+- **Task**: All tasks complete (`01-PLAN.md`–`03-PLAN.md`, `VERIFICATION.md`: `PASS`, `14/14` must-haves)
+- **Status**: Verified
 
 ## Last Session Summary
-- Phase 1 (`Warehouse Config & Parallel Corridor Lane Logic`) completed and verified (`11/11` must-haves `PASS`).
-- Researched Phase 2 (`RESEARCH.md`) and generated/verified 3 execution plans across 3 waves:
-  - `2.1`: Corridor Lane Telemetry & Snapshot Schemas (wave 1)
-  - `2.2`: Dedicated Zone Detail REST API & Uncapped Schemas (wave 2)
-  - `2.3`: Order Processing Timeline Schemas & Continuous Timeline REST API (wave 3)
+- Executed and independently verified **Phase 2** (`Backend Schemas, Order Timeline API & Lane Telemetry`):
+  - `2.1` (`6cbb4ea`, `091e313`): Extended `CorridorTelemetry` with `lane_count`, `queued_count`, and capped `queued_lus` across `recorder.py` and `backend/schemas.py`, preserving `< 64 KB` WebSocket frame caps and `100`-item snapshot caps.
+  - `2.2` (`efd8a83`, `992367d`, `8eeb3d8`): Added uncapped Zone Detail schemas and `GET /api/simulation/{profile_id}/zones/{zone_id}` supporting all 5 zones (`high-bay`, `repacking`, `picking-reserve`, `picking`, `shipping-buffer`) with full SKU, Pallet, Tray, Worker, Robot, and Station details.
+  - `2.3` (`0473533`, `7bacb71`): Added `OrderTimelineResponse`, `OrderTimelineItem`, and `OrderStageSpan` schemas + `GET /api/simulation/{profile_id}/orders/timeline` exposing continuous `sim_time` lifecycle stages (`Planned`, `Repacking/Stock Prep`, `Picking`, `Shipped`, `Blocked`) for all PIOs.
 
 ## Blockers
 - None
 
 ## Next Steps
-1. `/execute 2` — run all Phase 2 plans
+1. Proceed to Phase 3 (`Frontend Routing, Simplified Overview & Multi-Lane Corridors`): run `/plan 3`

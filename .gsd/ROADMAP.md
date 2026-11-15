@@ -21,7 +21,7 @@
 **Objective**: Add Corridor C path count configuration (`corridor_c_paths`, defaulting to `picking_robot.count`) in `config_schema.py` and YAML profiles; implement deterministic parallel lane occupancy (`1` LU per lane), entry queuing, and lane release on `TPO_ARRIVAL` for Corridors B and C in `SCPEngine` and `MovementRecorder`, preserving bit-for-bit determinism and rewind compatibility.
 
 ### Phase 2: Backend Schemas, Order Timeline API & Lane Telemetry
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 **Objective**: Extend `CorridorTelemetry` and `InTransitLU` schemas with `lane_count`, `lane_index`, and `queued_count`, and add REST endpoint(s) and schemas for the continuous PIO order-processing timeline (lifecycle stage timestamps and statuses across all PIOs).
 
 ### Phase 3: Frontend Routing, Simplified Overview & Multi-Lane Corridors
