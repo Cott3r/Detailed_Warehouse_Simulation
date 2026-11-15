@@ -6,13 +6,20 @@ import pytest
 from warehouse_sim.src.config_schema import load_warehouse_config
 from warehouse_sim.src.database import DatabaseManager
 from warehouse_sim.src.models import (
+    CheckpointType,
     CorridorId,
+    LoadingAidType,
     LUStateType,
     MovementLog,
+    OrderStatus,
+    PackagingVersion,
+    RepackingOrder,
+    StationType,
     StorageAreaType,
     TelemetrySample,
 )
 from warehouse_sim.src.simulation.bootstrap import initialize_state_from_config
+from warehouse_sim.src.simulation.clock import EventType, SimEvent
 from warehouse_sim.src.simulation.engine import SCPEngine
 from warehouse_sim.src.simulation.recorder import MovementRecorder
 
@@ -251,3 +258,122 @@ def test_engine_lane_recording_and_snapshot_reconstruction(test_db, default_conf
         matching_lus = [it for it in corr_b.in_transit_lus if it.lu_id == sample_log.lu_id]
         assert len(matching_lus) == 1
         assert matching_lus[0].lane_index == sample_log.lane_index
+
+
+def test_rewind_during_corridor_queuing_preserves_movement_log_lane_integrity(test_db, default_config):
+    """Verify that rewinding during active corridor queuing prunes future logs, reopens in-transit intervals while preserving lane_index, and re-running produces identical MovementLog rows."""
+    default_config.stations.repacking_robot.count = 1
+    default_config.stations.repacking_worker.count = 1
+    assert default_config.corridor_b_paths == 2
+    default_config.transport.repacking_to_picking_reserve_s = 15.0
+
+    with test_db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow, "default", "log_rewind_test", default_config, master_seed=42
+        )
+        state_id = state.id
+
+        hb_pallets = uow.inventory.get_loading_units(state_id, StorageAreaType.HIGH_BAY_RESERVE)
+        source_pallet = hb_pallets[0]
+        pallet_item = uow.inventory.get_loading_unit_items(source_pallet.id)[0]
+        pkv = uow.session.get(PackagingVersion, pallet_item.pkv_id)
+        pkv.cases_per_layer = 4
+        pkv.cases_per_pallet = 16
+        pkv.layers_per_pallet = 4
+        uow.inventory.save_packaging_version(pkv)
+        pallet_item.case_quantity = 16
+        pallet_item.layer_quantity = 4.0
+        uow.inventory.save_loading_unit_item(pallet_item)
+
+        stations = uow.stations.get_stations(state_id, StationType.REPACKING)
+        station = stations[0]
+        source_pallet.current_station_id = station.id
+        source_pallet.current_area_type = None
+        uow.inventory.save_loading_unit(source_pallet)
+
+        loading_aids = uow.inventory.get_loading_aids(state_id)
+        tray_aid = next(la for la in loading_aids if la.aid_type == LoadingAidType.TRAY)
+        cubatures = uow.inventory.get_cubatures(state_id)
+        tray_cub = next(c for c in cubatures if c.loading_aid_id == tray_aid.id)
+
+        rpo_id, rpo_seq = uow.states.generate_deterministic_id(state, "RPO")
+        rpo = RepackingOrder(
+            id=rpo_id,
+            state_id=state_id,
+            rpo_number=f"RPO-{rpo_seq:06d}",
+            item_id=pallet_item.item_id,
+            pkv_id=pkv.id,
+            source_lu_id=source_pallet.id,
+            target_station_id=station.id,
+            target_loading_aid_id=tray_aid.id,
+            target_cubature_id=tray_cub.id,
+            layers_to_repack=1,
+            cases_to_yield=4,
+            layers_completed=0,
+            status=OrderStatus.IN_PROGRESS,
+            actual_start_time=0.0,
+            planned_start_time=0.0,
+            estimated_duration=40.0,
+            planned_finish_time=40.0,
+            latest_finish_time=100.0,
+        )
+        uow.orders.save_repacking_order(rpo)
+
+        pr = uow.inventory.get_storage_area_by_type(state_id, StorageAreaType.PICKING_RESERVE)
+        pr.reserved_inbound_count += 4
+        uow.inventory.save_storage_area(pr)
+
+    engine = SCPEngine(state_id=state_id, config=default_config, db=test_db, auto_generate_pios=False)
+    engine.events.clear()
+    engine.schedule_event(
+        SimEvent(
+            sim_time=10.0,
+            priority=30,
+            sequence_id=1,
+            event_type=EventType.RPO_LAYER_COMPLETE,
+            entity_id=rpo.id,
+            payload={"layer": 1},
+        )
+    )
+
+    # 1. Run to t = 15.0 during active queuing
+    engine.run_slice(15.0)
+    ckpt = engine.create_checkpoint("ckpt_t15", CheckpointType.MANUAL)
+
+    # 2. Run forward to t = 50.0 (all 4 trays arrive)
+    engine.run_slice(50.0)
+
+    with test_db.unit_of_work() as uow:
+        logs_1 = uow.replay.get_movement_logs(state_id)
+        corr_b_logs_1 = [
+            (l.lu_barcode, l.corridor_id, l.state_type, l.enter_sim_time, l.exit_sim_time, l.lane_index)
+            for l in logs_1 if l.corridor_id == CorridorId.CORRIDOR_B
+        ]
+        assert len(corr_b_logs_1) == 4
+
+    # 3. Rewind to t = 15.0
+    engine.revert_to_checkpoint(ckpt.id)
+    assert round(engine.clock.sim_time, 6) == 15.0
+
+    with test_db.unit_of_work() as uow:
+        logs_rewound = uow.replay.get_movement_logs(state_id)
+        corr_b_rewound = [
+            (l.lu_barcode, l.corridor_id, l.state_type, l.enter_sim_time, l.exit_sim_time, l.lane_index)
+            for l in logs_rewound if l.corridor_id == CorridorId.CORRIDOR_B
+        ]
+        # At t = 15.0, only the 2 in-transit trays have logs, and their exit_sim_time is None (reopened)
+        assert len(corr_b_rewound) == 2
+        for item in corr_b_rewound:
+            assert item[4] is None  # exit_sim_time reopened
+            assert item[5] in (0, 1)  # lane_index preserved!
+
+    # 4. Run forward again to t = 50.0
+    engine.run_slice(50.0)
+
+    with test_db.unit_of_work() as uow:
+        logs_2 = uow.replay.get_movement_logs(state_id)
+        corr_b_logs_2 = [
+            (l.lu_barcode, l.corridor_id, l.state_type, l.enter_sim_time, l.exit_sim_time, l.lane_index)
+            for l in logs_2 if l.corridor_id == CorridorId.CORRIDOR_B
+        ]
+        assert corr_b_logs_1 == corr_b_logs_2
