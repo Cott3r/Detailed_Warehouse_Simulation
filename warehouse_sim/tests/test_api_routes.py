@@ -278,3 +278,127 @@ def test_inspect_entity(client: TestClient) -> None:
     resp_missing = client.get("/api/simulation/default_warehouse/entities/UNKNOWN_NON_EXISTENT")
     assert resp_missing.status_code == 404
     assert resp_missing.json()["detail"] == "Entity not found"
+
+
+def test_get_zone_detail_all_five_zones(client: TestClient) -> None:
+    """Verifies uncapped Zone details for all 5 warehouse zones."""
+    client.post("/api/profiles/load", json={"profile_name": "default_warehouse"})
+
+    # Zone 1: High Bay
+    resp_z1 = client.get("/api/simulation/default_warehouse/zones/ZONE_1_HIGH_BAY")
+    assert resp_z1.status_code == 200
+    z1_data = resp_z1.json()
+    assert z1_data["zone_id"] == "ZONE_1_HIGH_BAY"
+    assert z1_data["zone_name"] == "High Bay Pallet Reserve"
+    assert len(z1_data["stationary_lus"]) > 0
+    assert len(z1_data["sku_breakdown"]) > 0
+    assert z1_data["total_lus_count"] == len(z1_data["stationary_lus"])
+    assert z1_data["metrics"]["total_pallets"] > 0
+    assert len(z1_data["outbound_queues"]) == 1
+
+    # Zone 2: Repacking
+    resp_z2 = client.get("/api/simulation/default_warehouse/zones/ZONE_2_REPACKING")
+    assert resp_z2.status_code == 200
+    z2_data = resp_z2.json()
+    assert z2_data["zone_id"] == "ZONE_2_REPACKING"
+    assert z2_data["zone_name"] == "Repacking Stations"
+    assert len(z2_data["stations"]) == 3  # 2 robots + 1 worker in default_warehouse
+    robot_stations = [s for s in z2_data["stations"] if s["operator_type"] == "ROBOT"]
+    worker_stations = [s for s in z2_data["stations"] if s["operator_type"] == "WORKER"]
+    assert len(robot_stations) == 2
+    assert len(worker_stations) == 1
+    for st in z2_data["stations"]:
+        assert st["station_type"] == "REPACKING"
+        assert "status" in st
+    assert len(z2_data["inbound_queues"]) == 1
+    assert len(z2_data["outbound_queues"]) == 2
+
+    # Zone 3: SCP Reserve
+    resp_z3 = client.get("/api/simulation/default_warehouse/zones/ZONE_3_SCP_RESERVE")
+    assert resp_z3.status_code == 200
+    z3_data = resp_z3.json()
+    assert z3_data["zone_id"] == "ZONE_3_SCP_RESERVE"
+    assert z3_data["zone_name"] == "SCP Picking Reserve"
+    assert "hours_of_supply" in z3_data["metrics"]
+    assert "health_level" in z3_data["metrics"]
+    assert len(z3_data["stationary_lus"]) > 0
+    assert z3_data["total_lus_count"] == len(z3_data["stationary_lus"])
+    assert len(z3_data["inbound_queues"]) == 1
+    assert len(z3_data["outbound_queues"]) == 1
+
+    # Zone 4: Picking
+    resp_z4 = client.get("/api/simulation/default_warehouse/zones/ZONE_4_PICKING")
+    assert resp_z4.status_code == 200
+    z4_data = resp_z4.json()
+    assert z4_data["zone_id"] == "ZONE_4_PICKING"
+    assert z4_data["zone_name"] == "Picking Stations"
+    assert len(z4_data["stations"]) == 2  # picking_robot.count == 2
+    for st in z4_data["stations"]:
+        assert st["station_type"] == "PICKING"
+        assert st["operator_type"] == "ROBOT"
+        assert "status" in st
+    assert len(z4_data["inbound_queues"]) == 1
+    assert len(z4_data["outbound_queues"]) == 1
+
+    # Zone 5: Shipping Buffer
+    resp_z5 = client.get("/api/simulation/default_warehouse/zones/ZONE_5_SHIPPING_BUFFER")
+    assert resp_z5.status_code == 200
+    z5_data = resp_z5.json()
+    assert z5_data["zone_id"] == "ZONE_5_SHIPPING_BUFFER"
+    assert z5_data["zone_name"] == "Shipping Buffer"
+    assert "completed_pallets_count" in z5_data["metrics"]
+    assert "on_time_pct" in z5_data["metrics"]
+    assert len(z5_data["inbound_queues"]) == 1
+
+
+def test_get_zone_detail_aliases(client: TestClient) -> None:
+    """Verifies that friendly zone aliases map to canonical zone IDs."""
+    client.post("/api/profiles/load", json={"profile_name": "default_warehouse"})
+
+    alias_expectations = {
+        "high_bay": "ZONE_1_HIGH_BAY",
+        "repacking": "ZONE_2_REPACKING",
+        "scp_reserve": "ZONE_3_SCP_RESERVE",
+        "picking": "ZONE_4_PICKING",
+        "shipping": "ZONE_5_SHIPPING_BUFFER",
+    }
+    for alias, canonical_id in alias_expectations.items():
+        resp = client.get(f"/api/simulation/default_warehouse/zones/{alias}")
+        assert resp.status_code == 200, f"Alias {alias} failed with status {resp.status_code}"
+        data = resp.json()
+        assert data["zone_id"] == canonical_id
+
+
+def test_get_zone_detail_unknown_zone(client: TestClient) -> None:
+    """Verifies that unknown zone_id or profile_id returns HTTP 404."""
+    client.post("/api/profiles/load", json={"profile_name": "default_warehouse"})
+
+    # Unknown zone
+    resp = client.get("/api/simulation/default_warehouse/zones/unknown_zone_xyz")
+    assert resp.status_code == 404
+    assert "Unknown zone_id" in resp.json()["detail"]
+
+    # Unknown profile
+    resp_profile = client.get("/api/simulation/non_existent_profile/zones/ZONE_1_HIGH_BAY")
+    assert resp_profile.status_code == 404
+    assert "not found" in resp_profile.json()["detail"].lower()
+
+
+def test_get_zone_detail_replay_sim_time(client: TestClient) -> None:
+    """Verifies point-in-time zone reconstruction via sim_time query param."""
+    client.post("/api/profiles/load", json={"profile_name": "default_warehouse"})
+    client.post(
+        "/api/simulation/default_warehouse/control",
+        json={"action": "step", "step_seconds": 15.0},
+    )
+
+    # Reconstruct at sim_time=0.0
+    resp_0 = client.get("/api/simulation/default_warehouse/zones/ZONE_1_HIGH_BAY?sim_time=0.0")
+    assert resp_0.status_code == 200
+    data_0 = resp_0.json()
+    assert data_0["sim_time"] == 0.0
+
+    # Negative sim_time rejected with 422
+    resp_neg = client.get("/api/simulation/default_warehouse/zones/ZONE_1_HIGH_BAY?sim_time=-5.0")
+    assert resp_neg.status_code == 422
+    assert "sim_time" in resp_neg.json()["detail"]

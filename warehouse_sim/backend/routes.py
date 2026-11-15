@@ -20,6 +20,7 @@ from warehouse_sim.backend.schemas import (
     SimulationControlRequest,
     TimelineResponse,
     WarehouseSnapshotPayload,
+    ZoneDetailResponse,
 )
 from warehouse_sim.src.models import InvalidRewindTargetError
 from warehouse_sim.src.services.sim_service import (
@@ -268,5 +269,42 @@ async def get_entity_detail(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Entity not found",
         )
+    except StateNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+
+
+@api_router.get(
+    "/simulation/{profile_id}/zones/{zone_id}",
+    response_model=ZoneDetailResponse,
+)
+async def get_zone_detail(
+    profile_id: str,
+    zone_id: str,
+    sim_time: Optional[float] = Query(default=None, description="Point-in-time timestamp for historical reconstruction"),
+    state_id: Optional[UUID] = Query(default=None, description="Optional target state UUID"),
+    registry: RunnerRegistry = Depends(get_registry),
+) -> ZoneDetailResponse:
+    """Returns uncapped Zone details (SKUs, Pallets, Trays, Workers, Robots, Stations) for one of the 5 warehouse zones."""
+    if sim_time is not None and sim_time < 0.0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="sim_time must be greater than or equal to 0.0",
+        )
+
+    runner = registry.get_runner(profile_id)
+    if runner is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Profile runner '{profile_id}' not found.",
+        )
+
+    try:
+        return await runner.get_zone_detail(
+            zone_id=zone_id,
+            sim_time=sim_time,
+            state_id=state_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
     except StateNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
