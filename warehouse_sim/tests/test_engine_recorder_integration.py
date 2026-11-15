@@ -213,3 +213,41 @@ def test_restart_genesis_cleans_replay(test_db, default_config):
         samples_after = uow.replay.get_telemetry_samples(state_id)
         assert len(samples_after) == 1
         assert samples_after[0].sim_time == 0.0
+
+
+def test_engine_lane_recording_and_snapshot_reconstruction(test_db, default_config):
+    """Verify SCPEngine logs lane_index during execution and reconstructs InTransitLU with lane_index."""
+    with test_db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow, "default", "lane_integration_state", default_config, master_seed=42
+        )
+        state_id = state.id
+
+    engine = SCPEngine(state_id, default_config, test_db)
+    # Run slice long enough for repacking and corridor B movements to happen
+    engine.run_slice(150.0)
+
+    recorder = MovementRecorder()
+    with test_db.unit_of_work() as uow:
+        logs = uow.replay.get_movement_logs(state_id)
+        corridor_b_logs = [
+            l for l in logs
+            if l.state_type == LUStateType.IN_TRANSIT and l.corridor_id == CorridorId.CORRIDOR_B
+        ]
+        assert len(corridor_b_logs) > 0
+
+        # All corridor B movement logs must have a valid lane_index
+        for l in corridor_b_logs:
+            assert l.lane_index is not None
+            assert 0 <= l.lane_index < default_config.corridor_b_paths
+
+        # Pick one log and reconstruct snapshot during its transit interval
+        sample_log = corridor_b_logs[0]
+        mid_time = (sample_log.enter_sim_time + (sample_log.exit_sim_time or (sample_log.enter_sim_time + 5.0))) / 2.0
+        snap = recorder.reconstruct_snapshot_at(uow, state_id, target_sim_time=mid_time)
+        corr_b = snap.corridors[CorridorId.CORRIDOR_B]
+
+        # The sample LU should appear in in_transit_lus with matching lane_index
+        matching_lus = [it for it in corr_b.in_transit_lus if it.lu_id == sample_log.lu_id]
+        assert len(matching_lus) == 1
+        assert matching_lus[0].lane_index == sample_log.lane_index

@@ -818,3 +818,171 @@ def test_high_speed_aggregation_cap(db: DatabaseManager, base_setup: dict):
         assert corr_b_replay.high_speed_aggregated_mode is False
         assert corr_b_replay.active_transit_count == 60
         assert len(corr_b_replay.in_transit_lus) == 60
+
+
+def test_record_lu_transit_start_and_snapshot_lane_index(db: DatabaseManager, base_setup: dict):
+    """Verify record_lu_transit_start records lane_index and reconstruct_snapshot_at populates lane_index."""
+    recorder = MovementRecorder()
+    state = base_setup["state"]
+    tray_aid = base_setup["tray_aid"]
+    tray_cub = base_setup["tray_cub"]
+
+    with db.unit_of_work() as uow:
+        # Create 2 trays on different lanes
+        trays = []
+        for i in range(2):
+            lu = LoadingUnit(
+                id=uuid4(),
+                state_id=state.id,
+                lu_barcode=f"TRY-LANE-{i}",
+                loading_aid_id=tray_aid.id,
+                cubature_id=tray_cub.id,
+            )
+            uow.inventory.save_loading_unit(lu)
+            tpo = TransportOrder(
+                id=uuid4(),
+                state_id=state.id,
+                tpo_number=f"TPO-LANE-{i}",
+                lu_id=lu.id,
+                source_zone="RS-ROBOT-01",
+                target_zone="PICKING_RESERVE",
+                transit_duration_s=10.0,
+                start_time=10.0,
+                arrival_time=20.0,
+                lane_index=i,
+            )
+            uow.orders.save_transport_order(tpo)
+            ml = recorder.record_lu_transit_start(
+                uow,
+                lu,
+                tpo,
+                CorridorId.CORRIDOR_B,
+                start_sim_time=10.0,
+                end_sim_time=20.0,
+                lane_index=i,
+            )
+            assert ml.lane_index == i
+            trays.append((lu, tpo))
+
+        # Reconstruct snapshot at T=15.0
+        snap = recorder.reconstruct_snapshot_at(uow, state.id, target_sim_time=15.0)
+        corr_b = snap.corridors[CorridorId.CORRIDOR_B]
+        assert len(corr_b.in_transit_lus) == 2
+        lane_indices = {it.lane_index for it in corr_b.in_transit_lus}
+        assert lane_indices == {0, 1}
+
+
+def test_get_corridor_queued_count(db: DatabaseManager, base_setup: dict):
+    """Verify get_corridor_queued_count counts waiting TPOs in current and historical queries."""
+    recorder = MovementRecorder()
+    state = base_setup["state"]
+    tray_aid = base_setup["tray_aid"]
+    tray_cub = base_setup["tray_cub"]
+
+    with db.unit_of_work() as uow:
+        # Create 2 queued orders and 1 active in-progress order for Corridor C
+        for i in range(2):
+            lu = LoadingUnit(
+                id=uuid4(),
+                state_id=state.id,
+                lu_barcode=f"TRY-QC-{i}",
+                loading_aid_id=tray_aid.id,
+                cubature_id=tray_cub.id,
+                current_area_type=StorageAreaType.PICKING_RESERVE,
+            )
+            uow.inventory.save_loading_unit(lu)
+            tpo = TransportOrder(
+                id=uuid4(),
+                state_id=state.id,
+                tpo_number=f"TPO-QC-{i}",
+                status=OrderStatus.WAITING_FOR_TRANSPORT,
+                lu_id=lu.id,
+                source_zone="PICKING_RESERVE",
+                target_zone="PS-ROBOT-01",
+                transit_duration_s=10.0,
+                release_time=10.0,
+                start_time=None,
+                arrival_time=None,
+            )
+            uow.orders.save_transport_order(tpo)
+
+        # In-progress order that already started at 5.0
+        lu_prog = LoadingUnit(
+            id=uuid4(),
+            state_id=state.id,
+            lu_barcode="TRY-PROG-01",
+            loading_aid_id=tray_aid.id,
+            cubature_id=tray_cub.id,
+        )
+        uow.inventory.save_loading_unit(lu_prog)
+        tpo_prog = TransportOrder(
+            id=uuid4(),
+            state_id=state.id,
+            tpo_number="TPO-PROG-01",
+            status=OrderStatus.IN_PROGRESS,
+            lu_id=lu_prog.id,
+            source_zone="PICKING_RESERVE",
+            target_zone="PS-ROBOT-01",
+            transit_duration_s=10.0,
+            release_time=5.0,
+            start_time=5.0,
+            arrival_time=15.0,
+            lane_index=0,
+        )
+        uow.orders.save_transport_order(tpo_prog)
+
+        # Live query (target_sim_time=None)
+        assert recorder.get_corridor_queued_count(uow, state.id, CorridorId.CORRIDOR_C) == 2
+        # Historical query at T=12.0 (after release 10.0, not yet started)
+        assert recorder.get_corridor_queued_count(uow, state.id, CorridorId.CORRIDOR_C, target_sim_time=12.0) == 2
+        # Historical query at T=8.0 (before release 10.0)
+        assert recorder.get_corridor_queued_count(uow, state.id, CorridorId.CORRIDOR_C, target_sim_time=8.0) == 0
+
+
+def test_rewind_pruning_preserves_lane_index(db: DatabaseManager, base_setup: dict):
+    """Verify prune_after_rewind reopens active intervals while retaining lane_index."""
+    recorder = MovementRecorder()
+    state = base_setup["state"]
+    tray_aid = base_setup["tray_aid"]
+    tray_cub = base_setup["tray_cub"]
+
+    with db.unit_of_work() as uow:
+        lu = LoadingUnit(
+            id=uuid4(),
+            state_id=state.id,
+            lu_barcode="TRY-REWIND-01",
+            loading_aid_id=tray_aid.id,
+            cubature_id=tray_cub.id,
+        )
+        uow.inventory.save_loading_unit(lu)
+
+        tpo = TransportOrder(
+            id=uuid4(),
+            state_id=state.id,
+            tpo_number="TPO-REWIND-01",
+            lu_id=lu.id,
+            source_zone="RS-ROBOT-01",
+            target_zone="PICKING_RESERVE",
+            transit_duration_s=10.0,
+            start_time=10.0,
+            arrival_time=20.0,
+            lane_index=1,
+        )
+        uow.orders.save_transport_order(tpo)
+
+        recorder.record_lu_transit_start(
+            uow, lu, tpo, CorridorId.CORRIDOR_B, start_sim_time=10.0, end_sim_time=20.0, lane_index=1
+        )
+
+        # Rewind to T=15.0
+        recorder.prune_after_rewind(uow, state.id, target_sim_time=15.0)
+
+        # Reopen check: exit_sim_time should be None, lane_index should still be 1
+        stmt = select(MovementLog).where(
+            MovementLog.state_id == state.id,
+            MovementLog.lu_id == lu.id,
+        )
+        logs = list(uow.session.exec(stmt).all())
+        assert len(logs) == 1
+        assert logs[0].exit_sim_time is None
+        assert logs[0].lane_index == 1

@@ -94,6 +94,7 @@ class InTransitLU(BaseModel):
     start_sim_time: float
     end_sim_time: float
     progress: float = Field(..., ge=0.0, le=1.0)
+    lane_index: Optional[int] = Field(default=None, description="Corridor lane index (0-indexed)")
 
 
 class CorridorTelemetry(BaseModel):
@@ -407,6 +408,7 @@ class MovementRecorder:
         corridor_id: CorridorId,
         start_sim_time: float,
         end_sim_time: float,
+        lane_index: Optional[int] = None,
     ) -> MovementLog:
         """Closes prior open interval and logs start of corridor transit."""
         self._close_open_interval(uow, lu.state_id, lu.id, start_sim_time)
@@ -436,6 +438,7 @@ class MovementRecorder:
             exit_sim_time=end_sim_time,
             order_id=tpo.id,
             order_number=tpo.tpo_number,
+            lane_index=lane_index,
         )
         uow.replay.add_movement_log(log)
         uow.session.flush()
@@ -644,6 +647,43 @@ class MovementRecorder:
             uow.session.add(ml)
 
         uow.session.flush()
+
+    def get_corridor_queued_count(
+        self,
+        uow: any,
+        state_id: UUID,
+        corridor_id: CorridorId,
+        target_sim_time: Optional[float] = None,
+    ) -> int:
+        """Returns the number of queued loading units waiting for transport in corridor.
+
+        If target_sim_time is None, counts current WAITING_FOR_TRANSPORT orders.
+        If target_sim_time is specified, counts orders released by target_sim_time
+        that have not yet started (start_time is None or > target_sim_time).
+        """
+        tpos = uow.orders.get_transport_orders(state_id)
+        count = 0
+        for tpo in tpos:
+            try:
+                cid = self.resolve_corridor_id(tpo.source_zone, tpo.target_zone)
+            except Exception:
+                continue
+            if cid != corridor_id:
+                continue
+
+            if target_sim_time is None:
+                if tpo.status == OrderStatus.WAITING_FOR_TRANSPORT:
+                    count += 1
+            else:
+                rel_time = tpo.release_time if tpo.release_time is not None else 0.0
+                st_time = tpo.start_time
+                if (
+                    rel_time <= target_sim_time
+                    and (st_time is None or st_time > target_sim_time)
+                    and tpo.status != OrderStatus.CANCELLED
+                ):
+                    count += 1
+        return count
 
     # -----------------------------------------------------------------
     # Snapshot Reconstruction
@@ -1176,6 +1216,7 @@ class MovementRecorder:
                         start_sim_time=st_time,
                         end_sim_time=en_time,
                         progress=round(progress, 6),
+                        lane_index=ml.lane_index,
                     )
                 )
 
