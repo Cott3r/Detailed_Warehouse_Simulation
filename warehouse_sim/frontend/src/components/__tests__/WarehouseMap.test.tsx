@@ -1,8 +1,14 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, within } from '@testing-library/react';
+import { MemoryRouter, Routes, Route, useLocation } from 'react-router-dom';
 import { WarehouseMap } from '../WarehouseMap';
 import { useSimStore } from '../../store/useSimStore';
 import type { WarehouseSnapshotPayload } from '../../types/warehouse';
+
+function LocationProbe() {
+  const location = useLocation();
+  return <div data-testid="current-route-path">{location.pathname}</div>;
+}
 
 const mockSnapshot: WarehouseSnapshotPayload = {
   profile_id: 'default_warehouse',
@@ -156,6 +162,9 @@ const mockSnapshot: WarehouseSnapshotPayload = {
       active_transit_count: 1,
       flow_rate_lus_per_min: 10.0,
       high_speed_aggregated_mode: false,
+      lane_count: null,
+      queued_count: 0,
+      queued_lus: [],
       in_transit_lus: [
         {
           lu_id: 'lu-transit-pallet-01',
@@ -176,6 +185,7 @@ const mockSnapshot: WarehouseSnapshotPayload = {
           start_sim_time: 100,
           end_sim_time: 200,
           progress: 0.5,
+          lane_index: null,
         },
       ],
     },
@@ -188,6 +198,9 @@ const mockSnapshot: WarehouseSnapshotPayload = {
       active_transit_count: 0,
       flow_rate_lus_per_min: 0,
       high_speed_aggregated_mode: false,
+      lane_count: null,
+      queued_count: 0,
+      queued_lus: [],
       in_transit_lus: [],
     },
     CORRIDOR_B: {
@@ -199,6 +212,9 @@ const mockSnapshot: WarehouseSnapshotPayload = {
       active_transit_count: 1,
       flow_rate_lus_per_min: 15.0,
       high_speed_aggregated_mode: false,
+      lane_count: 1,
+      queued_count: 0,
+      queued_lus: [],
       in_transit_lus: [
         {
           lu_id: 'lu-transit-tray-01',
@@ -219,6 +235,7 @@ const mockSnapshot: WarehouseSnapshotPayload = {
           start_sim_time: 110,
           end_sim_time: 210,
           progress: 0.3,
+          lane_index: 0,
         },
       ],
     },
@@ -231,6 +248,9 @@ const mockSnapshot: WarehouseSnapshotPayload = {
       active_transit_count: 0,
       flow_rate_lus_per_min: 0,
       high_speed_aggregated_mode: false,
+      lane_count: 1,
+      queued_count: 0,
+      queued_lus: [],
       in_transit_lus: [],
     },
     CORRIDOR_D: {
@@ -242,6 +262,9 @@ const mockSnapshot: WarehouseSnapshotPayload = {
       active_transit_count: 1,
       flow_rate_lus_per_min: 5.0,
       high_speed_aggregated_mode: false,
+      lane_count: null,
+      queued_count: 0,
+      queued_lus: [],
       in_transit_lus: [
         {
           lu_id: 'lu-transit-pallet-02',
@@ -262,11 +285,24 @@ const mockSnapshot: WarehouseSnapshotPayload = {
           start_sim_time: 120,
           end_sim_time: 220,
           progress: 0.7,
+          lane_index: null,
         },
       ],
     },
   },
 };
+
+function renderWithRouter(ui: React.ReactElement, initialEntry = '/') {
+  return render(
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <LocationProbe />
+      <Routes>
+        <Route path="/" element={ui} />
+        <Route path="/zones/:slug" element={<div>Zone Detail Route</div>} />
+      </Routes>
+    </MemoryRouter>
+  );
+}
 
 describe('WarehouseMap Component', () => {
   beforeEach(() => {
@@ -280,21 +316,18 @@ describe('WarehouseMap Component', () => {
   });
 
   it('renders all 5 color-coded Zones on the 2188x700 canvas with viewBox scrolling', () => {
-    render(<WarehouseMap />);
+    renderWithRouter(<WarehouseMap />);
 
-    // Top SVG canvas exists with coordinate viewBox 0 0 2188 700 and explicit width/height
     const svg = screen.getByTestId('warehouse-map-svg');
     expect(svg).toBeInTheDocument();
     expect(svg).toHaveAttribute('viewBox', '0 0 2188 700');
     expect(svg).toHaveAttribute('width', '2188');
     expect(svg).toHaveAttribute('height', '700');
 
-    // Scroll container wraps the SVG canvas
     const scrollContainer = screen.getByTestId('warehouse-map-scroll-container');
     expect(scrollContainer).toBeInTheDocument();
     expect(scrollContainer).toHaveClass('overflow-auto');
 
-    // All 5 Zone containers and Zone Cards are rendered with widened dimensions
     const zone1 = screen.getByTestId('zone-container-ZONE_1_HIGH_BAY');
     expect(zone1).toBeInTheDocument();
     expect(zone1).toHaveAttribute('width', '280');
@@ -331,10 +364,58 @@ describe('WarehouseMap Component', () => {
     expect(screen.getByText('SHIPPING BUFFER')).toBeInTheDocument();
   });
 
-  it('renders all 4 Corridors (5 directional lanes) with identifiers', () => {
-    render(<WarehouseMap />);
+  it('omits individual station, SKU, and LU tokens from all 5 overview zone containers', () => {
+    renderWithRouter(<WarehouseMap />);
 
-    // 5 directional corridor lanes rendered
+    const zone1 = screen.getByTestId('zone-container-ZONE_1_HIGH_BAY');
+    expect(within(zone1).queryByTestId('sku-abc-SKU-001')).not.toBeInTheDocument();
+    expect(within(zone1).queryByTestId('pallet-token-lu-hb-01')).not.toBeInTheDocument();
+
+    const zone2 = screen.getByTestId('zone-container-ZONE_2_REPACKING');
+    expect(within(zone2).queryByTestId('repack-station-RS-ROBOT-01')).not.toBeInTheDocument();
+    expect(within(zone2).queryByText('RS-ROBOT-01')).not.toBeInTheDocument();
+    expect(within(zone2).queryByText('RPO-100')).not.toBeInTheDocument();
+
+    const zone3 = screen.getByTestId('zone-container-ZONE_3_SCP_RESERVE');
+    expect(within(zone3).queryByTestId('tray-token-tray-sample-01')).not.toBeInTheDocument();
+
+    const zone4 = screen.getByTestId('zone-container-ZONE_4_PICKING');
+    expect(within(zone4).queryByTestId('pick-station-PS-ROBOT-01')).not.toBeInTheDocument();
+    expect(within(zone4).queryByText('PS-ROBOT-01')).not.toBeInTheDocument();
+    expect(within(zone4).queryByText('PIO-500')).not.toBeInTheDocument();
+
+    const zone5 = screen.getByTestId('zone-container-ZONE_5_SHIPPING_BUFFER');
+    expect(within(zone5).queryByTestId('pallet-token-lu-shipped-01')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['zone-card-high-bay', '/zones/high-bay'],
+    ['zone-card-repacking', '/zones/repacking'],
+    ['zone-card-picking-reserve', '/zones/picking-reserve'],
+    ['zone-card-picking', '/zones/picking'],
+    ['zone-card-shipping-buffer', '/zones/shipping-buffer'],
+  ])(
+    'navigates to %s -> %s when ZoneCard is clicked inside router context',
+    (cardTestId, expectedRoute) => {
+      renderWithRouter(<WarehouseMap />);
+
+      fireEvent.click(screen.getByTestId(cardTestId));
+      expect(screen.getByTestId('current-route-path')).toHaveTextContent(expectedRoute);
+      expect(screen.getByText('Zone Detail Route')).toBeInTheDocument();
+    }
+  );
+
+  it('renders safely outside Router context without crashing and supports onNavigateZone callback', () => {
+    const onNavigateZone = vi.fn();
+    render(<WarehouseMap onNavigateZone={onNavigateZone} />);
+
+    fireEvent.click(screen.getByTestId('zone-card-repacking'));
+    expect(onNavigateZone).toHaveBeenCalledWith('/zones/repacking');
+  });
+
+  it('renders all 4 Corridors (5 directional lanes) with identifiers', () => {
+    renderWithRouter(<WarehouseMap />);
+
     expect(screen.getByTestId('corridor-CORRIDOR_A_FORWARD')).toBeInTheDocument();
     expect(screen.getByTestId('corridor-CORRIDOR_A_RETURN')).toBeInTheDocument();
     expect(screen.getByTestId('corridor-CORRIDOR_B')).toBeInTheDocument();
@@ -342,21 +423,91 @@ describe('WarehouseMap Component', () => {
     expect(screen.getByTestId('corridor-CORRIDOR_D')).toBeInTheDocument();
   });
 
+  it('renders multi-lane Corridor B and C tracks, lane-positioned LUs, and queue badge while preserving 2188x700 viewBox', () => {
+    const multiLaneSnapshot: WarehouseSnapshotPayload = {
+      ...mockSnapshot,
+      corridors: {
+        ...mockSnapshot.corridors,
+        CORRIDOR_B: {
+          ...mockSnapshot.corridors.CORRIDOR_B,
+          lane_count: 3,
+          queued_count: 4,
+          in_transit_lus: [
+            {
+              ...mockSnapshot.corridors.CORRIDOR_B.in_transit_lus[0],
+              lane_index: 2,
+            },
+          ],
+        },
+        CORRIDOR_C: {
+          ...mockSnapshot.corridors.CORRIDOR_C,
+          lane_count: 2,
+          queued_count: 0,
+        },
+      },
+    };
+
+    renderWithRouter(<WarehouseMap snapshot={multiLaneSnapshot} />);
+
+    const svg = screen.getByTestId('warehouse-map-svg');
+    expect(svg).toHaveAttribute('viewBox', '0 0 2188 700');
+    expect(svg).toHaveAttribute('width', '2188');
+    expect(svg).toHaveAttribute('height', '700');
+
+    const corridorB = screen.getByTestId('corridor-CORRIDOR_B');
+    expect(corridorB).toHaveAttribute('data-lane-count', '3');
+    expect(within(corridorB).getByTestId('corridor-lane-track-0')).toBeInTheDocument();
+    expect(within(corridorB).getByTestId('corridor-lane-track-1')).toBeInTheDocument();
+    expect(within(corridorB).getByTestId('corridor-lane-track-2')).toBeInTheDocument();
+
+    const queueBadge = within(corridorB).getByTestId('corridor-queue-badge');
+    expect(queueBadge).toHaveTextContent('Queued: 4');
+
+    const trayToken = within(corridorB).getByTestId('tray-token-lu-transit-tray-01');
+    expect(trayToken).toHaveAttribute('data-lane-index', '2');
+    expect(trayToken).toHaveAttribute('data-resolved-lane', '2');
+
+    const corridorC = screen.getByTestId('corridor-CORRIDOR_C');
+    expect(corridorC).toHaveAttribute('data-lane-count', '2');
+    expect(within(corridorC).getByTestId('corridor-lane-track-0')).toBeInTheDocument();
+    expect(within(corridorC).getByTestId('corridor-lane-track-1')).toBeInTheDocument();
+  });
+
+  it('derives fallback multi-lane counts from station counts when corridors omit Corridor B/C', () => {
+    const partialCorridorsSnapshot: WarehouseSnapshotPayload = {
+      ...mockSnapshot,
+      repacking_stations: [
+        mockSnapshot.repacking_stations[0],
+        { ...mockSnapshot.repacking_stations[0], station_id: 'RS-2', station_code: 'RS-2' },
+        { ...mockSnapshot.repacking_stations[0], station_id: 'RS-3', station_code: 'RS-3' },
+      ],
+      picking_stations: [
+        mockSnapshot.picking_stations[0],
+        { ...mockSnapshot.picking_stations[0], station_id: 'PS-2', station_code: 'PS-2' },
+      ],
+      corridors: {} as WarehouseSnapshotPayload['corridors'],
+    };
+
+    renderWithRouter(<WarehouseMap snapshot={partialCorridorsSnapshot} />);
+
+    expect(screen.getByTestId('corridor-CORRIDOR_B')).toHaveAttribute('data-lane-count', '3');
+    expect(screen.getByTestId('corridor-CORRIDOR_C')).toHaveAttribute('data-lane-count', '2');
+  });
+
   it('renders Warehouse Status HUD overlay with profile, sim time, transit count, and status', () => {
-    render(<WarehouseMap />);
+    renderWithRouter(<WarehouseMap />);
 
     const hud = screen.getByTestId('warehouse-status-hud');
     expect(hud).toBeInTheDocument();
 
     expect(screen.getByTestId('hud-profile-badge')).toHaveTextContent('default_warehouse');
     expect(screen.getByTestId('hud-sim-time')).toHaveTextContent('00:02:05');
-    // Total in transit across corridors: 1 (A forward) + 0 (A return) + 1 (B) + 0 (C) + 1 (D) = 3 LUs
     expect(screen.getByTestId('hud-in-transit-count')).toHaveTextContent('3 LUs');
     expect(screen.getByTestId('hud-aggregation-status')).toHaveTextContent('DISCRETE TOKENS (30Hz)');
   });
 
   it('displays high-speed aggregation badge in HUD when speed multiplier is >= 1000', () => {
-    render(<WarehouseMap speedMultiplier={1000} />);
+    renderWithRouter(<WarehouseMap speedMultiplier={1000} />);
 
     const badge = screen.getByTestId('hud-aggregation-status');
     expect(badge).toHaveTextContent('HIGH-SPEED AGGREGATION ACTIVE');
@@ -365,9 +516,8 @@ describe('WarehouseMap Component', () => {
   it('dispatches selectEntity when an in-transit LU token is clicked', () => {
     const selectEntitySpy = vi.fn();
 
-    render(<WarehouseMap onSelectEntity={selectEntitySpy} />);
+    renderWithRouter(<WarehouseMap onSelectEntity={selectEntitySpy} />);
 
-    // Pallet token in Corridor A Forward
     const palletToken = screen.getByTestId('pallet-token-lu-transit-pallet-01');
     expect(palletToken).toBeInTheDocument();
 
@@ -375,22 +525,8 @@ describe('WarehouseMap Component', () => {
     expect(selectEntitySpy).toHaveBeenCalledWith('lu-transit-pallet-01', 'LU');
   });
 
-  it('dispatches selectEntity when a station card is clicked', () => {
-    const selectEntitySpy = vi.fn();
-
-    render(<WarehouseMap onSelectEntity={selectEntitySpy} />);
-
-    // Repacking station RS-ROBOT-01 card
-    const stationCard = screen.getByTestId('repack-station-RS-ROBOT-01');
-    expect(stationCard).toBeInTheDocument();
-
-    const stationButton = screen.getByRole('button', { name: 'RS-ROBOT-01' });
-    fireEvent.click(stationButton);
-    expect(selectEntitySpy).toHaveBeenCalledWith('RS-ROBOT-01', 'STATION');
-  });
-
   it('renders empty skeleton placeholder when snapshot is null', () => {
-    render(<WarehouseMap snapshot={null} />);
+    renderWithRouter(<WarehouseMap snapshot={null} />);
 
     expect(screen.getByTestId('warehouse-map-skeleton')).toBeInTheDocument();
     const skeletonSvg = screen.getByTestId('warehouse-skeleton-svg');
@@ -400,7 +536,6 @@ describe('WarehouseMap Component', () => {
     expect(skeletonSvg).toHaveAttribute('height', '700');
     expect(screen.getByText(/awaiting simulation telemetry stream/i)).toBeInTheDocument();
 
-    // Active canvas and HUD are NOT rendered in skeleton state
     expect(screen.queryByTestId('warehouse-map-canvas')).not.toBeInTheDocument();
     expect(screen.queryByTestId('warehouse-status-hud')).not.toBeInTheDocument();
   });
