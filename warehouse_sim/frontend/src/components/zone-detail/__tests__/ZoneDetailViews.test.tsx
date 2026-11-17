@@ -530,6 +530,56 @@ describe('ZoneDetailViews', () => {
       fireEvent.click(screen.getByTestId('station-lu-link-PS-ROBOT-01'));
       expect(onSelectEntity).toHaveBeenCalledWith('lu-pick-1', 'LU');
     });
+
+    it('renders cleanly when order_details.customer_number is null (real PickingOrder payload)', () => {
+      const onSelectEntity = vi.fn();
+      const detail = makeZoneDetail('ZONE_4_PICKING', {
+        metrics: {
+          total_stations: 1,
+          busy_stations: 1,
+          idle_stations: 0,
+          robot_stations: 1,
+          worker_stations: 0,
+        },
+        stations: [
+          makeStationDetail({
+            station_id: 'st-p-real',
+            station_code: 'PS-ROBOT-01',
+            station_type: 'PICKING',
+            operator_type: 'ROBOT',
+            status: 'PICKING',
+            is_busy: true,
+            active_order_id: 'pio-real-1',
+            active_order_number: 'PIO-000001',
+            order_type: 'PIO',
+            progress_completed: 4,
+            progress_total: 12,
+            progress_pct: 33.33,
+            order_details: {
+              order_id: 'pio-real-1',
+              pio_number: 'PIO-000001',
+              customer_number: null,
+              status: 'IN_PROGRESS',
+              cases_picked: 4,
+              cases_required: 12,
+            },
+          }),
+        ],
+      });
+
+      render(
+        <ZoneSpecificViewRouter detail={detail} onSelectEntity={onSelectEntity} />
+      );
+
+      expect(screen.getByTestId('zone-view-picking')).toBeInTheDocument();
+      expect(screen.queryByText(/Customer:/i)).not.toBeInTheDocument();
+      expect(screen.getByText('4 / 12')).toBeInTheDocument();
+
+      const pioLink = screen.getByTestId('station-order-link-PS-ROBOT-01');
+      expect(pioLink).toHaveTextContent('PIO-000001');
+      fireEvent.click(pioLink);
+      expect(onSelectEntity).toHaveBeenCalledWith('pio-real-1', 'PIO');
+    });
   });
 
   describe('Zone 5 (ZONE_5_SHIPPING_BUFFER)', () => {

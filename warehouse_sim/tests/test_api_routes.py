@@ -484,3 +484,80 @@ def test_get_order_timeline_unknown_profile(client: TestClient) -> None:
     assert resp.status_code == 404
     assert "not found" in resp.json()["detail"].lower()
 
+
+def test_get_zone_detail_active_repacking_and_picking_stations(client: TestClient) -> None:
+    """Verifies Zone 2 & Zone 4 return HTTP 200 with valid order_details when stations are active."""
+    load_resp = client.post("/api/profiles/load", json={"profile_name": "default_warehouse"})
+    assert load_resp.status_code == 200
+
+    gen_resp = client.post(
+        "/api/simulation/default_warehouse/orders/generate",
+        json={"count": 10},
+    )
+    assert gen_resp.status_code == 200
+
+    repacking_active_time: float | None = None
+    picking_active_time: float | None = None
+
+    for _ in range(30):
+        step_resp = client.post(
+            "/api/simulation/default_warehouse/control",
+            json={"action": "step", "step_seconds": 60.0},
+        )
+        assert step_resp.status_code == 200
+
+        z2_resp = client.get("/api/simulation/default_warehouse/zones/ZONE_2_REPACKING")
+        assert z2_resp.status_code == 200, z2_resp.text
+        z2_data = z2_resp.json()
+        active_z2 = [st for st in z2_data["stations"] if st["active_order_id"] is not None]
+        if active_z2 and repacking_active_time is None:
+            st = active_z2[0]
+            details = st["order_details"]
+            assert details is not None
+            assert isinstance(details["layers_completed"], int)
+            assert isinstance(details["cases_yielded"], int)
+            assert details["layers_to_repack"] >= 1
+            assert details["cases_to_yield"] >= 0
+            ent_resp = client.get(
+                f"/api/simulation/default_warehouse/entities/{st['active_order_id']}"
+            )
+            assert ent_resp.status_code == 200
+            repacking_active_time = z2_data["sim_time"]
+
+        z4_resp = client.get("/api/simulation/default_warehouse/zones/ZONE_4_PICKING")
+        assert z4_resp.status_code == 200, z4_resp.text
+        z4_data = z4_resp.json()
+        active_z4 = [st for st in z4_data["stations"] if st["active_order_id"] is not None]
+        if active_z4 and picking_active_time is None:
+            st = active_z4[0]
+            details = st["order_details"]
+            assert details is not None
+            assert isinstance(details["cases_picked"], int)
+            assert isinstance(details["cases_required"], int)
+            assert details.get("customer_number") is None
+            ent_resp = client.get(
+                f"/api/simulation/default_warehouse/entities/{st['active_order_id']}"
+            )
+            assert ent_resp.status_code == 200
+            picking_active_time = z4_data["sim_time"]
+
+        if repacking_active_time is not None and picking_active_time is not None:
+            break
+
+    assert repacking_active_time is not None, "Expected at least one active Repacking station"
+    assert picking_active_time is not None, "Expected at least one active Picking station"
+
+    # Verify historical replay reconstruction (?sim_time=...) at active timestamps
+    z2_replay = client.get(
+        f"/api/simulation/default_warehouse/zones/ZONE_2_REPACKING?sim_time={repacking_active_time}"
+    )
+    assert z2_replay.status_code == 200
+    assert z2_replay.json()["sim_time"] == repacking_active_time
+
+    z4_replay = client.get(
+        f"/api/simulation/default_warehouse/zones/ZONE_4_PICKING?sim_time={picking_active_time}"
+    )
+    assert z4_replay.status_code == 200
+    assert z4_replay.json()["sim_time"] == picking_active_time
+
+
