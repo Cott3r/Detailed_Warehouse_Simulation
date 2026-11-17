@@ -1142,14 +1142,22 @@ class SimulationManager:
                             rpo = uow.session.get(RepackingOrder, active_order_id)
                             if rpo:
                                 active_order_num = rpo.rpo_number
+                                effective_layers = (
+                                    c.progress_completed if c else rpo.layers_completed
+                                )
+                                cases_per_layer = (
+                                    (rpo.cases_to_yield // rpo.layers_to_repack)
+                                    if rpo.layers_to_repack
+                                    else 0
+                                )
                                 order_details = {
                                     "order_id": str(rpo.id),
                                     "rpo_number": rpo.rpo_number,
                                     "item_id": str(rpo.item_id) if rpo.item_id else None,
                                     "layers_to_repack": rpo.layers_to_repack,
-                                    "layers_completed": rpo.layers_completed,
+                                    "layers_completed": effective_layers,
                                     "cases_to_yield": rpo.cases_to_yield,
-                                    "cases_yielded": rpo.cases_yielded,
+                                    "cases_yielded": effective_layers * cases_per_layer,
                                     "status": rpo.status.value if hasattr(rpo.status, "value") else str(rpo.status),
                                 }
 
@@ -1272,7 +1280,7 @@ class SimulationManager:
                                 order_details = {
                                     "order_id": str(pio.id),
                                     "pio_number": pio.pio_number,
-                                    "customer_number": pio.customer_number,
+                                    "customer_number": getattr(pio, "customer_number", None),
                                     "status": pio.status.value if hasattr(pio.status, "value") else str(pio.status),
                                     "cases_required": c.progress_total if c else 1,
                                     "cases_picked": c.progress_completed if c else 0,
