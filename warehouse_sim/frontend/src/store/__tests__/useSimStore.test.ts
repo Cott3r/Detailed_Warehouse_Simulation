@@ -4,7 +4,9 @@ import { api } from '../../services/api';
 import type {
   EntityInspectorDetail,
   GenerateOrdersResponse,
+  OrderTimelineResponse,
   WarehouseSnapshotPayload,
+  ZoneDetailResponse,
 } from '../../types/warehouse';
 
 const mockSnapshot: WarehouseSnapshotPayload = {
@@ -441,5 +443,187 @@ describe('Zustand Simulation Store (src/store/useSimStore.ts)', () => {
     // 3. generateOrders triggers fetchTimeline
     await useSimStore.getState().generateOrders({ count: 2 });
     expect(timelineSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('fetchZoneDetail populates zoneDetail, forwards activeStateId and simTime, and handles errors', async () => {
+    // Early return when no activeProfileId
+    const zoneSpy = vi.spyOn(api, 'getZoneDetail');
+    await useSimStore.getState().fetchZoneDetail('high-bay');
+    expect(zoneSpy).not.toHaveBeenCalled();
+
+    const mockZoneDetail: ZoneDetailResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      sim_time: 100.0,
+      sim_time_formatted: '00:01:40',
+      zone_id: 'ZONE_1_HIGH_BAY',
+      zone_name: 'High Bay Reserve',
+      metrics: { total_pallets: 100 },
+      sku_breakdown: [],
+      stationary_lus: [],
+      total_lus_count: 100,
+      stations: [],
+      inbound_queues: [],
+      outbound_queues: [],
+      extra: {},
+    };
+
+    useSimStore.setState({
+      activeProfileId: 'default_warehouse',
+      activeStateId: 'state-uuid-1',
+    });
+    zoneSpy.mockResolvedValueOnce(mockZoneDetail);
+
+    const pending = useSimStore.getState().fetchZoneDetail('high-bay', 100.0);
+    expect(useSimStore.getState().isLoadingZoneDetail).toBe(true);
+    await pending;
+
+    expect(zoneSpy).toHaveBeenCalledWith('default_warehouse', 'high-bay', {
+      simTime: 100.0,
+      stateId: 'state-uuid-1',
+    });
+    expect(useSimStore.getState().zoneDetail).toEqual(mockZoneDetail);
+    expect(useSimStore.getState().isLoadingZoneDetail).toBe(false);
+    expect(useSimStore.getState().lastError).toBeNull();
+
+    // Error handling
+    zoneSpy.mockRejectedValueOnce(new Error('Zone not found'));
+    await useSimStore.getState().fetchZoneDetail('unknown-zone');
+    expect(useSimStore.getState().isLoadingZoneDetail).toBe(false);
+    expect(useSimStore.getState().lastError).toBe('Zone not found');
+  });
+
+  it('fetchOrderTimeline populates orderTimeline, forwards filters, and handles errors', async () => {
+    const timelineSpy = vi.spyOn(api, 'getOrderTimeline');
+    await useSimStore.getState().fetchOrderTimeline();
+    expect(timelineSpy).not.toHaveBeenCalled();
+
+    const mockOrderTimeline: OrderTimelineResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      current_sim_time: 100.0,
+      total_orders: 12,
+      filtered_orders_count: 3,
+      counts_by_stage: { PICKING: 3 },
+      orders: [],
+    };
+
+    useSimStore.setState({
+      activeProfileId: 'default_warehouse',
+      activeStateId: 'state-uuid-1',
+    });
+    timelineSpy.mockResolvedValueOnce(mockOrderTimeline);
+
+    const pending = useSimStore.getState().fetchOrderTimeline({
+      status: 'IN_PROGRESS',
+      stage: 'PICKING',
+      limit: 25,
+      offset: 5,
+    });
+    expect(useSimStore.getState().isLoadingOrderTimeline).toBe(true);
+    await pending;
+
+    expect(timelineSpy).toHaveBeenCalledWith('default_warehouse', {
+      stateId: 'state-uuid-1',
+      status: 'IN_PROGRESS',
+      stage: 'PICKING',
+      limit: 25,
+      offset: 5,
+    });
+    expect(useSimStore.getState().orderTimeline).toEqual(mockOrderTimeline);
+    expect(useSimStore.getState().isLoadingOrderTimeline).toBe(false);
+    expect(useSimStore.getState().lastError).toBeNull();
+
+    // Error handling
+    timelineSpy.mockRejectedValueOnce(new Error('Timeline fetch failed'));
+    await useSimStore.getState().fetchOrderTimeline();
+    expect(useSimStore.getState().isLoadingOrderTimeline).toBe(false);
+    expect(useSimStore.getState().lastError).toBe('Timeline fetch failed');
+  });
+
+  it('loadProfile and reset clear cached zoneDetail and orderTimeline and ignore stale responses', async () => {
+    const mockZoneDetail: ZoneDetailResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      sim_time: 100.0,
+      sim_time_formatted: '00:01:40',
+      zone_id: 'ZONE_1_HIGH_BAY',
+      zone_name: 'High Bay Reserve',
+      metrics: {},
+      sku_breakdown: [],
+      stationary_lus: [],
+      total_lus_count: 0,
+      stations: [],
+      inbound_queues: [],
+      outbound_queues: [],
+      extra: {},
+    };
+    const mockOrderTimeline: OrderTimelineResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      current_sim_time: 100.0,
+      total_orders: 1,
+      filtered_orders_count: 1,
+      counts_by_stage: {},
+      orders: [],
+    };
+
+    let resolveDelayedZone!: (value: ZoneDetailResponse) => void;
+    const delayedZonePromise = new Promise<ZoneDetailResponse>((resolve) => {
+      resolveDelayedZone = resolve;
+    });
+    const zoneSpy = vi.spyOn(api, 'getZoneDetail').mockReturnValueOnce(delayedZonePromise);
+    const orderSpy = vi.spyOn(api, 'getOrderTimeline');
+
+    useSimStore.setState({
+      activeProfileId: 'old_profile',
+      activeStateId: 'old_state',
+      zoneDetail: mockZoneDetail,
+      orderTimeline: mockOrderTimeline,
+    });
+
+    // Start an in-flight request for old_profile
+    const inFlightZone = useSimStore.getState().fetchZoneDetail('high-bay');
+
+    vi.spyOn(api, 'loadProfile').mockResolvedValueOnce(mockSnapshot);
+    vi.spyOn(api, 'getTimeline').mockResolvedValueOnce({
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      min_sim_time: 0,
+      max_sim_time: 100,
+      current_sim_time: 100,
+      max_trays: 200,
+      target_hours_of_supply: 2.0,
+      series: [],
+      markers: [],
+    });
+
+    await useSimStore.getState().loadProfile('default_warehouse');
+
+    // loadProfile clears stale detail/timeline and does not fetch them unconditionally
+    expect(useSimStore.getState().zoneDetail).toBeNull();
+    expect(useSimStore.getState().isLoadingZoneDetail).toBe(false);
+    expect(useSimStore.getState().orderTimeline).toBeNull();
+    expect(useSimStore.getState().isLoadingOrderTimeline).toBe(false);
+    expect(zoneSpy).toHaveBeenCalledTimes(1);
+    expect(orderSpy).not.toHaveBeenCalled();
+
+    // Resolving stale old_profile response must not overwrite new profile state
+    resolveDelayedZone(mockZoneDetail);
+    await inFlightZone;
+    expect(useSimStore.getState().zoneDetail).toBeNull();
+
+    // Populate again and verify reset clears both
+    useSimStore.setState({
+      zoneDetail: mockZoneDetail,
+      isLoadingZoneDetail: true,
+      orderTimeline: mockOrderTimeline,
+      isLoadingOrderTimeline: true,
+    });
+    useSimStore.getState().reset();
+    expect(useSimStore.getState().zoneDetail).toBeNull();
+    expect(useSimStore.getState().isLoadingZoneDetail).toBe(false);
+    expect(useSimStore.getState().orderTimeline).toBeNull();
+    expect(useSimStore.getState().isLoadingOrderTimeline).toBe(false);
   });
 });

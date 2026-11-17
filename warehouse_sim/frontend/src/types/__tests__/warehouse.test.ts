@@ -1,14 +1,25 @@
 import { describe, it, expect } from 'vitest';
 import type {
-  WarehouseSnapshotPayload,
-  TimelineResponse,
-  SimulationControlRequest,
+  CanonicalZoneId,
   CorridorTelemetry,
+  EntityInspectorDetail,
   HighBayZoneState,
+  InTransitLU,
+  OrderStatus,
+  OrderTimelineItem,
+  OrderTimelineResponse,
+  OrderTimelineStage,
+  QueuedLU,
   SCPReserveZoneState,
   ShippingBufferZoneState,
+  SimulationControlRequest,
   StationCardState,
-  EntityInspectorDetail,
+  TimelineResponse,
+  WarehouseSnapshotPayload,
+  ZoneDetailResponse,
+  ZoneQueueSummary,
+  ZoneSlug,
+  ZoneStationDetail,
 } from '../warehouse';
 
 describe('Warehouse TypeScript Data Contracts', () => {
@@ -267,5 +278,189 @@ describe('Warehouse TypeScript Data Contracts', () => {
 
     expect(detail.entity_type).toBe('STATION');
     expect(detail.name).toContain('Robot Station 1');
+  });
+
+  it('verifies InTransitLU.lane_index, QueuedLU, and multi-lane CorridorTelemetry contracts', () => {
+    const queuedLu: QueuedLU = {
+      tpo_id: 'tpo-q-1',
+      tpo_number: 'TPO-0101',
+      related_order_number: 'PIO-0042',
+      loading_aid_type: 'TRAY',
+      item_number: 'SKU-002',
+      quantity_cases: 6,
+      source_zone: 'ZONE_2_REPACKING',
+      target_zone: 'ZONE_3_SCP_RESERVE',
+      priority: 1,
+      release_time: 145.0,
+    };
+
+    const inTransitLu: InTransitLU = {
+      lu_id: 'lu-b-1',
+      lu_barcode: 'TRAY-0099',
+      tpo_id: 'tpo-b-1',
+      tpo_number: 'TPO-0100',
+      related_order_number: 'RPO-0010',
+      loading_aid_type: 'TRAY',
+      is_full_pallet: false,
+      is_homogeneous: true,
+      item_number: 'SKU-002',
+      pkv_code: 'PKV-02',
+      quantity_cases: 8,
+      quantity_layers: 1.0,
+      corridor_id: 'CORRIDOR_B',
+      source_zone: 'ZONE_2_REPACKING',
+      target_zone: 'ZONE_3_SCP_RESERVE',
+      start_sim_time: 140.0,
+      end_sim_time: 155.0,
+      progress: 0.4,
+      lane_index: 2,
+    };
+
+    const corridorB: CorridorTelemetry = {
+      corridor_id: 'CORRIDOR_B',
+      source_zone: 'ZONE_2_REPACKING',
+      target_zone: 'ZONE_3_SCP_RESERVE',
+      direction: 'UNIDIRECTIONAL',
+      loading_aid_type: 'TRAY',
+      active_transit_count: 3,
+      flow_rate_lus_per_min: 12.5,
+      high_speed_aggregated_mode: false,
+      in_transit_lus: [inTransitLu],
+      lane_count: 3,
+      queued_count: 1,
+      queued_lus: [queuedLu],
+    };
+
+    expect(corridorB.lane_count).toBe(3);
+    expect(corridorB.queued_count).toBe(1);
+    expect(corridorB.queued_lus?.[0].tpo_number).toBe('TPO-0101');
+    expect(corridorB.in_transit_lus[0].lane_index).toBe(2);
+  });
+
+  it('verifies ZoneDetailResponse, ZoneStationDetail, ZoneQueueSummary, and zone union types', () => {
+    const zoneId: CanonicalZoneId = 'ZONE_2_REPACKING';
+    const zoneSlug: ZoneSlug = 'repacking';
+
+    const station: ZoneStationDetail = {
+      station_id: 'station-r1',
+      station_code: 'RS-01',
+      station_type: 'REPACKING',
+      operator_type: 'ROBOT',
+      status: 'REPACKING',
+      is_busy: true,
+      active_order_id: 'rpo-1',
+      active_order_number: 'RPO-0001',
+      order_type: 'RPO',
+      current_lu_id: 'lu-1',
+      current_lu_barcode: 'PAL-0001',
+      progress_completed: 3,
+      progress_total: 5,
+      progress_pct: 60.0,
+      processing_time_per_unit_s: 12.5,
+      staging_countdown_s: null,
+      order_details: { target_trays: 5 },
+    };
+
+    const queueSummary: ZoneQueueSummary = {
+      corridor_id: 'CORRIDOR_B',
+      direction: 'OUTBOUND',
+      queued_count: 1,
+      active_transit_count: 2,
+      flow_rate_lus_per_min: 6.0,
+      queued_lus: [
+        {
+          tpo_id: 'tpo-2',
+          tpo_number: 'TPO-0002',
+          related_order_number: 'RPO-0001',
+          loading_aid_type: 'TRAY',
+          item_number: 'SKU-001',
+          quantity_cases: 4,
+          source_zone: 'ZONE_2_REPACKING',
+          target_zone: 'ZONE_3_SCP_RESERVE',
+          priority: 2,
+          release_time: 95.0,
+        },
+      ],
+    };
+
+    const zoneDetail: ZoneDetailResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'state-1',
+      sim_time: 120.0,
+      sim_time_formatted: '00:02:00',
+      zone_id: zoneId,
+      zone_name: 'Repacking Stations',
+      metrics: { busy_stations: 1 },
+      sku_breakdown: [],
+      stationary_lus: [],
+      total_lus_count: 4,
+      stations: [station],
+      inbound_queues: [],
+      outbound_queues: [queueSummary],
+      extra: { slug: zoneSlug },
+    };
+
+    expect(zoneDetail.zone_id).toBe('ZONE_2_REPACKING');
+    expect(zoneDetail.stations[0].order_type).toBe('RPO');
+    expect(zoneDetail.outbound_queues[0].queued_lus).toHaveLength(1);
+  });
+
+  it('verifies OrderTimelineResponse, OrderTimelineItem, and OrderTimelineStage contracts', () => {
+    const status: OrderStatus = 'IN_PROGRESS';
+    const stages: OrderTimelineStage[] = [
+      {
+        stage: 'PLANNED',
+        status: 'COMPLETED',
+        start_sim_time: 0,
+        end_sim_time: 10,
+        duration_s: 10,
+      },
+      {
+        stage: 'PICKING',
+        status: 'ACTIVE',
+        start_sim_time: 40,
+        end_sim_time: null,
+        duration_s: null,
+      },
+    ];
+
+    const order: OrderTimelineItem = {
+      pio_id: 'pio-1',
+      pio_number: 'PIO-00001',
+      status,
+      lifecycle_stage: 'PICKING',
+      total_cases_required: 24,
+      total_cases_picked: 12,
+      sku_count: 3,
+      target_station_code: 'PS-01',
+      created_sim_time: 0,
+      planned_start_time: 15,
+      planned_finish_time: 120,
+      latest_finish_time: 180,
+      actual_start_time: 16,
+      actual_finish_time: null,
+      repacking_start_time: 16,
+      repacking_end_time: 38,
+      picking_start_time: 40,
+      picking_end_time: null,
+      shipped_sim_time: null,
+      is_on_time: true,
+      linked_rpo_count: 2,
+      stages,
+    };
+
+    const response: OrderTimelineResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'state-1',
+      current_sim_time: 75.0,
+      total_orders: 10,
+      filtered_orders_count: 1,
+      counts_by_stage: { PICKING: 1, PLANNED: 9 },
+      orders: [order],
+    };
+
+    expect(response.orders[0].lifecycle_stage).toBe('PICKING');
+    expect(response.orders[0].stages).toHaveLength(2);
+    expect(response.counts_by_stage.PICKING).toBe(1);
   });
 });

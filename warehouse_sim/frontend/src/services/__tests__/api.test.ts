@@ -6,18 +6,22 @@ import {
   generateOrders,
   getEntityDetail,
   getHealth,
+  getOrderTimeline,
   getProfiles,
   getSimulationState,
   getTimeline,
+  getZoneDetail,
   loadProfile,
 } from '../api';
 import type {
   EntityInspectorDetail,
   GenerateOrdersResponse,
+  OrderTimelineResponse,
   ProfileWithStatesDTO,
   SimulationControlRequest,
   TimelineResponse,
   WarehouseSnapshotPayload,
+  ZoneDetailResponse,
 } from '../../types/warehouse';
 
 const mockSnapshot: WarehouseSnapshotPayload = {
@@ -317,6 +321,84 @@ describe('REST API Client (src/services/api.ts)', () => {
     expect(detail.entity_id).toBe('station-01');
     expect(globalThis.fetch).toHaveBeenCalledWith(
       '/api/simulation/default_warehouse/entities/station-01?sim_time=120',
+      expect.any(Object),
+    );
+  });
+
+  it('getZoneDetail fetches zone detail for plain and parameterized calls with URI encoding', async () => {
+    const mockZoneDetail: ZoneDetailResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'state-1',
+      sim_time: 120.0,
+      sim_time_formatted: '00:02:00',
+      zone_id: 'ZONE_1_HIGH_BAY',
+      zone_name: 'High Bay Reserve',
+      metrics: {},
+      sku_breakdown: [],
+      stationary_lus: [],
+      total_lus_count: 0,
+      stations: [],
+      inbound_queues: [],
+      outbound_queues: [],
+      extra: {},
+    };
+
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => mockZoneDetail,
+    });
+
+    const plainRes = await getZoneDetail('default_warehouse', 'high-bay');
+    expect(plainRes.zone_id).toBe('ZONE_1_HIGH_BAY');
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      '/api/simulation/default_warehouse/zones/high-bay',
+      expect.any(Object),
+    );
+
+    await api.getZoneDetail('profile with space', 'zone/high-bay', {
+      simTime: 120,
+      stateId: 'state-1',
+    });
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/simulation/profile%20with%20space/zones/zone%2Fhigh-bay?sim_time=120&state_id=state-1',
+      expect.any(Object),
+    );
+  });
+
+  it('getOrderTimeline fetches order timeline for plain and filtered calls', async () => {
+    const mockOrderTimeline: OrderTimelineResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'state-1',
+      current_sim_time: 180.0,
+      total_orders: 4,
+      filtered_orders_count: 1,
+      counts_by_stage: { PICKING: 1 },
+      orders: [],
+    };
+
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => mockOrderTimeline,
+    });
+
+    const plainRes = await getOrderTimeline('default_warehouse');
+    expect(plainRes.total_orders).toBe(4);
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      '/api/simulation/default_warehouse/orders/timeline',
+      expect.any(Object),
+    );
+
+    await api.getOrderTimeline('warehouse a', {
+      stateId: 'state-1',
+      status: 'IN_PROGRESS',
+      stage: 'PICKING',
+      limit: 50,
+      offset: 0,
+    });
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/simulation/warehouse%20a/orders/timeline?state_id=state-1&status=IN_PROGRESS&stage=PICKING&limit=50&offset=0',
       expect.any(Object),
     );
   });
