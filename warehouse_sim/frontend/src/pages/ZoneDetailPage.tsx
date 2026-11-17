@@ -1,7 +1,17 @@
-import React, { useEffect } from 'react';
+import React from 'react';
 import { Link } from 'react-router-dom';
-import { Boxes, Cpu, Layers, Loader2, Clock, Warehouse } from 'lucide-react';
+import {
+  Boxes,
+  Clock,
+  Cpu,
+  Layers,
+  Loader2,
+  RefreshCw,
+  Warehouse,
+} from 'lucide-react';
+import { ZoneSpecificViewRouter } from '../components/zone-detail/ZoneSpecificViews';
 import { getZoneMetaBySlug } from '../constants/routes';
+import { useSimAutoRefresh } from '../hooks/useSimAutoRefresh';
 import { useSimStore } from '../store/useSimStore';
 import type {
   CanonicalZoneId,
@@ -80,24 +90,40 @@ function getFallbackZoneSummary(
   }
 }
 
-/** Shell view for dedicated Zone Detail routes prior to Phase 4 full inspection UI. */
+/**
+ * Dedicated Zone Detail route view rendering full uncapped inventory, stations,
+ * corridor queues, and live/replay/step/state-switch synchronization for Zones 1–5.
+ */
 export const ZoneDetailPage: React.FC<ZoneDetailPageProps> = ({ zoneSlug }) => {
   const meta = getZoneMetaBySlug(zoneSlug);
-  const {
-    snapshot,
-    activeProfileId,
-    zoneDetail,
-    isLoadingZoneDetail,
-    fetchZoneDetail,
-  } = useSimStore();
+  const snapshot = useSimStore((s) => s.snapshot);
+  const activeProfileId = useSimStore((s) => s.activeProfileId);
+  const activeStateId = useSimStore((s) => s.activeStateId);
+  const mode = useSimStore((s) => s.mode);
+  const replaySimTime = useSimStore((s) => s.replaySimTime);
+  const dataRevision = useSimStore((s) => s.dataRevision ?? 0);
+  const zoneDetail = useSimStore((s) => s.zoneDetail);
+  const isLoadingZoneDetail = useSimStore((s) => s.isLoadingZoneDetail);
+  const fetchZoneDetail = useSimStore((s) => s.fetchZoneDetail);
+  const selectEntity = useSimStore((s) => s.selectEntity);
 
-  const replaySimTime =
-    snapshot?.mode === 'REPLAY' ? snapshot.sim_time : undefined;
+  const effectiveReplayTime =
+    mode === 'REPLAY' && replaySimTime !== null
+      ? replaySimTime
+      : snapshot?.mode === 'REPLAY'
+        ? snapshot.sim_time
+        : undefined;
+  const isReplayMode = mode === 'REPLAY' || snapshot?.mode === 'REPLAY';
 
-  useEffect(() => {
-    if (!activeProfileId || !meta.zoneId) return;
-    void fetchZoneDetail?.(meta.zoneId, replaySimTime);
-  }, [activeProfileId, meta.zoneId, replaySimTime, fetchZoneDetail]);
+  useSimAutoRefresh({
+    enabled: Boolean(activeProfileId && meta.zoneId),
+    scopeKey: `${activeProfileId ?? ''}|${activeStateId ?? ''}|${meta.zoneId}|${effectiveReplayTime ?? 'live'}`,
+    simTime: snapshot?.sim_time,
+    runStatus: snapshot?.run_status,
+    mode: isReplayMode ? 'REPLAY' : (snapshot?.mode ?? mode),
+    dataRevision,
+    onRefresh: () => fetchZoneDetail?.(meta.zoneId, effectiveReplayTime),
+  });
 
   const currentDetail =
     zoneDetail?.zone_id === meta.zoneId ? zoneDetail : null;
@@ -105,11 +131,23 @@ export const ZoneDetailPage: React.FC<ZoneDetailPageProps> = ({ zoneSlug }) => {
 
   const totalLusCount = currentDetail?.total_lus_count ?? fallback.totalLusCount;
   const stationsCount = currentDetail?.stations.length ?? fallback.stationsCount;
-  const skuCount = currentDetail?.sku_breakdown.length ?? fallback.skuCount;
+  const rawSkuTrayCounts = currentDetail?.metrics?.sku_tray_counts;
+  const zone3SkuCount =
+    rawSkuTrayCounts &&
+    typeof rawSkuTrayCounts === 'object' &&
+    !Array.isArray(rawSkuTrayCounts)
+      ? Object.keys(rawSkuTrayCounts as Record<string, number>).length
+      : 0;
+  const skuCount =
+    meta.zoneId === 'ZONE_3_SCP_RESERVE' && currentDetail
+      ? zone3SkuCount
+      : (currentDetail?.sku_breakdown.length ?? fallback.skuCount);
+
   const displaySimTime =
     currentDetail?.sim_time_formatted ??
     snapshot?.sim_time_formatted ??
     '00:00:00';
+  const isBackgroundRefreshing = isLoadingZoneDetail && currentDetail !== null;
 
   return (
     <div
@@ -140,14 +178,46 @@ export const ZoneDetailPage: React.FC<ZoneDetailPageProps> = ({ zoneSlug }) => {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 px-3 py-1.5 rounded bg-slate-900 border border-slate-800">
-            <Clock className="w-3.5 h-3.5 text-slate-400" />
-            <span className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
-              Sim Time
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span
+              data-testid="zone-detail-mode-badge"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11px] font-mono font-bold uppercase ${
+                isReplayMode
+                  ? 'border-violet-500/60 bg-violet-950/60 text-violet-200'
+                  : 'border-emerald-600/50 bg-emerald-950/50 text-emerald-300'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  isReplayMode ? 'bg-violet-400' : 'bg-emerald-400'
+                }`}
+              />
+              {isReplayMode ? 'REPLAY' : 'LIVE'}
             </span>
-            <span className="font-mono text-xs font-bold text-sky-300">
-              {displaySimTime}
-            </span>
+
+            <div className="flex items-center gap-2 px-3 py-1.5 rounded bg-slate-900 border border-slate-800">
+              <Clock className="w-3.5 h-3.5 text-slate-400" />
+              <span className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
+                Sim Time
+              </span>
+              <span className="font-mono text-xs font-bold text-sky-300">
+                {displaySimTime}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void fetchZoneDetail?.(meta.zoneId, effectiveReplayTime)}
+              disabled={!activeProfileId}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 text-xs font-medium text-slate-200 transition cursor-pointer disabled:cursor-not-allowed"
+            >
+              {isBackgroundRefreshing ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5 text-slate-300" />
+              )}
+              <span>Refresh</span>
+            </button>
           </div>
         </div>
 
@@ -160,12 +230,21 @@ export const ZoneDetailPage: React.FC<ZoneDetailPageProps> = ({ zoneSlug }) => {
               </h2>
               <p className="text-xs text-slate-400 mt-0.5 font-mono">
                 {currentDetail
-                  ? `Live detail payload synced (${currentDetail.zone_name})`
+                  ? `Detail payload synced (${currentDetail.zone_name})`
                   : fallback.contextNote}
               </p>
             </div>
-            {isLoadingZoneDetail && !currentDetail && (
+            {(isLoadingZoneDetail && !currentDetail) && (
               <div className="inline-flex items-center gap-1.5 text-xs font-mono text-sky-300">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>Syncing zone telemetry...</span>
+              </div>
+            )}
+            {isBackgroundRefreshing && (
+              <div
+                data-testid="zone-detail-refreshing"
+                className="inline-flex items-center gap-1.5 text-xs font-mono text-sky-300"
+              >
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 <span>Syncing zone telemetry...</span>
               </div>
@@ -178,7 +257,10 @@ export const ZoneDetailPage: React.FC<ZoneDetailPageProps> = ({ zoneSlug }) => {
                 <span className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
                   Loading Units
                 </span>
-                <div className="text-2xl font-mono font-bold text-slate-100 mt-1">
+                <div
+                  data-testid="zone-summary-lus"
+                  className="text-2xl font-mono font-bold text-slate-100 mt-1"
+                >
                   {totalLusCount}
                 </div>
               </div>
@@ -190,7 +272,10 @@ export const ZoneDetailPage: React.FC<ZoneDetailPageProps> = ({ zoneSlug }) => {
                 <span className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
                   Stations
                 </span>
-                <div className="text-2xl font-mono font-bold text-slate-100 mt-1">
+                <div
+                  data-testid="zone-summary-stations"
+                  className="text-2xl font-mono font-bold text-slate-100 mt-1"
+                >
                   {stationsCount}
                 </div>
               </div>
@@ -202,7 +287,10 @@ export const ZoneDetailPage: React.FC<ZoneDetailPageProps> = ({ zoneSlug }) => {
                 <span className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
                   Distinct SKUs
                 </span>
-                <div className="text-2xl font-mono font-bold text-slate-100 mt-1">
+                <div
+                  data-testid="zone-summary-skus"
+                  className="text-2xl font-mono font-bold text-slate-100 mt-1"
+                >
                   {skuCount}
                 </div>
               </div>
@@ -211,19 +299,34 @@ export const ZoneDetailPage: React.FC<ZoneDetailPageProps> = ({ zoneSlug }) => {
           </div>
         </section>
 
-        {/* Phase 4 Placeholder Notice */}
-        <section className="rounded-lg border border-dashed border-slate-700 bg-slate-900/40 p-6 flex flex-col gap-2">
-          <span className="text-xs font-semibold uppercase tracking-wider text-sky-400">
-            Phase 4 Detail View Ready
-          </span>
-          <p className="text-sm text-slate-300">
-            Full individual SKU, Pallet, Tray, Worker, Robot, and Station
-            inspection for{' '}
-            <span className="font-semibold text-slate-100">{meta.label}</span>{' '}
-            arrives in Phase 4. Entity Inspector drawer remains available for
-            selected entities across routes.
-          </p>
-        </section>
+        {/* Specialized Zone Detail View or Loading Skeleton */}
+        {currentDetail ? (
+          <ZoneSpecificViewRouter
+            detail={currentDetail}
+            onSelectEntity={(id, type) => void selectEntity?.(id, type)}
+          />
+        ) : isLoadingZoneDetail ? (
+          <section
+            data-testid="zone-detail-skeleton"
+            className="rounded-lg border border-slate-800 bg-slate-900/60 p-8 flex flex-col items-center justify-center gap-3 min-h-[220px]"
+          >
+            <Loader2 className="w-5 h-5 animate-spin text-sky-400" />
+            <span className="text-xs font-mono text-slate-300">
+              Loading zone detail telemetry...
+            </span>
+          </section>
+        ) : (
+          <section
+            data-testid="zone-detail-empty"
+            className="rounded-lg border border-dashed border-slate-800 bg-slate-900/40 p-6 flex flex-col items-center justify-center gap-2 text-center"
+          >
+            <span className="text-xs font-mono text-slate-400">
+              {activeProfileId
+                ? 'Zone detail payload not loaded yet. Click Refresh to fetch telemetry.'
+                : 'Load a simulation profile to inspect zone details.'}
+            </span>
+          </section>
+        )}
       </div>
     </div>
   );
