@@ -1,3 +1,4 @@
+import type React from 'react';
 import {
   Bot,
   User,
@@ -6,6 +7,7 @@ import {
   Package,
   CheckCircle2,
 } from 'lucide-react';
+import { getZoneRouteMetaByType } from '../constants/routes';
 import {
   EntityType,
   HighBayZoneState,
@@ -42,6 +44,7 @@ export interface ZoneCardProps {
     | SCPReserveZoneState
     | ShippingBufferZoneState;
   onSelectEntity?: (id: string, type: EntityType) => void;
+  onNavigate?: (route: string) => void;
   className?: string;
 }
 
@@ -74,7 +77,7 @@ export function formatCountdown(seconds?: number | null): string {
 }
 
 // -----------------------------------------------------------------------------
-// Sub-components: Operator Badge & Status Pill
+// Shared Sub-components (Reused by TransitCorridor & Zone Detail Views)
 // -----------------------------------------------------------------------------
 
 export function OperatorBadge({ operatorType }: { operatorType: OperatorType }) {
@@ -123,7 +126,7 @@ export function StatusPill({ status }: { status: StationVisualStatus }) {
 }
 
 // -----------------------------------------------------------------------------
-// Sub-components: Mini LU Token (Pallet & Tray)
+// Shared Sub-components: Mini LU Token (Pallet & Tray)
 // -----------------------------------------------------------------------------
 
 export function PalletMiniToken({
@@ -187,26 +190,177 @@ export function TrayMiniToken({
 }
 
 // -----------------------------------------------------------------------------
-// Zone 1: High Bay Reserve
+// Shared Overview Summary Helpers
 // -----------------------------------------------------------------------------
 
-function HighBayZoneView({
-  data,
-  onSelectEntity,
+function ZoneFooterCta({
+  borderClass,
+  textClass,
 }: {
-  data: HighBayZoneState;
-  onSelectEntity?: (id: string, type: EntityType) => void;
+  borderClass: string;
+  textClass: string;
 }) {
   return (
     <div
+      className={`mt-auto pt-2.5 border-t ${borderClass} flex items-center justify-between text-[11px] font-mono font-semibold ${textClass}`}
+    >
+      <span className="text-[10px] uppercase tracking-wider text-slate-400">
+        Zone Overview
+      </span>
+      <span className="group-hover:translate-x-0.5 transition-transform">
+        View Details →
+      </span>
+    </div>
+  );
+}
+
+interface StationAggregateSummary {
+  totalStations: number;
+  robotCount: number;
+  workerCount: number;
+  activeCount: number;
+  waitingCount: number;
+  blockedCount: number;
+  idleCount: number;
+  activeOrderCount: number;
+  totalCompleted: number;
+  totalTarget: number;
+  avgProgressPct: number;
+  caseProgressPct: number;
+  minCountdown: number | null;
+}
+
+function aggregateStationSummary(
+  stations: StationCardState[],
+  activeStatus: StationVisualStatus
+): StationAggregateSummary {
+  const totalStations = stations.length;
+  let robotCount = 0;
+  let workerCount = 0;
+  let activeCount = 0;
+  let waitingCount = 0;
+  let blockedCount = 0;
+  let idleCount = 0;
+  let activeOrderCount = 0;
+  let totalCompleted = 0;
+  let totalTarget = 0;
+  let progressSum = 0;
+  const activeCountdowns: number[] = [];
+  const allCountdowns: number[] = [];
+
+  for (const st of stations) {
+    if (st.operator_type === 'ROBOT') {
+      robotCount += 1;
+    } else {
+      workerCount += 1;
+    }
+
+    if (st.status === activeStatus) {
+      activeCount += 1;
+    } else if (st.status === 'WAITING_FOR_LU') {
+      waitingCount += 1;
+    } else if (st.status === 'BLOCKED_BY_RESERVE_CAPACITY') {
+      blockedCount += 1;
+    } else {
+      idleCount += 1;
+    }
+
+    const hasActiveOrder = Boolean(st.active_order_id || st.active_order_number);
+    if (hasActiveOrder) {
+      activeOrderCount += 1;
+    }
+
+    totalCompleted += st.progress_completed ?? 0;
+    totalTarget += st.progress_total ?? 0;
+    progressSum += st.progress_pct ?? 0;
+
+    if (st.staging_countdown_s !== null && st.staging_countdown_s !== undefined) {
+      allCountdowns.push(st.staging_countdown_s);
+      if (hasActiveOrder || st.status !== 'IDLE') {
+        activeCountdowns.push(st.staging_countdown_s);
+      }
+    }
+  }
+
+  const avgProgressPct = totalStations > 0 ? progressSum / totalStations : 0;
+  const caseProgressPct =
+    totalTarget > 0 ? (totalCompleted / totalTarget) * 100 : avgProgressPct;
+  const countdownPool =
+    activeCountdowns.length > 0 ? activeCountdowns : allCountdowns;
+  const minCountdown =
+    countdownPool.length > 0 ? Math.min(...countdownPool) : null;
+
+  return {
+    totalStations,
+    robotCount,
+    workerCount,
+    activeCount,
+    waitingCount,
+    blockedCount,
+    idleCount,
+    activeOrderCount,
+    totalCompleted,
+    totalTarget,
+    avgProgressPct,
+    caseProgressPct,
+    minCountdown,
+  };
+}
+
+function StationStatusSummaryGrid({
+  activeLabel,
+  summary,
+  cardBgClass,
+}: {
+  activeLabel: string;
+  summary: StationAggregateSummary;
+  cardBgClass: string;
+}) {
+  const items = [
+    { label: activeLabel, count: summary.activeCount, color: 'text-emerald-400' },
+    { label: 'Waiting', count: summary.waitingCount, color: 'text-amber-400' },
+    {
+      label: 'Blocked',
+      count: summary.blockedCount,
+      color: summary.blockedCount > 0 ? 'text-red-400' : 'text-slate-300',
+    },
+    { label: 'Idle', count: summary.idleCount, color: 'text-slate-300' },
+  ];
+
+  return (
+    <div className="grid grid-cols-2 gap-2">
+      {items.map((item) => (
+        <div
+          key={item.label}
+          className={`rounded px-2.5 py-2 border ${cardBgClass} flex items-center justify-between`}
+        >
+          <span className="text-[10px] text-slate-400 uppercase font-semibold">
+            {item.label}
+          </span>
+          <span className={`text-sm font-mono font-bold ${item.color}`}>
+            {item.count}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// -----------------------------------------------------------------------------
+// Zone 1: High Bay Reserve (Operational Summary)
+// -----------------------------------------------------------------------------
+
+function HighBayZoneView({ data }: { data: HighBayZoneState }) {
+  const activeSkuCount = data.sku_breakdown?.length ?? 0;
+  const isReady = data.total_pallets > 0;
+
+  return (
+    <div
       data-testid="zone-1-high-bay"
-      className="flex flex-col h-full bg-slate-900/90 border border-slate-700 rounded-lg p-3 text-slate-100 shadow-lg text-xs"
+      className="flex flex-col h-full bg-slate-900/90 border border-slate-700 hover:border-cyan-500/70 rounded-lg p-3 text-slate-100 shadow-lg text-xs transition-colors"
     >
       {/* Header */}
-      <div
-        className="flex items-center justify-between pb-2 mb-2 border-b border-slate-800 cursor-pointer hover:bg-slate-800/40 rounded px-1 transition-colors"
-        onClick={() => onSelectEntity?.(data.zone_id || 'ZONE_1_HIGH_BAY', 'ZONE')}
-      >
+      <div className="flex items-center justify-between pb-2 mb-3 border-b border-slate-800 px-1">
         <div>
           <span className="text-[10px] uppercase tracking-wider text-slate-400 font-bold block">
             ZONE 1
@@ -225,119 +379,76 @@ function HighBayZoneView({
         </div>
       </div>
 
-      {/* Full vs Partial Pallets Pill Breakdown */}
+      {/* Full vs Partial Pallets Breakdown */}
       <div className="grid grid-cols-2 gap-2 mb-3">
-        <div className="bg-slate-800/80 rounded px-2 py-1 border border-slate-700/60">
+        <div className="bg-slate-800/80 rounded px-2.5 py-2 border border-slate-700/60">
           <div className="text-[10px] text-slate-400">Full Pallets</div>
-          <div className="text-xs font-mono font-bold text-slate-100">
+          <div className="text-sm font-mono font-bold text-slate-100">
             {data.full_pallets_count}
           </div>
         </div>
-        <div className="bg-slate-800/80 rounded px-2 py-1 border border-slate-700/60">
+        <div className="bg-slate-800/80 rounded px-2.5 py-2 border border-slate-700/60">
           <div className="text-[10px] text-amber-400">Partial Pallets</div>
-          <div className="text-xs font-mono font-bold text-amber-300">
+          <div className="text-sm font-mono font-bold text-amber-300">
             {data.partial_pallets_count}
           </div>
         </div>
       </div>
 
-      {/* SKU Breakdown Table */}
-      <div className="flex-1 min-h-0 flex flex-col mb-3">
-        <span className="text-[10px] uppercase font-semibold text-slate-400 mb-1 flex items-center gap-1">
-          <Package className="w-3 h-3 text-slate-400" />
-          SKU Breakdown
+      {/* Aggregate Active SKU Count */}
+      <div className="bg-slate-800/60 rounded-md p-2.5 mb-3 border border-slate-700/60 flex items-center justify-between">
+        <span className="flex items-center gap-1.5 text-[11px] text-slate-300 font-medium">
+          <Package className="w-3.5 h-3.5 text-cyan-400" />
+          Active SKUs
         </span>
-        <div className="flex-1 overflow-y-auto max-h-36 pr-1 space-y-1">
-          {data.sku_breakdown && data.sku_breakdown.length > 0 ? (
-            data.sku_breakdown.map((sku) => {
-              const abcClass = sku.abc_class;
-              let abcStyle =
-                'bg-slate-800 text-slate-300 border-slate-600';
-              if (abcClass === 'A') {
-                abcStyle = 'bg-cyan-950/80 text-cyan-400 border-cyan-500/50';
-              } else if (abcClass === 'B') {
-                abcStyle = 'bg-amber-950/80 text-amber-400 border-amber-500/50';
-              }
+        <span
+          data-testid="high-bay-active-sku-count"
+          className="font-mono text-sm font-bold text-cyan-300"
+        >
+          {activeSkuCount}
+        </span>
+      </div>
 
-              return (
-                <div
-                  key={sku.item_id || sku.item_number}
-                  className="flex items-center justify-between bg-slate-800/50 hover:bg-slate-800 px-2 py-1 rounded text-[11px] border border-slate-800 transition-colors"
-                >
-                  <div className="flex items-center gap-1.5 truncate">
-                    <span
-                      data-testid={`sku-abc-${sku.item_number}`}
-                      className={`px-1 py-0.2 rounded text-[9px] font-bold border shrink-0 ${abcStyle}`}
-                    >
-                      {abcClass}
-                    </span>
-                    <span
-                      className="font-mono text-slate-200 truncate"
-                      title={sku.item_name || sku.item_number}
-                    >
-                      {sku.item_number}
-                    </span>
-                  </div>
-                  <div className="font-mono text-slate-400 text-right whitespace-nowrap pl-2 shrink-0">
-                    <span className="text-slate-200 font-semibold">
-                      {sku.pallet_count}p
-                    </span>
-                    <span className="text-[10px] text-slate-500 ml-1">
-                      ({sku.total_cases}c)
-                    </span>
-                  </div>
-                </div>
-              );
-            })
-          ) : (
-            <div className="text-[10px] text-slate-500 italic py-2">
-              No inventory recorded
-            </div>
-          )}
+      {/* Operational Status Summary */}
+      <div className="bg-slate-800/60 rounded-md p-2.5 border border-slate-700/60 space-y-1">
+        <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold block">
+          Reserve Status
+        </span>
+        <div className="flex items-center gap-2">
+          <span
+            className={`w-2 h-2 rounded-full ${
+              isReady ? 'bg-emerald-400' : 'bg-slate-500'
+            }`}
+          />
+          <span
+            className={`font-mono text-xs font-semibold ${
+              isReady ? 'text-emerald-300' : 'text-slate-400'
+            }`}
+          >
+            {isReady ? 'Ready for Retrieval' : 'Empty Reserve'}
+          </span>
         </div>
       </div>
 
-      {/* Sample LUs Mini Grid */}
-      <div className="mt-auto pt-2 border-t border-slate-800">
-        <span className="text-[10px] uppercase font-semibold text-slate-400 mb-1.5 block">
-          Sample Pallets ({data.sample_lus?.length || 0})
-        </span>
-        <div className="flex flex-wrap gap-1.5 max-h-16 overflow-y-auto">
-          {data.sample_lus && data.sample_lus.length > 0 ? (
-            data.sample_lus.map((lu) => (
-              <PalletMiniToken
-                key={lu.lu_id}
-                lu={lu}
-                onClick={() => onSelectEntity?.(lu.lu_id, 'LU')}
-              />
-            ))
-          ) : (
-            <span className="text-[10px] text-slate-500 italic">Empty</span>
-          )}
-        </div>
-      </div>
+      <ZoneFooterCta borderClass="border-slate-800" textClass="text-cyan-400" />
     </div>
   );
 }
 
 // -----------------------------------------------------------------------------
-// Zone 2: Repacking Stations
+// Zone 2: Repacking Stations (Operational Summary)
 // -----------------------------------------------------------------------------
 
-function RepackingZoneView({
-  stations,
-  onSelectEntity,
-}: {
-  stations: StationCardState[];
-  onSelectEntity?: (id: string, type: EntityType) => void;
-}) {
+function RepackingZoneView({ stations }: { stations: StationCardState[] }) {
+  const summary = aggregateStationSummary(stations, 'REPACKING');
+
   return (
     <div
       data-testid="zone-2-repacking"
-      className="flex flex-col h-full bg-amber-950/40 border border-amber-800/80 rounded-lg p-3 text-amber-100 shadow-lg text-xs"
+      className="flex flex-col h-full bg-amber-950/40 border border-amber-800/80 hover:border-amber-500/80 rounded-lg p-3 text-amber-100 shadow-lg text-xs transition-colors"
     >
       {/* Header */}
-      <div className="flex items-center justify-between pb-2 mb-2 border-b border-amber-900/60">
+      <div className="flex items-center justify-between pb-2 mb-3 border-b border-amber-900/60">
         <div>
           <span className="text-[10px] uppercase tracking-wider text-amber-400 font-bold block">
             ZONE 2
@@ -347,120 +458,85 @@ function RepackingZoneView({
           </h3>
         </div>
         <span className="text-xs font-mono font-semibold text-amber-300">
-          {stations.length} Stations
+          {summary.totalStations} Stations
         </span>
       </div>
 
-      {/* Station Cards Grid / Stack */}
-      <div className="flex-1 overflow-y-auto space-y-2.5 pr-0.5">
-        {stations.map((st) => (
-          <div
-            key={st.station_id}
-            data-testid={`repack-station-${st.station_code}`}
-            className="bg-slate-900/80 border border-amber-900/50 rounded p-2.5 space-y-2 hover:border-amber-700/80 transition-colors"
-          >
-            {/* Station Header & Operator */}
-            <div className="flex flex-wrap items-center justify-between gap-1.5">
-              <button
-                type="button"
-                onClick={() => onSelectEntity?.(st.station_id, 'STATION')}
-                className="font-mono font-bold text-slate-100 hover:text-amber-400 transition-colors cursor-pointer text-left shrink-0"
-              >
-                {st.station_code}
-              </button>
-              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                <OperatorBadge operatorType={st.operator_type} />
-                <StatusPill status={st.status} />
-              </div>
-            </div>
-
-            {/* Order & Current LU Details */}
-            <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
-              <div className="min-w-0">
-                <span className="text-slate-400 text-[10px] block">Order</span>
-                {st.active_order_number ? (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      st.active_order_id &&
-                      onSelectEntity?.(st.active_order_id, 'RPO')
-                    }
-                    className="text-amber-400 hover:underline truncate block text-left w-full"
-                  >
-                    {st.active_order_number}
-                  </button>
-                ) : (
-                  <span className="text-slate-500 italic block text-left">None</span>
-                )}
-              </div>
-              <div className="min-w-0">
-                <span className="text-slate-400 text-[10px] block">Pallet</span>
-                {st.current_lu_barcode ? (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      st.current_lu_id &&
-                      onSelectEntity?.(st.current_lu_id, 'LU')
-                    }
-                    className="text-slate-200 hover:underline truncate block text-left w-full"
-                  >
-                    {st.current_lu_barcode}
-                  </button>
-                ) : (
-                  <span className="text-slate-500 italic block text-left">Empty</span>
-                )}
-              </div>
-            </div>
-
-            {/* Layer Progress Bar */}
-            <div className="space-y-1">
-              <div className="flex justify-between text-[10px] font-mono text-slate-400">
-                <span className="flex items-center gap-1">
-                  <Layers className="w-3 h-3 text-amber-500" />
-                  Layers: {st.progress_completed}/{st.progress_total}
-                </span>
-                <span className="font-bold text-amber-300">
-                  {st.progress_pct.toFixed(0)}%
-                </span>
-              </div>
-              <div className="w-full bg-slate-800 rounded-full h-1.5 overflow-hidden">
-                <div
-                  className="bg-amber-500 h-1.5 rounded-full transition-all duration-300"
-                  style={{
-                    width: `${Math.min(100, Math.max(0, st.progress_pct))}%`,
-                  }}
-                />
-              </div>
-            </div>
-          </div>
-        ))}
+      {/* Fleet Mix & Active RPO Count */}
+      <div className="bg-slate-900/80 rounded-md p-2.5 mb-3 border border-amber-900/50 space-y-1.5">
+        <div className="flex items-center justify-between text-[11px] font-mono">
+          <span className="text-slate-400">Fleet Mix</span>
+          <span className="font-semibold text-slate-100">
+            {summary.robotCount} Robots · {summary.workerCount} Workers
+          </span>
+        </div>
+        <div className="flex items-center justify-between text-[11px] font-mono">
+          <span className="text-slate-400">Workload</span>
+          <span className="font-semibold text-amber-300">
+            {summary.activeOrderCount} Active RPOs
+          </span>
+        </div>
       </div>
+
+      {/* Status Breakdown */}
+      <div className="mb-3">
+        <StationStatusSummaryGrid
+          activeLabel="Active"
+          summary={summary}
+          cardBgClass="bg-slate-900/80 border-amber-900/50"
+        />
+      </div>
+
+      {/* Aggregate Average Layer Progress */}
+      <div className="bg-slate-900/80 rounded-md p-2.5 border border-amber-900/50 space-y-1.5">
+        <div className="flex justify-between text-[11px] font-mono text-slate-300">
+          <span className="flex items-center gap-1">
+            <Layers className="w-3.5 h-3.5 text-amber-400" />
+            Avg Layer Progress
+          </span>
+          <span className="font-bold text-amber-300">
+            {summary.avgProgressPct.toFixed(0)}%
+          </span>
+        </div>
+        <div className="w-full bg-slate-800 rounded-full h-2 overflow-hidden">
+          <div
+            className="bg-amber-500 h-2 rounded-full transition-all duration-300"
+            style={{
+              width: `${Math.min(100, Math.max(0, summary.avgProgressPct))}%`,
+            }}
+          />
+        </div>
+      </div>
+
+      <ZoneFooterCta
+        borderClass="border-amber-900/60"
+        textClass="text-amber-300"
+      />
     </div>
   );
 }
 
 // -----------------------------------------------------------------------------
-// Zone 3: SCP Reserve
+// Zone 3: SCP Reserve (Operational Summary)
 // -----------------------------------------------------------------------------
 
-function SCPReserveZoneView({
-  data,
-  onSelectEntity,
-}: {
-  data: SCPReserveZoneState;
-  onSelectEntity?: (id: string, type: EntityType) => void;
-}) {
+function SCPReserveZoneView({ data }: { data: SCPReserveZoneState }) {
   const health = data.health_level;
-  let healthTheme = 'bg-emerald-950/40 border-emerald-500 text-emerald-100';
+  let healthTheme =
+    'bg-emerald-950/40 border-emerald-500 hover:border-emerald-400 text-emerald-100';
   let badgeTheme = 'bg-emerald-950 text-emerald-400 border-emerald-500';
 
   if (health === 'AMBER') {
-    healthTheme = 'bg-amber-950/40 border-amber-500 text-amber-100';
+    healthTheme =
+      'bg-amber-950/40 border-amber-500 hover:border-amber-400 text-amber-100';
     badgeTheme = 'bg-amber-950 text-amber-400 border-amber-500';
   } else if (health === 'CRIMSON') {
-    healthTheme = 'bg-red-950/50 border-red-500 text-red-100 animate-pulse';
+    healthTheme =
+      'bg-red-950/50 border-red-500 hover:border-red-400 text-red-100 animate-pulse';
     badgeTheme = 'bg-red-950 text-red-400 border-red-500';
   }
+
+  const stockedSkuCount = Object.keys(data.sku_tray_counts || {}).length;
 
   return (
     <div
@@ -468,10 +544,7 @@ function SCPReserveZoneView({
       className={`flex flex-col h-full border rounded-lg p-3 shadow-lg text-xs transition-colors duration-500 ${healthTheme}`}
     >
       {/* Header */}
-      <div
-        className="flex items-center justify-between pb-2 mb-2 border-b border-slate-700/60 cursor-pointer hover:bg-slate-800/40 rounded px-1 transition-colors"
-        onClick={() => onSelectEntity?.(data.zone_id || 'ZONE_3_SCP_RESERVE', 'ZONE')}
-      >
+      <div className="flex items-center justify-between pb-2 mb-3 border-b border-slate-700/60 px-1">
         <div>
           <span className="text-[10px] uppercase tracking-wider text-slate-400 font-bold block">
             ZONE 3
@@ -489,7 +562,7 @@ function SCPReserveZoneView({
       </div>
 
       {/* Capacity & Trays Gauge */}
-      <div className="bg-slate-900/80 rounded p-2.5 mb-2.5 border border-slate-800 space-y-2">
+      <div className="bg-slate-900/80 rounded p-2.5 mb-3 border border-slate-800 space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-[11px] text-slate-300 font-medium">
             Tray Capacity
@@ -539,49 +612,43 @@ function SCPReserveZoneView({
         </div>
       </div>
 
-      {/* Sample Trays Grid */}
-      <div className="mt-auto pt-2 border-t border-slate-800">
-        <span className="text-[10px] uppercase font-semibold text-slate-400 mb-1.5 block">
-          Sample Trays ({data.sample_trays?.length || 0})
+      {/* Aggregate Stocked SKUs Count */}
+      <div className="bg-slate-900/80 rounded p-2.5 border border-slate-800 flex items-center justify-between">
+        <span className="text-[11px] text-slate-300 font-medium">
+          Stocked SKUs
         </span>
-        <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto">
-          {data.sample_trays && data.sample_trays.length > 0 ? (
-            data.sample_trays.map((tray) => (
-              <TrayMiniToken
-                key={tray.lu_id}
-                tray={tray}
-                onClick={() => onSelectEntity?.(tray.lu_id, 'LU')}
-              />
-            ))
-          ) : (
-            <span className="text-[10px] text-slate-500 italic">
-              No trays currently sampled
-            </span>
-          )}
-        </div>
+        <span
+          data-testid="scp-stocked-sku-count"
+          className="font-mono text-sm font-bold text-emerald-300"
+        >
+          {stockedSkuCount}
+        </span>
       </div>
+
+      <ZoneFooterCta
+        borderClass="border-slate-800"
+        textClass="text-emerald-300"
+      />
     </div>
   );
 }
 
 // -----------------------------------------------------------------------------
-// Zone 4: Picking Stations
+// Zone 4: Picking Stations (Operational Summary)
 // -----------------------------------------------------------------------------
 
-function PickingZoneView({
-  stations,
-  onSelectEntity,
-}: {
-  stations: StationCardState[];
-  onSelectEntity?: (id: string, type: EntityType) => void;
-}) {
+function PickingZoneView({ stations }: { stations: StationCardState[] }) {
+  const summary = aggregateStationSummary(stations, 'PICKING');
+  const isUrgent =
+    summary.minCountdown !== null && summary.minCountdown <= 60;
+
   return (
     <div
       data-testid="zone-4-picking"
-      className="flex flex-col h-full bg-purple-950/40 border border-purple-800 text-purple-100 rounded-lg p-3 shadow-lg text-xs"
+      className="flex flex-col h-full bg-purple-950/40 border border-purple-800 hover:border-purple-500 text-purple-100 rounded-lg p-3 shadow-lg text-xs transition-colors"
     >
       {/* Header */}
-      <div className="flex items-center justify-between pb-2 mb-2 border-b border-purple-900/60">
+      <div className="flex items-center justify-between pb-2 mb-3 border-b border-purple-900/60">
         <div>
           <span className="text-[10px] uppercase tracking-wider text-purple-400 font-bold block">
             ZONE 4
@@ -591,120 +658,92 @@ function PickingZoneView({
           </h3>
         </div>
         <span className="text-xs font-mono font-semibold text-purple-300">
-          {stations.length} Stations
+          {summary.totalStations} Stations
         </span>
       </div>
 
-      {/* Picking Station Cards List */}
-      <div className="flex-1 overflow-y-auto space-y-2.5 pr-0.5">
-        {stations.map((st) => (
-          <div
-            key={st.station_id}
-            data-testid={`pick-station-${st.station_code}`}
-            className="bg-slate-900/80 border border-purple-900/50 rounded p-2.5 space-y-2 hover:border-purple-700/80 transition-colors"
-          >
-            {/* Header: Station & Badges */}
-            <div className="flex flex-wrap items-center justify-between gap-1.5">
-              <button
-                type="button"
-                onClick={() => onSelectEntity?.(st.station_id, 'STATION')}
-                className="font-mono font-bold text-slate-100 hover:text-purple-400 transition-colors cursor-pointer text-left shrink-0"
-              >
-                {st.station_code}
-              </button>
-              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                <OperatorBadge operatorType={st.operator_type || 'WORKER'} />
-                <StatusPill status={st.status} />
-              </div>
-            </div>
-
-            {/* Active PIO Order & Staging Countdown */}
-            <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
-              <div className="min-w-0">
-                <span className="text-slate-400 text-[10px] block">Order</span>
-                {st.active_order_number ? (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      st.active_order_id &&
-                      onSelectEntity?.(st.active_order_id, 'PIO')
-                    }
-                    className="text-purple-300 hover:underline truncate block text-left font-semibold w-full"
-                  >
-                    {st.active_order_number}
-                  </button>
-                ) : (
-                  <span className="text-slate-500 italic block text-left">None</span>
-                )}
-              </div>
-              <div className="min-w-0">
-                <span className="text-slate-400 text-[10px] block flex items-center gap-1">
-                  <Clock className="w-2.5 h-2.5 text-purple-400 shrink-0" />
-                  Staging Due
-                </span>
-                <span
-                  data-testid={`staging-countdown-${st.station_code}`}
-                  className={`font-semibold truncate block text-left ${
-                    st.staging_countdown_s !== null &&
-                    st.staging_countdown_s !== undefined &&
-                    st.staging_countdown_s <= 60
-                      ? 'text-red-400 font-bold animate-pulse'
-                      : 'text-slate-200'
-                  }`}
-                >
-                  {formatCountdown(st.staging_countdown_s)}
-                </span>
-              </div>
-            </div>
-
-            {/* Case Progress Bar */}
-            <div className="space-y-1">
-              <div className="flex justify-between text-[10px] font-mono text-slate-400">
-                <span className="flex items-center gap-1">
-                  <Package className="w-3 h-3 text-purple-400" />
-                  Cases: {st.progress_completed}/{st.progress_total}
-                </span>
-                <span className="font-bold text-purple-300">
-                  {st.progress_pct.toFixed(0)}%
-                </span>
-              </div>
-              <div className="w-full bg-slate-800 rounded-full h-1.5 overflow-hidden">
-                <div
-                  className="bg-purple-500 h-1.5 rounded-full transition-all duration-300"
-                  style={{
-                    width: `${Math.min(100, Math.max(0, st.progress_pct))}%`,
-                  }}
-                />
-              </div>
-            </div>
-          </div>
-        ))}
+      {/* Fleet Mix & Active PIO Count */}
+      <div className="bg-slate-900/80 rounded-md p-2.5 mb-3 border border-purple-900/50 space-y-1.5">
+        <div className="flex items-center justify-between text-[11px] font-mono">
+          <span className="text-slate-400">Fleet Mix</span>
+          <span className="font-semibold text-slate-100">
+            {summary.robotCount} Robots · {summary.workerCount} Workers
+          </span>
+        </div>
+        <div className="flex items-center justify-between text-[11px] font-mono">
+          <span className="text-slate-400">Workload</span>
+          <span className="font-semibold text-purple-300">
+            {summary.activeOrderCount} Active PIOs
+          </span>
+        </div>
       </div>
+
+      {/* Status Breakdown */}
+      <div className="mb-3">
+        <StationStatusSummaryGrid
+          activeLabel="Picking"
+          summary={summary}
+          cardBgClass="bg-slate-900/80 border-purple-900/50"
+        />
+      </div>
+
+      {/* Aggregate Case Progress Bar */}
+      <div className="bg-slate-900/80 rounded-md p-2.5 mb-3 border border-purple-900/50 space-y-1.5">
+        <div className="flex justify-between text-[11px] font-mono text-slate-300">
+          <span className="flex items-center gap-1">
+            <Package className="w-3.5 h-3.5 text-purple-400" />
+            Cases: {summary.totalCompleted}/{summary.totalTarget}
+          </span>
+          <span className="font-bold text-purple-300">
+            {summary.caseProgressPct.toFixed(0)}%
+          </span>
+        </div>
+        <div className="w-full bg-slate-800 rounded-full h-2 overflow-hidden">
+          <div
+            className="bg-purple-500 h-2 rounded-full transition-all duration-300"
+            style={{
+              width: `${Math.min(100, Math.max(0, summary.caseProgressPct))}%`,
+            }}
+          />
+        </div>
+      </div>
+
+      {/* Earliest Active Staging Countdown Summary */}
+      <div className="bg-slate-900/80 rounded-md p-2.5 border border-purple-900/50 flex items-center justify-between">
+        <span className="flex items-center gap-1.5 text-[11px] text-slate-300 font-medium">
+          <Clock className="w-3.5 h-3.5 text-purple-400 shrink-0" />
+          Next Staging Due
+        </span>
+        <span
+          data-testid="picking-next-staging-countdown"
+          className={`font-mono text-sm font-semibold ${
+            isUrgent ? 'text-red-400 font-bold animate-pulse' : 'text-slate-100'
+          }`}
+        >
+          {formatCountdown(summary.minCountdown)}
+        </span>
+      </div>
+
+      <ZoneFooterCta
+        borderClass="border-purple-900/60"
+        textClass="text-purple-300"
+      />
     </div>
   );
 }
 
 // -----------------------------------------------------------------------------
-// Zone 5: Shipping Buffer
+// Zone 5: Shipping Buffer (Operational Summary)
 // -----------------------------------------------------------------------------
 
-function ShippingBufferZoneView({
-  data,
-  onSelectEntity,
-}: {
-  data: ShippingBufferZoneState;
-  onSelectEntity?: (id: string, type: EntityType) => void;
-}) {
+function ShippingBufferZoneView({ data }: { data: ShippingBufferZoneState }) {
   return (
     <div
       data-testid="zone-5-shipping-buffer"
-      className="flex flex-col h-full bg-teal-950/40 border border-teal-700 text-teal-100 rounded-lg p-3 shadow-lg text-xs"
+      className="flex flex-col h-full bg-teal-950/40 border border-teal-700 hover:border-teal-500 text-teal-100 rounded-lg p-3 shadow-lg text-xs transition-colors"
     >
       {/* Header */}
-      <div
-        className="flex items-center justify-between pb-2 mb-2 border-b border-teal-900/60 cursor-pointer hover:bg-slate-800/40 rounded px-1 transition-colors"
-        onClick={() => onSelectEntity?.(data.zone_id || 'ZONE_5_SHIPPING_BUFFER', 'ZONE')}
-      >
+      <div className="flex items-center justify-between pb-2 mb-3 border-b border-teal-900/60 px-1">
         <div>
           <span className="text-[10px] uppercase tracking-wider text-teal-400 font-bold block">
             ZONE 5
@@ -719,14 +758,18 @@ function ShippingBufferZoneView({
       {/* Metrics Container */}
       <div className="space-y-2.5 mb-3">
         <div className="bg-slate-900/80 rounded-md p-2.5 border border-teal-900/40 flex items-center justify-between">
-          <span className="text-slate-400 text-[11px] font-medium">Completed Pallets</span>
-          <span className="font-mono text-xs font-bold text-slate-100">
+          <span className="text-slate-400 text-[11px] font-medium">
+            Completed Pallets
+          </span>
+          <span className="font-mono text-sm font-bold text-slate-100">
             {data.completed_pallets_count}
           </span>
         </div>
         <div className="bg-slate-900/80 rounded-md p-2.5 border border-teal-900/40 flex items-center justify-between">
-          <span className="text-slate-400 text-[11px] font-medium">Shipped Cases</span>
-          <span className="font-mono text-xs font-bold text-teal-300">
+          <span className="text-slate-400 text-[11px] font-medium">
+            Shipped Cases
+          </span>
+          <span className="font-mono text-sm font-bold text-teal-300">
             {data.total_cases_shipped.toLocaleString()}
           </span>
         </div>
@@ -739,9 +782,9 @@ function ShippingBufferZoneView({
               {data.on_time_pct.toFixed(1)}%
             </span>
           </div>
-          <div className="w-full bg-slate-800 rounded-full h-1.5 overflow-hidden">
+          <div className="w-full bg-slate-800 rounded-full h-2 overflow-hidden">
             <div
-              className="bg-teal-500 h-1.5 rounded-full transition-all duration-300"
+              className="bg-teal-500 h-2 rounded-full transition-all duration-300"
               style={{
                 width: `${Math.min(100, Math.max(0, data.on_time_pct))}%`,
               }}
@@ -750,25 +793,10 @@ function ShippingBufferZoneView({
         </div>
       </div>
 
-      {/* Outbound Pallets Grid */}
-      <div className="mt-auto pt-2 border-t border-slate-800">
-        <span className="text-[10px] uppercase font-semibold text-slate-400 mb-1.5 block">
-          Outbound Pallets ({data.outbound_pallets?.length || 0})
-        </span>
-        <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto">
-          {data.outbound_pallets && data.outbound_pallets.length > 0 ? (
-            data.outbound_pallets.map((lu) => (
-              <PalletMiniToken
-                key={lu.lu_id}
-                lu={lu}
-                onClick={() => onSelectEntity?.(lu.lu_id, 'LU')}
-              />
-            ))
-          ) : (
-            <span className="text-[10px] text-slate-500 italic">None ready</span>
-          )}
-        </div>
-      </div>
+      <ZoneFooterCta
+        borderClass="border-teal-900/60"
+        textClass="text-teal-300"
+      />
     </div>
   );
 }
@@ -780,54 +808,64 @@ function ShippingBufferZoneView({
 export function ZoneCard({
   zoneType,
   data,
-  onSelectEntity,
+  onNavigate,
   className = '',
 }: ZoneCardProps) {
+  const routeMeta = getZoneRouteMetaByType(zoneType);
+
+  const handleNavigate = () => {
+    onNavigate?.(routeMeta.path);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      handleNavigate();
+    }
+  };
+
   return (
-    <div className={`h-full w-full ${className}`}>
+    <div
+      role="button"
+      tabIndex={0}
+      data-testid={`zone-card-${routeMeta.slug}`}
+      aria-label={`Open ${routeMeta.label} details`}
+      onClick={handleNavigate}
+      onKeyDown={handleKeyDown}
+      className={`h-full w-full cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 rounded-lg group ${className}`}
+    >
       {(zoneType === 'HIGH_BAY' ||
         zoneType === 'ZONE_1' ||
         zoneType === 'ZONE_1_HIGH_BAY') && (
-        <HighBayZoneView
-          data={data as HighBayZoneState}
-          onSelectEntity={onSelectEntity}
-        />
+        <HighBayZoneView data={data as HighBayZoneState} />
       )}
 
       {(zoneType === 'REPACKING' ||
         zoneType === 'ZONE_2' ||
         zoneType === 'ZONE_2_REPACKING') && (
         <RepackingZoneView
-          stations={data as StationCardState[]}
-          onSelectEntity={onSelectEntity}
+          stations={Array.isArray(data) ? (data as StationCardState[]) : []}
         />
       )}
 
       {(zoneType === 'SCP_RESERVE' ||
         zoneType === 'ZONE_3' ||
         zoneType === 'ZONE_3_SCP_RESERVE') && (
-        <SCPReserveZoneView
-          data={data as SCPReserveZoneState}
-          onSelectEntity={onSelectEntity}
-        />
+        <SCPReserveZoneView data={data as SCPReserveZoneState} />
       )}
 
       {(zoneType === 'PICKING' ||
         zoneType === 'ZONE_4' ||
         zoneType === 'ZONE_4_PICKING') && (
         <PickingZoneView
-          stations={data as StationCardState[]}
-          onSelectEntity={onSelectEntity}
+          stations={Array.isArray(data) ? (data as StationCardState[]) : []}
         />
       )}
 
       {(zoneType === 'SHIPPING_BUFFER' ||
         zoneType === 'ZONE_5' ||
         zoneType === 'ZONE_5_SHIPPING_BUFFER') && (
-        <ShippingBufferZoneView
-          data={data as ShippingBufferZoneState}
-          onSelectEntity={onSelectEntity}
-        />
+        <ShippingBufferZoneView data={data as ShippingBufferZoneState} />
       )}
     </div>
   );
