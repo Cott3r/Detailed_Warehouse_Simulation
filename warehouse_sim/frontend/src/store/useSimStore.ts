@@ -46,6 +46,7 @@ export interface SimState {
   timelineData: TimelineResponse | null;
   isReplayPlaying: boolean;
   replaySpeed: number;
+  dataRevision: number;
 }
 
 export interface SimActions {
@@ -106,6 +107,7 @@ const initialState: SimState = {
   timelineData: null,
   isReplayPlaying: false,
   replaySpeed: 1.0,
+  dataRevision: 0,
 };
 
 let activeWsClient: SimWebSocketClient | null = null;
@@ -151,6 +153,7 @@ export const useSimStore = create<SimStore>((set, get) => ({
         isLoadingZoneDetail: false,
         orderTimeline: null,
         isLoadingOrderTimeline: false,
+        dataRevision: get().dataRevision + 1,
         lastError: null,
       });
 
@@ -316,7 +319,11 @@ export const useSimStore = create<SimStore>((set, get) => ({
 
     try {
       const res = await api.generateOrders(activeProfileId, req);
-      set({ snapshot: res.snapshot, lastError: null });
+      set({
+        snapshot: res.snapshot,
+        dataRevision: get().dataRevision + 1,
+        lastError: null,
+      });
       void get().fetchTimeline();
       return res;
     } catch (err) {
@@ -378,6 +385,7 @@ export const useSimStore = create<SimStore>((set, get) => ({
         snapshot: updated,
         mode: 'LIVE',
         replaySimTime: null,
+        dataRevision: get().dataRevision + 1,
         lastError: null,
       });
       if (activeWsClient?.isConnected()) {
@@ -405,7 +413,7 @@ export const useSimStore = create<SimStore>((set, get) => ({
   },
 
   selectEntity: async (entityId: string, entityType: EntityType) => {
-    const { activeProfileId, snapshot } = get();
+    const { activeProfileId, snapshot, mode, replaySimTime } = get();
     set({
       selectedEntityId: entityId,
       selectedEntityType: entityType,
@@ -419,8 +427,17 @@ export const useSimStore = create<SimStore>((set, get) => ({
       return;
     }
 
+    const targetSimTime =
+      mode === 'REPLAY' && replaySimTime !== null
+        ? replaySimTime
+        : snapshot?.sim_time;
+
     try {
-      const detail = await api.getEntityDetail(activeProfileId, entityId, snapshot?.sim_time);
+      const detail = await api.getEntityDetail(
+        activeProfileId,
+        entityId,
+        targetSimTime,
+      );
       if (get().selectedEntityId === entityId) {
         set({ selectedEntityDetail: detail, isLoadingEntityDetail: false });
       }

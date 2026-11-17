@@ -626,4 +626,90 @@ describe('Zustand Simulation Store (src/store/useSimStore.ts)', () => {
     expect(useSimStore.getState().orderTimeline).toBeNull();
     expect(useSimStore.getState().isLoadingOrderTimeline).toBe(false);
   });
+
+  it('dataRevision increments on loadProfile, generateOrders, and rewindToTime, and resets to 0 on reset()', async () => {
+    expect(useSimStore.getState().dataRevision).toBe(0);
+
+    vi.spyOn(api, 'loadProfile').mockResolvedValue(mockSnapshot);
+    vi.spyOn(api, 'getTimeline').mockResolvedValue({
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      min_sim_time: 0,
+      max_sim_time: 100,
+      current_sim_time: 100,
+      max_trays: 200,
+      target_hours_of_supply: 2.0,
+      series: [],
+      markers: [],
+    });
+    vi.spyOn(api, 'generateOrders').mockResolvedValue({
+      generated_count: 3,
+      pio_numbers: ['PIO-1', 'PIO-2', 'PIO-3'],
+      snapshot: { ...mockSnapshot, sim_time: 100.0 },
+    });
+    vi.spyOn(api, 'controlSimulation').mockResolvedValue({
+      ...mockSnapshot,
+      sim_time: 50.0,
+      mode: 'LIVE',
+    });
+
+    await useSimStore.getState().loadProfile('default_warehouse');
+    expect(useSimStore.getState().dataRevision).toBe(1);
+
+    await useSimStore.getState().generateOrders({ count: 3 });
+    expect(useSimStore.getState().dataRevision).toBe(2);
+
+    await useSimStore.getState().rewindToTime(50.0);
+    expect(useSimStore.getState().dataRevision).toBe(3);
+
+    useSimStore.getState().reset();
+    expect(useSimStore.getState().dataRevision).toBe(0);
+  });
+
+  it('selectEntity passes replaySimTime in REPLAY mode and snapshot sim_time in LIVE mode', async () => {
+    const mockDetail: EntityInspectorDetail = {
+      entity_id: 'LU-001',
+      entity_type: 'LU',
+      name: 'LU-001',
+      status: 'IN_STORAGE',
+      general_info: {},
+      items: null,
+    };
+
+    const getEntitySpy = vi.spyOn(api, 'getEntityDetail').mockResolvedValue(mockDetail);
+
+    // LIVE mode uses snapshot.sim_time
+    useSimStore.setState({
+      activeProfileId: 'default_warehouse',
+      snapshot: { ...mockSnapshot, sim_time: 245.5 },
+      mode: 'LIVE',
+      replaySimTime: 40.0,
+    });
+    await useSimStore.getState().selectEntity('LU-001', 'LU');
+    expect(getEntitySpy).toHaveBeenLastCalledWith('default_warehouse', 'LU-001', 245.5);
+
+    // REPLAY mode with non-null replaySimTime uses replaySimTime (including 0)
+    useSimStore.setState({
+      mode: 'REPLAY',
+      replaySimTime: 0,
+    });
+    await useSimStore.getState().selectEntity('LU-001', 'LU');
+    expect(getEntitySpy).toHaveBeenLastCalledWith('default_warehouse', 'LU-001', 0);
+
+    // REPLAY mode with replaySimTime = 62.25 uses 62.25
+    useSimStore.setState({
+      mode: 'REPLAY',
+      replaySimTime: 62.25,
+    });
+    await useSimStore.getState().selectEntity('LU-001', 'LU');
+    expect(getEntitySpy).toHaveBeenLastCalledWith('default_warehouse', 'LU-001', 62.25);
+
+    // REPLAY mode with null replaySimTime falls back to snapshot.sim_time
+    useSimStore.setState({
+      mode: 'REPLAY',
+      replaySimTime: null,
+    });
+    await useSimStore.getState().selectEntity('LU-001', 'LU');
+    expect(getEntitySpy).toHaveBeenLastCalledWith('default_warehouse', 'LU-001', 245.5);
+  });
 });
