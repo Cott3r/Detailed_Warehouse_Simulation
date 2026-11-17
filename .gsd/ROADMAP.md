@@ -6,7 +6,7 @@
 ## Must-Haves
 - [x] **Corridor B Parallel Paths (`n` = Repacking Stations):** Corridor B enforces `n` (`repacking_robot.count + repacking_worker.count`) parallel movement paths (1 LU per path at a time, deterministic queuing when all paths are occupied).
 - [x] **Corridor C Parallel Paths (`m` = Configured, default = Picking Stations):** `WarehouseConfig` / YAML profile supports configuring Corridor C path count (defaulting to `picking_robot.count`), enforcing `m` parallel paths with 1 LU per path and deterministic queuing.
-- [ ] **Simplified Warehouse Overview:** Overview (`WarehouseMap`) removes individual SKU, Pallet, Tray, Worker, and Robot listings/tokens from zone cards and displays concise operational summaries per zone, while rendering `n` / `m` parallel tracks (and queue counts) on Corridors B and C.
+- [x] **Simplified Warehouse Overview:** Overview (`WarehouseMap`) removes individual SKU, Pallet, Tray, Worker, and Robot listings/tokens from zone cards and displays concise operational summaries per zone, while rendering `n` / `m` parallel tracks (and queue counts) on Corridors B and C.
 - [ ] **5 Dedicated Zone Detail Routes:** Separate routes for each of the 5 zones (High Bay Reserve, Repacking Stations, Picking Reserve, Picking Stations, Shipping Buffer) showing full individual SKU/Pallet/Tray/Worker/Robot/Station details and preserving `EntityInspector` support.
 - [ ] **Continuous Order Processing Timeline Route:** New route displaying all Picking Orders (`PIO`) along a continuous `sim_time` timeline with their processing stages (`Planned → Repacking/Stock Prep → Picking → Shipped/Blocked`) and only essential information.
 
@@ -25,7 +25,7 @@
 **Objective**: Extend `CorridorTelemetry` and `InTransitLU` schemas with `lane_count`, `lane_index`, and `queued_count`, and add REST endpoint(s) and schemas for the continuous PIO order-processing timeline (lifecycle stage timestamps and statuses across all PIOs).
 
 ### Phase 3: Frontend Routing, Simplified Overview & Multi-Lane Corridors
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 **Objective**: Introduce client-side routing and top-level navigation between `/` (Overview), the 5 zone detail routes, and `/orders` (Order Timeline); simplify overview `ZoneCard` rendering to operational summaries only (no individual SKU/Pallet/Tray/Worker/Robot items); and update `TransitCorridor` to render `n` / `m` parallel lanes and queue indicators.
 
 ### Phase 4: Dedicated Zone Detail Routes & Continuous Order Timeline Route
