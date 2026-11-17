@@ -1,10 +1,14 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, cleanup } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { App } from '../App';
 import { useSimStore } from '../store/useSimStore';
 import { ZONE_ROUTES, ORDER_TIMELINE_PATH } from '../constants/routes';
-import type { WarehouseSnapshotPayload, ProfileWithStatesDTO } from '../types/warehouse';
+import type {
+  EntityType,
+  WarehouseSnapshotPayload,
+  ProfileWithStatesDTO,
+} from '../types/warehouse';
 
 function renderApp(initialEntries: string[] = ['/']) {
   return render(
@@ -339,5 +343,276 @@ describe('App Application Shell', () => {
     expect(screen.getByTestId('zone-detail-repacking')).toBeInTheDocument();
     expect(screen.getByTestId('entity-inspector')).toBeInTheDocument();
     expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
+
+  it('clicking a pallet inside /zones/high-bay triggers selectEntity and opens EntityInspector', async () => {
+    const originalSelectEntity = useSimStore.getState().selectEntity;
+    const selectEntitySpy = vi.fn(async (entityId: string, entityType: EntityType) => {
+      useSimStore.setState({
+        selectedEntityId: entityId,
+        selectedEntityType: entityType,
+        selectedEntityDetail: {
+          entity_id: entityId,
+          entity_type: entityType,
+          name: 'PLT-HB-901',
+          status: 'STORED',
+          general_info: {
+            lu_barcode: 'PLT-HB-901',
+            item_number: 'SKU-1001',
+          },
+        },
+      });
+    });
+
+    try {
+      useSimStore.setState({
+        selectEntity: selectEntitySpy,
+        zoneDetail: {
+          profile_id: 'default_warehouse',
+          state_id: 'state-uuid-1',
+          sim_time: 120,
+          sim_time_formatted: '00:02:00',
+          zone_id: 'ZONE_1_HIGH_BAY',
+          zone_name: 'High Bay Reserve',
+          metrics: {
+            total_pallets: 1,
+            full_pallets_count: 1,
+            partial_pallets_count: 0,
+            total_cases: 48,
+          },
+          sku_breakdown: [
+            {
+              item_id: 'item-1',
+              item_number: 'SKU-1001',
+              item_name: 'Sparkling Water',
+              abc_class: 'A',
+              pallet_count: 1,
+              full_pallet_count: 1,
+              partial_pallet_count: 0,
+              total_cases: 48,
+            },
+          ],
+          stationary_lus: [
+            {
+              lu_id: 'lu-hb-901',
+              lu_barcode: 'PLT-HB-901',
+              loading_aid_type: 'PALLET',
+              item_number: 'SKU-1001',
+              pkv_code: 'PKV-A',
+              quantity_cases: 48,
+              quantity_layers: 4,
+              is_full_pallet: true,
+              is_homogeneous: true,
+              is_robot_compatible: true,
+              current_load_volume_m3: 0,
+              enter_sim_time: 0,
+            },
+          ],
+          total_lus_count: 1,
+          stations: [],
+          inbound_queues: [],
+          outbound_queues: [],
+          extra: {},
+        },
+      });
+
+      renderApp(['/zones/high-bay']);
+
+      expect(screen.getByTestId('entity-inspector-slot').className).toContain('w-0');
+      fireEvent.click(screen.getByTestId('lu-barcode-lu-hb-901'));
+
+      await waitFor(() => {
+        expect(selectEntitySpy).toHaveBeenCalledWith('lu-hb-901', 'LU');
+      });
+
+      expect(screen.getByTestId('entity-inspector-slot').className).toContain('w-96');
+      expect(screen.getByTestId('entity-inspector')).toBeInTheDocument();
+      expect(screen.getByTestId('entity-inspector')).toHaveTextContent('PLT-HB-901');
+    } finally {
+      cleanup();
+      useSimStore.setState({ selectEntity: originalSelectEntity });
+    }
+  });
+
+  it('clicking a station inside /zones/repacking triggers selectEntity and opens EntityInspector', async () => {
+    const originalSelectEntity = useSimStore.getState().selectEntity;
+    const selectEntitySpy = vi.fn(async (entityId: string, entityType: EntityType) => {
+      useSimStore.setState({
+        selectedEntityId: entityId,
+        selectedEntityType: entityType,
+        selectedEntityDetail: {
+          entity_id: entityId,
+          entity_type: entityType,
+          name: 'RS-ROBOT-01',
+          status: 'REPACKING',
+          general_info: {
+            operator_type: 'ROBOT',
+          },
+        },
+      });
+    });
+
+    try {
+      useSimStore.setState({
+        selectEntity: selectEntitySpy,
+        zoneDetail: {
+          profile_id: 'default_warehouse',
+          state_id: 'state-uuid-1',
+          sim_time: 120,
+          sim_time_formatted: '00:02:00',
+          zone_id: 'ZONE_2_REPACKING',
+          zone_name: 'Repacking Stations',
+          metrics: {
+            total_stations: 1,
+            busy_stations: 1,
+            idle_stations: 0,
+            robot_stations: 1,
+            worker_stations: 0,
+          },
+          sku_breakdown: [],
+          stationary_lus: [],
+          total_lus_count: 0,
+          stations: [
+            {
+              station_id: 'st-rs-robot-01',
+              station_code: 'RS-ROBOT-01',
+              station_type: 'REPACKING',
+              operator_type: 'ROBOT',
+              status: 'REPACKING',
+              is_busy: true,
+              active_order_id: 'rpo-101',
+              active_order_number: 'RPO-101',
+              order_type: 'RPO',
+              progress_completed: 2,
+              progress_total: 4,
+              progress_pct: 50,
+            },
+          ],
+          inbound_queues: [],
+          outbound_queues: [],
+          extra: {},
+        },
+      });
+
+      renderApp(['/zones/repacking']);
+
+      fireEvent.click(screen.getByTestId('station-link-RS-ROBOT-01'));
+
+      await waitFor(() => {
+        expect(selectEntitySpy).toHaveBeenCalledWith('st-rs-robot-01', 'STATION');
+      });
+
+      expect(screen.getByTestId('entity-inspector-slot').className).toContain('w-96');
+      expect(screen.getByTestId('entity-inspector')).toBeInTheDocument();
+      expect(screen.getByTestId('entity-inspector')).toHaveTextContent('RS-ROBOT-01');
+    } finally {
+      cleanup();
+      useSimStore.setState({ selectEntity: originalSelectEntity });
+    }
+  });
+
+  it('clicking a PIO timeline row on /orders triggers selectEntity(pio_id, PIO) and opens EntityInspector', async () => {
+    const originalSelectEntity = useSimStore.getState().selectEntity;
+    const selectEntitySpy = vi.fn(async (entityId: string, entityType: EntityType) => {
+      useSimStore.setState({
+        selectedEntityId: entityId,
+        selectedEntityType: entityType,
+        selectedEntityDetail: {
+          entity_id: entityId,
+          entity_type: entityType,
+          name: 'PIO-00999',
+          status: 'IN_PROGRESS',
+          general_info: {
+            pio_number: 'PIO-00999',
+            total_cases_required: 24,
+          },
+        },
+      });
+    });
+
+    try {
+      useSimStore.setState({
+        selectEntity: selectEntitySpy,
+        orderTimeline: {
+          profile_id: 'default_warehouse',
+          state_id: 'state-uuid-1',
+          current_sim_time: 120,
+          total_orders: 1,
+          filtered_orders_count: 1,
+          counts_by_stage: {
+            PLANNED: 0,
+            REPACKING: 0,
+            PICKING: 1,
+            SHIPPING: 0,
+            SHIPPED: 0,
+            BLOCKED: 0,
+          },
+          orders: [
+            {
+              pio_id: 'pio-999',
+              pio_number: 'PIO-00999',
+              status: 'IN_PROGRESS',
+              lifecycle_stage: 'PICKING',
+              total_cases_required: 24,
+              total_cases_picked: 12,
+              sku_count: 3,
+              target_station_code: 'PS-ROBOT-01',
+              created_sim_time: 10,
+              planned_start_time: 20,
+              planned_finish_time: 180,
+              latest_finish_time: 240,
+              actual_start_time: 25,
+              actual_finish_time: null,
+              repacking_start_time: 25,
+              repacking_end_time: 60,
+              picking_start_time: 65,
+              picking_end_time: null,
+              shipped_sim_time: null,
+              is_on_time: null,
+              linked_rpo_count: 1,
+              stages: [
+                {
+                  stage: 'PLANNED',
+                  status: 'COMPLETED',
+                  start_sim_time: 10,
+                  end_sim_time: 25,
+                  duration_s: 15,
+                },
+                {
+                  stage: 'REPACKING',
+                  status: 'COMPLETED',
+                  start_sim_time: 25,
+                  end_sim_time: 60,
+                  duration_s: 35,
+                },
+                {
+                  stage: 'PICKING',
+                  status: 'ACTIVE',
+                  start_sim_time: 65,
+                  end_sim_time: 120,
+                  duration_s: 55,
+                },
+              ],
+            },
+          ],
+        },
+      });
+
+      renderApp([ORDER_TIMELINE_PATH]);
+
+      expect(screen.getByTestId('entity-inspector-slot').className).toContain('w-0');
+      fireEvent.click(screen.getByTestId('order-timeline-row-PIO-00999'));
+
+      await waitFor(() => {
+        expect(selectEntitySpy).toHaveBeenCalledWith('pio-999', 'PIO');
+      });
+
+      expect(screen.getByTestId('entity-inspector-slot').className).toContain('w-96');
+      expect(screen.getByTestId('entity-inspector')).toBeInTheDocument();
+      expect(screen.getByTestId('entity-inspector')).toHaveTextContent('PIO-00999');
+    } finally {
+      cleanup();
+      useSimStore.setState({ selectEntity: originalSelectEntity });
+    }
   });
 });
