@@ -46,6 +46,39 @@ export type SimMode = 'LIVE' | 'REPLAY';
 
 export type EntityType = 'LU' | 'STATION' | 'ZONE' | 'RPO' | 'PIO' | 'TPO';
 
+export type CanonicalZoneId =
+  | 'ZONE_1_HIGH_BAY'
+  | 'ZONE_2_REPACKING'
+  | 'ZONE_3_SCP_RESERVE'
+  | 'ZONE_4_PICKING'
+  | 'ZONE_5_SHIPPING_BUFFER';
+
+export type ZoneSlug =
+  | 'high-bay'
+  | 'repacking'
+  | 'picking-reserve'
+  | 'picking'
+  | 'shipping-buffer';
+
+export type OrderStatus =
+  | 'PLANNED'
+  | 'RELEASED'
+  | 'WAITING_FOR_TRANSPORT'
+  | 'IN_PROGRESS'
+  | 'COMPLETED'
+  | 'BLOCKED'
+  | 'CANCELLED';
+
+export type OrderLifecycleStage =
+  | 'PLANNED'
+  | 'REPACKING'
+  | 'PICKING'
+  | 'SHIPPING'
+  | 'SHIPPED'
+  | 'BLOCKED';
+
+export type OrderStageStatus = 'PENDING' | 'ACTIVE' | 'COMPLETED' | 'BLOCKED';
+
 // =============================================================================
 // Inventory & Loading Unit DTOs
 // =============================================================================
@@ -99,6 +132,21 @@ export interface InTransitLU {
   end_sim_time: number;
   /** Normalized transit progress from 0.0 (source) to 1.0 (destination). */
   progress: number;
+  /** 0-indexed corridor lane index when traveling on a multi-lane corridor. */
+  lane_index?: number | null;
+}
+
+export interface QueuedLU {
+  tpo_id: string;
+  tpo_number: string;
+  related_order_number?: string | null;
+  loading_aid_type: LoadingAidType;
+  item_number: string;
+  quantity_cases: number;
+  source_zone: string;
+  target_zone: string;
+  priority: number;
+  release_time: number;
 }
 
 export interface CorridorTelemetry {
@@ -111,6 +159,9 @@ export interface CorridorTelemetry {
   flow_rate_lus_per_min: number;
   high_speed_aggregated_mode: boolean;
   in_transit_lus: InTransitLU[];
+  lane_count?: number | null;
+  queued_count?: number;
+  queued_lus?: QueuedLU[];
 }
 
 export interface StationCardState {
@@ -297,6 +348,99 @@ export interface EntityInspectorDetail {
   order_lineage?: Record<string, unknown> | null;
   items?: Array<Record<string, unknown>> | null;
   raw_data?: Record<string, unknown> | null;
+}
+
+// =============================================================================
+// Zone Detail & Continuous Order Timeline DTOs
+// =============================================================================
+
+export interface ZoneStationDetail {
+  station_id: string;
+  station_code: string;
+  station_type: StationType;
+  operator_type: OperatorType;
+  status: StationVisualStatus;
+  is_busy: boolean;
+  active_order_id?: string | null;
+  active_order_number?: string | null;
+  order_type?: 'RPO' | 'PIO' | null;
+  current_lu_id?: string | null;
+  current_lu_barcode?: string | null;
+  progress_completed: number;
+  progress_total: number;
+  progress_pct: number;
+  processing_time_per_unit_s?: number | null;
+  staging_countdown_s?: number | null;
+  order_details?: Record<string, unknown> | null;
+}
+
+export interface ZoneQueueSummary {
+  corridor_id: string;
+  direction: string;
+  queued_count: number;
+  active_transit_count: number;
+  flow_rate_lus_per_min: number;
+  queued_lus: QueuedLU[];
+}
+
+export interface ZoneDetailResponse {
+  profile_id: string;
+  state_id: string;
+  sim_time: number;
+  sim_time_formatted: string;
+  zone_id: string;
+  zone_name: string;
+  metrics: Record<string, unknown>;
+  sku_breakdown: SKUBreakdownItem[];
+  stationary_lus: StationaryLUSummary[];
+  total_lus_count: number;
+  stations: ZoneStationDetail[];
+  inbound_queues: ZoneQueueSummary[];
+  outbound_queues: ZoneQueueSummary[];
+  extra: Record<string, unknown>;
+}
+
+export interface OrderTimelineStage {
+  stage: OrderLifecycleStage;
+  status: OrderStageStatus;
+  start_sim_time?: number | null;
+  end_sim_time?: number | null;
+  duration_s?: number | null;
+}
+
+export interface OrderTimelineItem {
+  pio_id: string;
+  pio_number: string;
+  status: OrderStatus;
+  lifecycle_stage: OrderLifecycleStage;
+  total_cases_required: number;
+  total_cases_picked: number;
+  sku_count: number;
+  target_station_code?: string | null;
+  created_sim_time: number;
+  planned_start_time: number;
+  planned_finish_time: number;
+  latest_finish_time: number;
+  actual_start_time?: number | null;
+  actual_finish_time?: number | null;
+  repacking_start_time?: number | null;
+  repacking_end_time?: number | null;
+  picking_start_time?: number | null;
+  picking_end_time?: number | null;
+  shipped_sim_time?: number | null;
+  is_on_time?: boolean | null;
+  linked_rpo_count: number;
+  stages: OrderTimelineStage[];
+}
+
+export interface OrderTimelineResponse {
+  profile_id: string;
+  state_id: string;
+  current_sim_time: number;
+  total_orders: number;
+  filtered_orders_count: number;
+  counts_by_stage: Record<string, number>;
+  orders: OrderTimelineItem[];
 }
 
 // =============================================================================
