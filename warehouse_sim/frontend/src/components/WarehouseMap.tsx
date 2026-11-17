@@ -1,10 +1,14 @@
+import type React from 'react';
+import { useInRouterContext, useNavigate } from 'react-router-dom';
 import { useSimStore } from '../store/useSimStore';
-import { ZoneCard } from './ZoneCard';
+import { ZoneCard, type ZoneType } from './ZoneCard';
 import { TransitCorridor } from './TransitCorridor';
 import type {
   WarehouseSnapshotPayload,
   CorridorTelemetry,
+  CorridorId,
   EntityType,
+  LoadingAidType,
 } from '../types/warehouse';
 import { Activity, Clock, Layers, Zap } from 'lucide-react';
 
@@ -162,7 +166,42 @@ export interface WarehouseMapProps {
   snapshot?: WarehouseSnapshotPayload | null;
   speedMultiplier?: number;
   onSelectEntity?: (id: string, type: EntityType) => void;
+  onNavigateZone?: (route: string) => void;
   className?: string;
+}
+
+function RouterNavigateBridge({
+  children,
+}: {
+  children: (onNavigate: (route: string) => void) => React.ReactNode;
+}) {
+  const navigate = useNavigate();
+  return <>{children((route) => navigate(route))}</>;
+}
+
+function buildFallbackCorridor(
+  corridorId: CorridorId,
+  sourceZone: string,
+  targetZone: string,
+  direction: CorridorTelemetry['direction'],
+  loadingAidType: LoadingAidType,
+  highSpeed: boolean,
+  laneCount: number | null
+): CorridorTelemetry {
+  return {
+    corridor_id: corridorId,
+    source_zone: sourceZone,
+    target_zone: targetZone,
+    direction,
+    loading_aid_type: loadingAidType,
+    active_transit_count: 0,
+    flow_rate_lus_per_min: 0,
+    high_speed_aggregated_mode: highSpeed,
+    in_transit_lus: [],
+    lane_count: laneCount,
+    queued_count: 0,
+    queued_lus: [],
+  };
 }
 
 /**
@@ -184,8 +223,10 @@ export function WarehouseMap({
   snapshot: propSnapshot,
   speedMultiplier: propSpeedMultiplier,
   onSelectEntity: propOnSelectEntity,
+  onNavigateZone: propOnNavigateZone,
   className = '',
 }: WarehouseMapProps) {
+  const inRouter = useInRouterContext();
   const store = useSimStore();
   const snapshot = propSnapshot !== undefined ? propSnapshot : store.snapshot;
   const speedMultiplier =
@@ -377,75 +418,121 @@ export function WarehouseMap({
   );
 
   // Corridor Telemetry Fallbacks (guarantees rendering if backend omits a corridor)
-  const corridorAForward: CorridorTelemetry = snapshot.corridors?.[
-    'CORRIDOR_A_FORWARD'
-  ] ?? {
-    corridor_id: 'CORRIDOR_A_FORWARD',
-    source_zone: 'ZONE_1_HIGH_BAY',
-    target_zone: 'ZONE_2_REPACKING',
-    direction: 'FORWARD',
-    loading_aid_type: 'PALLET',
-    active_transit_count: 0,
-    flow_rate_lus_per_min: 0,
-    high_speed_aggregated_mode: isHighSpeed,
-    in_transit_lus: [],
-  };
+  const corridorAForward: CorridorTelemetry =
+    snapshot.corridors?.['CORRIDOR_A_FORWARD'] ??
+    buildFallbackCorridor(
+      'CORRIDOR_A_FORWARD',
+      'ZONE_1_HIGH_BAY',
+      'ZONE_2_REPACKING',
+      'FORWARD',
+      'PALLET',
+      isHighSpeed,
+      null
+    );
 
-  const corridorAReturn: CorridorTelemetry = snapshot.corridors?.[
-    'CORRIDOR_A_RETURN'
-  ] ?? {
-    corridor_id: 'CORRIDOR_A_RETURN',
-    source_zone: 'ZONE_2_REPACKING',
-    target_zone: 'ZONE_1_HIGH_BAY',
-    direction: 'RETURN',
-    loading_aid_type: 'PALLET',
-    active_transit_count: 0,
-    flow_rate_lus_per_min: 0,
-    high_speed_aggregated_mode: isHighSpeed,
-    in_transit_lus: [],
-  };
+  const corridorAReturn: CorridorTelemetry =
+    snapshot.corridors?.['CORRIDOR_A_RETURN'] ??
+    buildFallbackCorridor(
+      'CORRIDOR_A_RETURN',
+      'ZONE_2_REPACKING',
+      'ZONE_1_HIGH_BAY',
+      'RETURN',
+      'PALLET',
+      isHighSpeed,
+      null
+    );
 
-  const corridorB: CorridorTelemetry = snapshot.corridors?.[
-    'CORRIDOR_B'
-  ] ?? {
-    corridor_id: 'CORRIDOR_B',
-    source_zone: 'ZONE_2_REPACKING',
-    target_zone: 'ZONE_3_SCP_RESERVE',
-    direction: 'UNIDIRECTIONAL',
-    loading_aid_type: 'TRAY',
-    active_transit_count: 0,
-    flow_rate_lus_per_min: 0,
-    high_speed_aggregated_mode: isHighSpeed,
-    in_transit_lus: [],
-  };
+  const corridorB: CorridorTelemetry =
+    snapshot.corridors?.['CORRIDOR_B'] ??
+    buildFallbackCorridor(
+      'CORRIDOR_B',
+      'ZONE_2_REPACKING',
+      'ZONE_3_SCP_RESERVE',
+      'UNIDIRECTIONAL',
+      'TRAY',
+      isHighSpeed,
+      Math.max(1, snapshot.repacking_stations?.length ?? 1)
+    );
 
-  const corridorC: CorridorTelemetry = snapshot.corridors?.[
-    'CORRIDOR_C'
-  ] ?? {
-    corridor_id: 'CORRIDOR_C',
-    source_zone: 'ZONE_3_SCP_RESERVE',
-    target_zone: 'ZONE_4_PICKING',
-    direction: 'UNIDIRECTIONAL',
-    loading_aid_type: 'TRAY',
-    active_transit_count: 0,
-    flow_rate_lus_per_min: 0,
-    high_speed_aggregated_mode: isHighSpeed,
-    in_transit_lus: [],
-  };
+  const corridorC: CorridorTelemetry =
+    snapshot.corridors?.['CORRIDOR_C'] ??
+    buildFallbackCorridor(
+      'CORRIDOR_C',
+      'ZONE_3_SCP_RESERVE',
+      'ZONE_4_PICKING',
+      'UNIDIRECTIONAL',
+      'TRAY',
+      isHighSpeed,
+      Math.max(1, snapshot.picking_stations?.length ?? 1)
+    );
 
-  const corridorD: CorridorTelemetry = snapshot.corridors?.[
-    'CORRIDOR_D'
-  ] ?? {
-    corridor_id: 'CORRIDOR_D',
-    source_zone: 'ZONE_4_PICKING',
-    target_zone: 'ZONE_5_SHIPPING_BUFFER',
-    direction: 'UNIDIRECTIONAL',
-    loading_aid_type: 'PALLET',
-    active_transit_count: 0,
-    flow_rate_lus_per_min: 0,
-    high_speed_aggregated_mode: isHighSpeed,
-    in_transit_lus: [],
-  };
+  const corridorD: CorridorTelemetry =
+    snapshot.corridors?.['CORRIDOR_D'] ??
+    buildFallbackCorridor(
+      'CORRIDOR_D',
+      'ZONE_4_PICKING',
+      'ZONE_5_SHIPPING_BUFFER',
+      'UNIDIRECTIONAL',
+      'PALLET',
+      isHighSpeed,
+      null
+    );
+
+  const zoneConfigs: Array<{
+    zoneType: ZoneType;
+    coords: { x: number; y: number; width: number; height: number };
+    data: React.ComponentProps<typeof ZoneCard>['data'];
+  }> = [
+    {
+      zoneType: 'ZONE_1_HIGH_BAY',
+      coords: ZONE_COORDINATES.zone1,
+      data: snapshot.high_bay_zone,
+    },
+    {
+      zoneType: 'ZONE_2_REPACKING',
+      coords: ZONE_COORDINATES.zone2,
+      data: snapshot.repacking_stations,
+    },
+    {
+      zoneType: 'ZONE_3_SCP_RESERVE',
+      coords: ZONE_COORDINATES.zone3,
+      data: snapshot.scp_reserve_zone,
+    },
+    {
+      zoneType: 'ZONE_4_PICKING',
+      coords: ZONE_COORDINATES.zone4,
+      data: snapshot.picking_stations,
+    },
+    {
+      zoneType: 'ZONE_5_SHIPPING_BUFFER',
+      coords: ZONE_COORDINATES.zone5,
+      data: snapshot.shipping_buffer_zone,
+    },
+  ];
+
+  const noopNavigate = () => {};
+
+  const renderZoneCards = (onNavigateZone: (route: string) => void) =>
+    zoneConfigs.map((zone) => (
+      <foreignObject
+        key={zone.zoneType}
+        data-testid={`zone-container-${zone.zoneType}`}
+        x={zone.coords.x}
+        y={zone.coords.y}
+        width={zone.coords.width}
+        height={zone.coords.height}
+        className="overflow-visible"
+      >
+        <div className="w-full h-full">
+          <ZoneCard
+            zoneType={zone.zoneType}
+            data={zone.data}
+            onSelectEntity={selectEntity}
+            onNavigate={onNavigateZone}
+          />
+        </div>
+      </foreignObject>
+    ));
 
   return (
     <div
@@ -624,95 +711,15 @@ export function WarehouseMap({
           {/* Zones (HTML Cards Rendered via SVG ForeignObjects)                  */}
           {/* =================================================================== */}
 
-          {/* Zone 1: High Bay Reserve */}
-          <foreignObject
-            data-testid="zone-container-ZONE_1_HIGH_BAY"
-            x={ZONE_COORDINATES.zone1.x}
-            y={ZONE_COORDINATES.zone1.y}
-            width={ZONE_COORDINATES.zone1.width}
-            height={ZONE_COORDINATES.zone1.height}
-            className="overflow-visible"
-          >
-            <div className="w-full h-full">
-              <ZoneCard
-                zoneType="ZONE_1_HIGH_BAY"
-                data={snapshot.high_bay_zone}
-                onSelectEntity={selectEntity}
-              />
-            </div>
-          </foreignObject>
-
-          {/* Zone 2: Repacking Stations */}
-          <foreignObject
-            data-testid="zone-container-ZONE_2_REPACKING"
-            x={ZONE_COORDINATES.zone2.x}
-            y={ZONE_COORDINATES.zone2.y}
-            width={ZONE_COORDINATES.zone2.width}
-            height={ZONE_COORDINATES.zone2.height}
-            className="overflow-visible"
-          >
-            <div className="w-full h-full">
-              <ZoneCard
-                zoneType="ZONE_2_REPACKING"
-                data={snapshot.repacking_stations}
-                onSelectEntity={selectEntity}
-              />
-            </div>
-          </foreignObject>
-
-          {/* Zone 3: SCP Reserve */}
-          <foreignObject
-            data-testid="zone-container-ZONE_3_SCP_RESERVE"
-            x={ZONE_COORDINATES.zone3.x}
-            y={ZONE_COORDINATES.zone3.y}
-            width={ZONE_COORDINATES.zone3.width}
-            height={ZONE_COORDINATES.zone3.height}
-            className="overflow-visible"
-          >
-            <div className="w-full h-full">
-              <ZoneCard
-                zoneType="ZONE_3_SCP_RESERVE"
-                data={snapshot.scp_reserve_zone}
-                onSelectEntity={selectEntity}
-              />
-            </div>
-          </foreignObject>
-
-          {/* Zone 4: Picking Stations */}
-          <foreignObject
-            data-testid="zone-container-ZONE_4_PICKING"
-            x={ZONE_COORDINATES.zone4.x}
-            y={ZONE_COORDINATES.zone4.y}
-            width={ZONE_COORDINATES.zone4.width}
-            height={ZONE_COORDINATES.zone4.height}
-            className="overflow-visible"
-          >
-            <div className="w-full h-full">
-              <ZoneCard
-                zoneType="ZONE_4_PICKING"
-                data={snapshot.picking_stations}
-                onSelectEntity={selectEntity}
-              />
-            </div>
-          </foreignObject>
-
-          {/* Zone 5: Shipping Buffer */}
-          <foreignObject
-            data-testid="zone-container-ZONE_5_SHIPPING_BUFFER"
-            x={ZONE_COORDINATES.zone5.x}
-            y={ZONE_COORDINATES.zone5.y}
-            width={ZONE_COORDINATES.zone5.width}
-            height={ZONE_COORDINATES.zone5.height}
-            className="overflow-visible"
-          >
-            <div className="w-full h-full">
-              <ZoneCard
-                zoneType="ZONE_5_SHIPPING_BUFFER"
-                data={snapshot.shipping_buffer_zone}
-                onSelectEntity={selectEntity}
-              />
-            </div>
-          </foreignObject>
+          {propOnNavigateZone ? (
+            renderZoneCards(propOnNavigateZone)
+          ) : inRouter ? (
+            <RouterNavigateBridge>
+              {(navigateToZone) => renderZoneCards(navigateToZone)}
+            </RouterNavigateBridge>
+          ) : (
+            renderZoneCards(noopNavigate)
+          )}
         </svg>
       </div>
     </div>
