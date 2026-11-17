@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { NavLink } from 'react-router-dom';
 import {
   Boxes,
   Play,
@@ -7,9 +8,19 @@ import {
   PlusCircle,
   AlertTriangle,
   X,
+  LayoutGrid,
+  GanttChart,
 } from 'lucide-react';
 import { useSimStore } from '../store/useSimStore';
+import { ZONE_ROUTES, ORDER_TIMELINE_PATH } from '../constants/routes';
 import type { SimulationRunStatus } from '../types/warehouse';
+
+const navLinkClass = ({ isActive }: { isActive: boolean }) =>
+  `inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-xs transition whitespace-nowrap ${
+    isActive
+      ? 'bg-sky-600/20 text-sky-300 border-sky-500/60 font-semibold'
+      : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/70 border-transparent'
+  }`;
 
 const SPEED_OPTIONS = [
   { label: '1x', value: 1 },
@@ -270,6 +281,42 @@ export const ControlHeader: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Primary Route Navigation Strip */}
+      <nav
+        aria-label="Primary Navigation"
+        data-testid="primary-nav"
+        className="px-4 py-1.5 border-t border-slate-800/80 bg-slate-950/60 flex flex-wrap items-center gap-1.5"
+      >
+        <NavLink to="/" end className={navLinkClass} title="Warehouse Overview">
+          <LayoutGrid className="w-3.5 h-3.5" />
+          <span>Overview</span>
+        </NavLink>
+
+        <span className="h-4 w-px bg-slate-800 mx-1" aria-hidden="true" />
+
+        {ZONE_ROUTES.map((zone) => (
+          <NavLink
+            key={zone.slug}
+            to={zone.path}
+            className={navLinkClass}
+            title={zone.label}
+          >
+            <span>{zone.shortLabel}</span>
+          </NavLink>
+        ))}
+
+        <span className="h-4 w-px bg-slate-800 mx-1" aria-hidden="true" />
+
+        <NavLink
+          to={ORDER_TIMELINE_PATH}
+          className={navLinkClass}
+          title="Order Processing Timeline"
+        >
+          <GanttChart className="w-3.5 h-3.5" />
+          <span>Order Timeline</span>
+        </NavLink>
+      </nav>
 
       {/* Amber Reconnecting Warning Banner */}
       {isReconnecting && snapshot !== null && (

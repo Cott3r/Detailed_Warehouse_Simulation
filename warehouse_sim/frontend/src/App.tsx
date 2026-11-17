@@ -1,9 +1,13 @@
 import React, { useEffect } from 'react';
+import { Routes, Route, Navigate } from 'react-router-dom';
 import { Loader2, AlertCircle } from 'lucide-react';
 import { ControlHeader } from './components/ControlHeader';
 import { WarehouseMap } from './components/WarehouseMap';
 import { EntityInspector } from './components/EntityInspector';
 import { OrderGeneratorModal } from './components/OrderGeneratorModal';
+import { ZoneDetailPage } from './pages/ZoneDetailPage';
+import { OrderTimelinePage } from './pages/OrderTimelinePage';
+import { ZONE_ROUTES, ORDER_TIMELINE_PATH } from './constants/routes';
 import { useSimStore } from './store/useSimStore';
 
 export const App: React.FC = () => {
@@ -99,8 +103,19 @@ export const App: React.FC = () => {
               </button>
             </div>
           ) : (
-            /* Digital Twin Visual Canvas */
-            <WarehouseMap />
+            /* Routed Digital Twin Viewports */
+            <Routes>
+              <Route path="/" element={<WarehouseMap />} />
+              {ZONE_ROUTES.map((zone) => (
+                <Route
+                  key={zone.slug}
+                  path={zone.path}
+                  element={<ZoneDetailPage zoneSlug={zone.slug} />}
+                />
+              ))}
+              <Route path={ORDER_TIMELINE_PATH} element={<OrderTimelinePage />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
           )}
         </main>
 
