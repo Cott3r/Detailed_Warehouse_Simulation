@@ -13,10 +13,12 @@ import type {
   EntityType,
   GenerateOrdersRequest,
   GenerateOrdersResponse,
+  OrderTimelineResponse,
   ProfileWithStatesDTO,
   SimMode,
   TimelineResponse,
   WarehouseSnapshotPayload,
+  ZoneDetailResponse,
 } from '../types/warehouse';
 
 export interface SimState {
@@ -34,6 +36,10 @@ export interface SimState {
   selectedEntityType: EntityType | null;
   selectedEntityDetail: EntityInspectorDetail | null;
   isLoadingEntityDetail: boolean;
+  zoneDetail: ZoneDetailResponse | null;
+  isLoadingZoneDetail: boolean;
+  orderTimeline: OrderTimelineResponse | null;
+  isLoadingOrderTimeline: boolean;
   isOrderModalOpen: boolean;
   isSavingState: boolean;
   replaySimTime: number | null;
@@ -62,6 +68,13 @@ export interface SimActions {
   clearSelectedEntity: () => void;
   setOrderModalOpen: (open: boolean) => void;
   fetchTimeline: (maxPoints?: number) => Promise<void>;
+  fetchZoneDetail: (zoneId: string, simTime?: number) => Promise<void>;
+  fetchOrderTimeline: (filters?: {
+    status?: string;
+    stage?: string;
+    limit?: number;
+    offset?: number;
+  }) => Promise<void>;
   reset: () => void;
   getWsClient: () => SimWebSocketClient | null;
 }
@@ -83,6 +96,10 @@ const initialState: SimState = {
   selectedEntityType: null,
   selectedEntityDetail: null,
   isLoadingEntityDetail: false,
+  zoneDetail: null,
+  isLoadingZoneDetail: false,
+  orderTimeline: null,
+  isLoadingOrderTimeline: false,
   isOrderModalOpen: false,
   isSavingState: false,
   replaySimTime: null,
@@ -130,6 +147,10 @@ export const useSimStore = create<SimStore>((set, get) => ({
         activeStateId: snapshot.state_id,
         mode: snapshot.mode,
         speedMultiplier: snapshot.speed_multiplier,
+        zoneDetail: null,
+        isLoadingZoneDetail: false,
+        orderTimeline: null,
+        isLoadingOrderTimeline: false,
         lastError: null,
       });
 
@@ -438,6 +459,53 @@ export const useSimStore = create<SimStore>((set, get) => ({
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       set({ lastError: message });
+    }
+  },
+
+  fetchZoneDetail: async (zoneId: string, simTime?: number) => {
+    const { activeProfileId, activeStateId } = get();
+    if (!activeProfileId) return;
+
+    set({ isLoadingZoneDetail: true, lastError: null });
+    try {
+      const zoneDetail = await api.getZoneDetail(activeProfileId, zoneId, {
+        simTime,
+        stateId: activeStateId || undefined,
+      });
+      if (get().activeProfileId === activeProfileId && get().activeStateId === activeStateId) {
+        set({ zoneDetail, isLoadingZoneDetail: false });
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (get().activeProfileId === activeProfileId && get().activeStateId === activeStateId) {
+        set({ isLoadingZoneDetail: false, lastError: message });
+      }
+    }
+  },
+
+  fetchOrderTimeline: async (filters?: {
+    status?: string;
+    stage?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const { activeProfileId, activeStateId } = get();
+    if (!activeProfileId) return;
+
+    set({ isLoadingOrderTimeline: true, lastError: null });
+    try {
+      const orderTimeline = await api.getOrderTimeline(activeProfileId, {
+        stateId: activeStateId || undefined,
+        ...filters,
+      });
+      if (get().activeProfileId === activeProfileId && get().activeStateId === activeStateId) {
+        set({ orderTimeline, isLoadingOrderTimeline: false });
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (get().activeProfileId === activeProfileId && get().activeStateId === activeStateId) {
+        set({ isLoadingOrderTimeline: false, lastError: message });
+      }
     }
   },
 }));

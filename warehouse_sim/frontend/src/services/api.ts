@@ -10,6 +10,8 @@
  * - GET  /api/simulation/{profile_id}/state
  * - GET  /api/simulation/{profile_id}/timeline
  * - GET  /api/simulation/{profile_id}/entities/{entity_id}
+ * - GET  /api/simulation/{profile_id}/zones/{zone_id}
+ * - GET  /api/simulation/{profile_id}/orders/timeline
  */
 
 import type {
@@ -17,10 +19,12 @@ import type {
   GenerateOrdersRequest,
   GenerateOrdersResponse,
   LoadProfileRequest,
+  OrderTimelineResponse,
   ProfileWithStatesDTO,
   SimulationControlRequest,
   TimelineResponse,
   WarehouseSnapshotPayload,
+  ZoneDetailResponse,
 } from '../types/warehouse';
 
 export class ApiError extends Error {
@@ -214,6 +218,62 @@ export async function getEntityDetail(
   );
 }
 
+/**
+ * Fetches uncapped inventory, station, and queue details for a warehouse zone.
+ */
+export async function getZoneDetail(
+  profileId: string,
+  zoneId: string,
+  options?: { simTime?: number; stateId?: string },
+): Promise<ZoneDetailResponse> {
+  const params = new URLSearchParams();
+  if (options?.simTime !== undefined && options?.simTime !== null) {
+    params.set('sim_time', options.simTime.toString());
+  }
+  if (options?.stateId) {
+    params.set('state_id', options.stateId);
+  }
+  const query = params.toString() ? `?${params.toString()}` : '';
+  return request<ZoneDetailResponse>(
+    `/simulation/${encodeURIComponent(profileId)}/zones/${encodeURIComponent(zoneId)}${query}`,
+  );
+}
+
+/**
+ * Fetches continuous sim_time order processing timeline and stage spans across PIOs.
+ */
+export async function getOrderTimeline(
+  profileId: string,
+  options?: {
+    stateId?: string;
+    status?: string;
+    stage?: string;
+    limit?: number;
+    offset?: number;
+  },
+): Promise<OrderTimelineResponse> {
+  const params = new URLSearchParams();
+  if (options?.stateId) {
+    params.set('state_id', options.stateId);
+  }
+  if (options?.status) {
+    params.set('status', options.status);
+  }
+  if (options?.stage) {
+    params.set('stage', options.stage);
+  }
+  if (options?.limit !== undefined && options?.limit !== null) {
+    params.set('limit', options.limit.toString());
+  }
+  if (options?.offset !== undefined && options?.offset !== null) {
+    params.set('offset', options.offset.toString());
+  }
+  const query = params.toString() ? `?${params.toString()}` : '';
+  return request<OrderTimelineResponse>(
+    `/simulation/${encodeURIComponent(profileId)}/orders/timeline${query}`,
+  );
+}
+
 export const api = {
   getHealth,
   getProfiles,
@@ -223,6 +283,8 @@ export const api = {
   getSimulationState,
   getTimeline,
   getEntityDetail,
+  getZoneDetail,
+  getOrderTimeline,
 };
 
 export default api;
