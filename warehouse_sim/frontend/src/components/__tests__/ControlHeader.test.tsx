@@ -1,8 +1,18 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, within } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { ControlHeader } from '../ControlHeader';
 import { useSimStore } from '../../store/useSimStore';
+import { ZONE_ROUTES, ORDER_TIMELINE_PATH } from '../../constants/routes';
 import type { WarehouseSnapshotPayload, ProfileWithStatesDTO } from '../../types/warehouse';
+
+function renderHeader(initialEntries: string[] = ['/']) {
+  return render(
+    <MemoryRouter initialEntries={initialEntries}>
+      <ControlHeader />
+    </MemoryRouter>
+  );
+}
 
 const mockSnapshot: WarehouseSnapshotPayload = {
   profile_id: 'default_warehouse',
@@ -144,7 +154,7 @@ describe('ControlHeader Component', () => {
   });
 
   it('renders brand title and profile selector with loaded profiles', () => {
-    render(<ControlHeader />);
+    renderHeader();
 
     expect(screen.getByText(/warehouse digital twin/i)).toBeInTheDocument();
     const select = screen.getByLabelText('Profile and State Selector') as HTMLSelectElement;
@@ -155,7 +165,7 @@ describe('ControlHeader Component', () => {
   });
 
   it('disables Step button when run_status is RUNNING to prevent HTTP 409 conflicts', () => {
-    render(<ControlHeader />);
+    renderHeader();
 
     const stepButton = screen.getByRole('button', { name: /Step Forward/i });
     expect(stepButton).toBeDisabled();
@@ -169,7 +179,7 @@ describe('ControlHeader Component', () => {
       step: stepSpy,
     });
 
-    render(<ControlHeader />);
+    renderHeader();
 
     const stepButton = screen.getByRole('button', { name: /Step Forward/i });
     expect(stepButton).not.toBeDisabled();
@@ -184,7 +194,7 @@ describe('ControlHeader Component', () => {
       play: playSpy,
     });
 
-    render(<ControlHeader />);
+    renderHeader();
 
     const playButton = screen.getByRole('button', { name: 'Play' });
     fireEvent.click(playButton);
@@ -198,7 +208,7 @@ describe('ControlHeader Component', () => {
       pause: pauseSpy,
     });
 
-    render(<ControlHeader />);
+    renderHeader();
 
     const pauseButton = screen.getByRole('button', { name: 'Pause' });
     fireEvent.click(pauseButton);
@@ -211,7 +221,7 @@ describe('ControlHeader Component', () => {
       setSpeed: setSpeedSpy,
     });
 
-    render(<ControlHeader />);
+    renderHeader();
 
     const speed100Btn = screen.getByRole('button', { name: '100x' });
     fireEvent.click(speed100Btn);
@@ -219,7 +229,7 @@ describe('ControlHeader Component', () => {
   });
 
   it('renders non-interactive connection status badge with WS LIVE and no mode toggle button', () => {
-    render(<ControlHeader />);
+    renderHeader();
 
     const pill = screen.getByTestId('connection-status-pill');
     expect(pill).toBeInTheDocument();
@@ -236,7 +246,7 @@ describe('ControlHeader Component', () => {
       snapshot: mockSnapshot,
     });
 
-    render(<ControlHeader />);
+    renderHeader();
 
     expect(
       screen.getByText(/Reconnecting to simulation engine \(attempt #3\)\.\.\. Last known state preserved\./i)
@@ -244,7 +254,7 @@ describe('ControlHeader Component', () => {
   });
 
   it('does not render Save State button or checkpoint name input form', () => {
-    render(<ControlHeader />);
+    renderHeader();
 
     expect(screen.queryByRole('button', { name: /Save State/i })).not.toBeInTheDocument();
     expect(screen.queryByPlaceholderText('Checkpoint name...')).not.toBeInTheDocument();
@@ -257,10 +267,45 @@ describe('ControlHeader Component', () => {
       setOrderModalOpen: setOrderModalOpenSpy,
     });
 
-    render(<ControlHeader />);
+    renderHeader();
 
     const genOrdersBtn = screen.getByRole('button', { name: /Generate Orders/i });
     fireEvent.click(genOrdersBtn);
     expect(setOrderModalOpenSpy).toHaveBeenCalledWith(true);
+  });
+
+  it('renders primary navigation links for Overview, all 5 Zones, and Order Timeline', () => {
+    renderHeader(['/']);
+
+    const nav = screen.getByTestId('primary-nav');
+    expect(nav).toBeInTheDocument();
+
+    const overviewLink = within(nav).getByRole('link', { name: 'Overview' });
+    expect(overviewLink).toHaveAttribute('href', '/');
+    expect(overviewLink).toHaveAttribute('aria-current', 'page');
+
+    for (const zone of ZONE_ROUTES) {
+      const zoneLink = within(nav).getByRole('link', { name: zone.shortLabel });
+      expect(zoneLink).toHaveAttribute('href', zone.path);
+    }
+
+    const orderLink = within(nav).getByRole('link', { name: 'Order Timeline' });
+    expect(orderLink).toHaveAttribute('href', ORDER_TIMELINE_PATH);
+    expect(screen.queryByTitle(/switch to/i)).not.toBeInTheDocument();
+  });
+
+  it('highlights active zone route link and leaves Overview inactive on /zones/repacking', () => {
+    renderHeader(['/zones/repacking']);
+
+    const nav = screen.getByTestId('primary-nav');
+    const overviewLink = within(nav).getByRole('link', { name: 'Overview' });
+    const repackingLink = within(nav).getByRole('link', { name: 'Z2 Repacking' });
+    const orderLink = within(nav).getByRole('link', { name: 'Order Timeline' });
+
+    expect(repackingLink).toHaveAttribute('aria-current', 'page');
+    expect(repackingLink.className).toContain('bg-sky-600/20');
+    expect(overviewLink).not.toHaveAttribute('aria-current', 'page');
+    expect(overviewLink.className).not.toContain('bg-sky-600/20');
+    expect(orderLink).not.toHaveAttribute('aria-current', 'page');
   });
 });
