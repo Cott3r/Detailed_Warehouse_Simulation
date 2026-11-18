@@ -14,8 +14,17 @@
 | REQ-09 | Thread-safe `SimulationManager` (`services/sim_service.py`) with `RLock`, Pydantic DTOs, $O(1)$ cached telemetry, and `main.py` CLI (`--config`, `--db`, `--speed`, `--duration`, `--demo-multi-state`, `SIGINT`/`SIGTERM` handling) | SPEC goal 4 | Complete (`Phase 4 01-PLAN.md`, `02-PLAN.md`) |
 | REQ-10 | Automated `pytest` suite verifying config validation, domain invariants, cross-speed determinism (`10x` vs `10,000x`), arbitrary-timestamp rewind, genesis restart, and `--demo-multi-state` | SPEC goal 4 | Complete (`Phase 4 01-PLAN.md`..`03-PLAN.md`) |
 
-## Deferred to v2.0 (Milestone v2.0 Active)
+## v2.0 Requirements
 | ID | Requirement | Source | Status |
 |----|-------------|--------|--------|
-| REQ-V2-01 | `MovementRecorder` (`recorder.py`), `MovementLog`, and `TelemetrySample` historical replay tables | `Documentation/06_Historical_Replay_and_FastAPI_Backend.md` | Complete (`Phase 1 01-PLAN.md`..`05-PLAN.md`) |
-| REQ-V2-02 | FastAPI REST & WebSocket server (`warehouse_sim/backend/`) and React 18+ TypeScript Digital Twin UI (`warehouse_sim/frontend/`) | `Documentation/06`, `Documentation/07` | Complete (`Phase 2` Backend, `Phase 3` Core Map/Stream, `Phase 4` Scrubber/Inspector/Modal & E2E) |
+| REQ-V2-01 | `MovementRecorder` (`recorder.py`), `MovementLog`, and `TelemetrySample` historical replay tables | `Documentation/06_Historical_Replay_and_FastAPI_Backend.md` | Complete (`v2.0 Phase 1`) |
+| REQ-V2-02 | FastAPI REST & WebSocket server (`warehouse_sim/backend/`) and React 18+ TypeScript Digital Twin UI (`warehouse_sim/frontend/`) | `Documentation/06`, `Documentation/07` | Complete (`v2.0 Phases 2–5`) |
+
+## v3.0 Requirements
+| ID | Requirement | Source | Status |
+|----|-------------|--------|--------|
+| REQ-V3-01 | Corridor B enforces `n` (`repacking_robot.count + repacking_worker.count`) parallel movement lanes with 1 LU/lane and deterministic FIFO queuing + rewind parity | `ROADMAP.md` (`v3.0`) | Complete (`v3.0 Phase 1 & Phase 5`) |
+| REQ-V3-02 | Corridor C enforces configurable `m` (`TransportConfig.corridor_c_paths`, defaulting to `picking_robot.count`) parallel movement lanes with 1 LU/lane and deterministic FIFO queuing + rewind parity | `ROADMAP.md` (`v3.0`) | Complete (`v3.0 Phase 1 & Phase 5`) |
+| REQ-V3-03 | Backend telemetry & REST APIs (`lane_count`, `lane_index`, `queued_count`, `/zones/{zone_id}`, `/orders/timeline`, `EntityInspector` lineage/lane parity) | `ROADMAP.md` (`v3.0`) | Complete (`v3.0 Phase 2 & Phase 5`) |
+| REQ-V3-04 | Simplified Warehouse Overview (`WarehouseMap`, `ZoneCard` summaries, multi-lane `TransitCorridor` with queue indicators) and `react-router-dom` navigation | `ROADMAP.md` (`v3.0`) | Complete (`v3.0 Phase 3 & Phase 5`) |
+| REQ-V3-05 | 5 dedicated `/zones/*` detail routes with `EntityInspector` integration and continuous `sim_time` `/orders` timeline route | `ROADMAP.md` (`v3.0`) | Complete (`v3.0 Phase 4 & Phase 5`) |
