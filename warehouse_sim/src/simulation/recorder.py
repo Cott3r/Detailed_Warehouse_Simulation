@@ -784,6 +784,7 @@ class MovementRecorder:
 
         # Clamp T to [0.0, state.sim_time]
         T = min(float(target_sim_time), float(state.sim_time))
+        high_speed_aggregation = (mode == "LIVE" and state.speed_multiplier >= 1000.0)
 
         hours = int(T // 3600)
         minutes = int((T % 3600) // 60)
@@ -883,28 +884,31 @@ class MovementRecorder:
                     )
                 )
 
-        # Sample LUs: Top 100 sorted by partial status first (is_full_pallet ASC, then barcode)
-        sorted_hb_logs = sorted(high_bay_logs, key=lambda ml: (ml.is_full_pallet, ml.lu_barcode))[:100]
-        hb_sample_lus = [
-            StationaryLUSummary(
-                lu_id=ml.lu_id,
-                lu_barcode=ml.lu_barcode,
-                loading_aid_type="PALLET" if ml.loading_aid_type == LoadingAidType.PALLET else "TRAY",
-                is_full_pallet=ml.is_full_pallet,
-                is_homogeneous=ml.is_homogeneous,
-                is_robot_compatible=ml.is_robot_compatible,
-                item_number=ml.item_number,
-                pkv_code=ml.pkv_code,
-                cubature_name="STANDARD_PALLET",
-                quantity_cases=ml.quantity_cases,
-                quantity_layers=ml.quantity_layers,
-                current_load_volume_m3=0.0,
-                max_load_volume_m3=1.5,
-                allocated_order_number=ml.order_number,
-                enter_sim_time=ml.enter_sim_time,
-            )
-            for ml in sorted_hb_logs
-        ]
+        # Sample LUs: Top 100 sorted by partial status first (omitted in high-speed mode to keep WS frames < 64 KB)
+        if high_speed_aggregation:
+            hb_sample_lus = []
+        else:
+            sorted_hb_logs = sorted(high_bay_logs, key=lambda ml: (ml.is_full_pallet, ml.lu_barcode))[:100]
+            hb_sample_lus = [
+                StationaryLUSummary(
+                    lu_id=ml.lu_id,
+                    lu_barcode=ml.lu_barcode,
+                    loading_aid_type="PALLET" if ml.loading_aid_type == LoadingAidType.PALLET else "TRAY",
+                    is_full_pallet=ml.is_full_pallet,
+                    is_homogeneous=ml.is_homogeneous,
+                    is_robot_compatible=ml.is_robot_compatible,
+                    item_number=ml.item_number,
+                    pkv_code=ml.pkv_code,
+                    cubature_name="STANDARD_PALLET",
+                    quantity_cases=ml.quantity_cases,
+                    quantity_layers=ml.quantity_layers,
+                    current_load_volume_m3=0.0,
+                    max_load_volume_m3=1.5,
+                    allocated_order_number=ml.order_number,
+                    enter_sim_time=ml.enter_sim_time,
+                )
+                for ml in sorted_hb_logs
+            ]
 
         high_bay_zone = HighBayZoneState(
             total_pallets=hb_total_pallets,
@@ -958,27 +962,30 @@ class MovementRecorder:
         for ml in reserve_logs:
             sku_tray_counts[ml.item_number] = sku_tray_counts.get(ml.item_number, 0) + 1
 
-        sorted_res_logs = sorted(reserve_logs, key=lambda ml: ml.lu_barcode)[:100]
-        sample_trays = [
-            StationaryLUSummary(
-                lu_id=ml.lu_id,
-                lu_barcode=ml.lu_barcode,
-                loading_aid_type="TRAY",
-                is_full_pallet=False,
-                is_homogeneous=ml.is_homogeneous,
-                is_robot_compatible=ml.is_robot_compatible,
-                item_number=ml.item_number,
-                pkv_code=ml.pkv_code,
-                cubature_name="STANDARD_TRAY",
-                quantity_cases=ml.quantity_cases,
-                quantity_layers=ml.quantity_layers,
-                current_load_volume_m3=0.0,
-                max_load_volume_m3=0.05,
-                allocated_order_number=ml.order_number,
-                enter_sim_time=ml.enter_sim_time,
-            )
-            for ml in sorted_res_logs
-        ]
+        if high_speed_aggregation:
+            sample_trays = []
+        else:
+            sorted_res_logs = sorted(reserve_logs, key=lambda ml: ml.lu_barcode)[:100]
+            sample_trays = [
+                StationaryLUSummary(
+                    lu_id=ml.lu_id,
+                    lu_barcode=ml.lu_barcode,
+                    loading_aid_type="TRAY",
+                    is_full_pallet=False,
+                    is_homogeneous=ml.is_homogeneous,
+                    is_robot_compatible=ml.is_robot_compatible,
+                    item_number=ml.item_number,
+                    pkv_code=ml.pkv_code,
+                    cubature_name="STANDARD_TRAY",
+                    quantity_cases=ml.quantity_cases,
+                    quantity_layers=ml.quantity_layers,
+                    current_load_volume_m3=0.0,
+                    max_load_volume_m3=0.05,
+                    allocated_order_number=ml.order_number,
+                    enter_sim_time=ml.enter_sim_time,
+                )
+                for ml in sorted_res_logs
+            ]
 
         scp_reserve_zone = SCPReserveZoneState(
             current_trays=current_trays,
@@ -1273,7 +1280,6 @@ class MovementRecorder:
                 ):
                     queued_by_corridor[tpo_cid].append(tpo)
 
-        high_speed_aggregation = (mode == "LIVE" and state.speed_multiplier >= 1000.0)
         t_flow_start = max(0.0, T - 60.0)
         corridors_map: Dict[CorridorId, CorridorTelemetry] = {}
 

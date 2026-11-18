@@ -56,15 +56,30 @@ def test_e2e_10000x_streaming_and_cadence(client: TestClient) -> None:
             while time.perf_counter() - start_wall < 1.0:
                 raw_text = ws.receive_text()
                 frame_size_bytes = len(raw_text.encode("utf-8"))
-                assert frame_size_bytes < 100 * 1024, f"Frame size {frame_size_bytes} exceeds 100 KB limit"
+                assert frame_size_bytes < 64 * 1024, (
+                    f"Frame size {frame_size_bytes} exceeds 64 KB limit"
+                )
 
                 snap = json.loads(raw_text)
+                corridors = snap.get("corridors", {})
+                assert corridors["CORRIDOR_B"]["lane_count"] == 3
+                assert corridors["CORRIDOR_C"]["lane_count"] == 2
+                for cid, cdata in corridors.items():
+                    transit_lus = cdata.get("in_transit_lus", [])
+                    lane_count = cdata.get("lane_count")
+                    if lane_count is not None:
+                        for lu in transit_lus:
+                            if lu.get("lane_index") is not None:
+                                assert 0 <= lu["lane_index"] < lane_count
+
                 if snap.get("high_speed_aggregation_active"):
                     saw_high_speed_aggregation = True
-                    # Corridor token cap in high-speed mode
-                    for cid, cdata in snap.get("corridors", {}).items():
+                    # Corridor token cap in high-speed mode (50 per recorder.py)
+                    for cid, cdata in corridors.items():
                         transit_lus = cdata.get("in_transit_lus", [])
-                        assert len(transit_lus) <= 10, f"Corridor {cid} exceeded token cap of 10 in high speed"
+                        assert len(transit_lus) <= 50, (
+                            f"Corridor {cid} exceeded token cap of 50 in high speed"
+                        )
 
                 last_snap = snap
                 count += 1
@@ -285,3 +300,429 @@ def test_e2e_deterministic_rewind(client: TestClient) -> None:
     with runner.manager.db.unit_of_work() as uow:
         digest_rewound = uow.states.compute_state_digest(runner.manager._active_state_id)
     assert digest_rewound == digest_t1
+
+
+def test_e2e_v3_corridor_lanes_zones_and_order_timeline(client: TestClient) -> None:
+    """Verifies Milestone v3.0 corridor lanes, all 5 zones, /orders/timeline lifecycle & rewind, and entity inspection."""
+    load_resp = client.post("/api/profiles/load", json={"profile_name": "default_warehouse"})
+    assert load_resp.status_code == 200
+
+    gen_resp = client.post(
+        "/api/simulation/default_warehouse/orders/generate",
+        json={"count": 5},
+    )
+    assert gen_resp.status_code == 200
+    assert gen_resp.json()["generated_count"] == 5
+
+    step_init_resp = client.post(
+        "/api/simulation/default_warehouse/control",
+        json={"action": "step", "step_seconds": 15.0},
+    )
+    assert step_init_resp.status_code == 200
+    t1 = step_init_resp.json()["sim_time"]
+    assert t1 >= 15.0
+
+    ckpt_resp = client.post(
+        "/api/simulation/default_warehouse/control",
+        json={"action": "save_state", "checkpoint_name": "CP_V3_START"},
+    )
+    assert ckpt_resp.status_code == 200
+
+    baseline_state_resp = client.get("/api/simulation/default_warehouse/state")
+    assert baseline_state_resp.status_code == 200
+    baseline_state = baseline_state_resp.json()
+
+    baseline_z3_resp = client.get("/api/simulation/default_warehouse/zones/ZONE_3_SCP_RESERVE")
+    assert baseline_z3_resp.status_code == 200
+    baseline_z3 = baseline_z3_resp.json()
+
+    baseline_tl_resp = client.get("/api/simulation/default_warehouse/orders/timeline")
+    assert baseline_tl_resp.status_code == 200
+    baseline_tl = baseline_tl_resp.json()
+    assert baseline_tl["counts_by_stage"]["SHIPPED"] == 0
+
+    observed_corridor_b = False
+    observed_corridor_c = False
+    verified_ws_rest_parity = False
+    inspected_tpo = False
+    inspected_station = False
+    inspected_rpo = False
+    inspected_pio = False
+    inspected_lu = False
+    inspected_zone = False
+    observed_mid_stage = False
+    observed_shipped = False
+
+    zone_ids = (
+        "ZONE_1_HIGH_BAY",
+        "ZONE_2_REPACKING",
+        "ZONE_3_SCP_RESERVE",
+        "ZONE_4_PICKING",
+        "ZONE_5_SHIPPING_BUFFER",
+    )
+
+    for _ in range(25):
+        step_resp = client.post(
+            "/api/simulation/default_warehouse/control",
+            json={"action": "step", "step_seconds": 120.0},
+        )
+        assert step_resp.status_code == 200
+
+        state_resp = client.get("/api/simulation/default_warehouse/state")
+        assert state_resp.status_code == 200
+        state = state_resp.json()
+
+        corridors = state["corridors"]
+        assert corridors["CORRIDOR_B"]["lane_count"] == 3
+        assert corridors["CORRIDOR_C"]["lane_count"] == 2
+
+        for cid in ("CORRIDOR_B", "CORRIDOR_C"):
+            cdata = corridors[cid]
+            if cdata["queued_count"] <= 20:
+                assert cdata["queued_count"] == len(cdata["queued_lus"])
+            else:
+                assert len(cdata["queued_lus"]) == 20
+
+            transit_lus = cdata["in_transit_lus"]
+            if transit_lus:
+                if cid == "CORRIDOR_B":
+                    observed_corridor_b = True
+                else:
+                    observed_corridor_c = True
+
+                seen_lanes: set[int] = set()
+                for lu in transit_lus:
+                    assert lu["lane_index"] is not None
+                    assert 0 <= lu["lane_index"] < cdata["lane_count"]
+                    if not state["high_speed_aggregation_active"]:
+                        assert lu["lane_index"] not in seen_lanes
+                        seen_lanes.add(lu["lane_index"])
+
+                if not inspected_tpo:
+                    tpo_id = transit_lus[0]["tpo_id"]
+                    tpo_resp = client.get(
+                        f"/api/simulation/default_warehouse/entities/{tpo_id}"
+                    )
+                    assert tpo_resp.status_code == 200
+                    tpo_data = tpo_resp.json()
+                    assert tpo_data["entity_type"] == "TPO"
+                    assert tpo_data["general_info"]["lane_index"] is not None
+                    assert 0 <= tpo_data["general_info"]["lane_index"] < cdata["lane_count"]
+                    inspected_tpo = True
+
+        # Verify WS and REST /state parity on Corridor B/C when traffic is visible
+        if not verified_ws_rest_parity and (
+            corridors["CORRIDOR_B"]["in_transit_lus"]
+            or corridors["CORRIDOR_C"]["in_transit_lus"]
+        ):
+            with client.websocket_connect("/ws/simulation/default_warehouse") as ws:
+                ws_snap = ws.receive_json()
+            for cid in ("CORRIDOR_B", "CORRIDOR_C"):
+                assert ws_snap["corridors"][cid]["lane_count"] == corridors[cid]["lane_count"]
+                assert ws_snap["corridors"][cid]["queued_count"] == corridors[cid]["queued_count"]
+                ws_lanes = [
+                    (lu["tpo_id"], lu["lane_index"])
+                    for lu in ws_snap["corridors"][cid]["in_transit_lus"]
+                ]
+                rest_lanes = [
+                    (lu["tpo_id"], lu["lane_index"])
+                    for lu in corridors[cid]["in_transit_lus"]
+                ]
+                assert ws_lanes == rest_lanes
+            verified_ws_rest_parity = True
+
+        # Inspect all 5 zones & verify parity with /state
+        zones_by_id: dict[str, dict] = {}
+        for zid in zone_ids:
+            z_resp = client.get(f"/api/simulation/default_warehouse/zones/{zid}")
+            assert z_resp.status_code == 200
+            z_data = z_resp.json()
+            assert z_data["zone_id"] == zid
+            assert z_data["total_lus_count"] == len(z_data["stationary_lus"])
+            zones_by_id[zid] = z_data
+
+        assert (
+            zones_by_id["ZONE_1_HIGH_BAY"]["metrics"]["total_pallets"]
+            == state["high_bay_zone"]["total_pallets"]
+        )
+        assert (
+            zones_by_id["ZONE_3_SCP_RESERVE"]["metrics"]["current_trays"]
+            == state["scp_reserve_zone"]["current_trays"]
+        )
+        assert (
+            zones_by_id["ZONE_5_SHIPPING_BUFFER"]["metrics"]["completed_pallets_count"]
+            == state["shipping_buffer_zone"]["completed_pallets_count"]
+        )
+
+        # Inspect active STATION + RPO (Zone 2) and PIO (Zone 4) while active
+        if not inspected_station or not inspected_rpo:
+            active_z2 = [
+                s
+                for s in zones_by_id["ZONE_2_REPACKING"]["stations"]
+                if s["active_order_id"] is not None
+            ]
+            if active_z2:
+                st_detail = active_z2[0]
+                st_resp = client.get(
+                    f"/api/simulation/default_warehouse/entities/{st_detail['station_code']}"
+                )
+                assert st_resp.status_code == 200
+                st_ent = st_resp.json()
+                assert st_ent["entity_type"] == "STATION"
+                assert st_ent["order_lineage"] is not None
+                order_num = st_ent["order_lineage"].get("order_number")
+                assert isinstance(order_num, str) and len(order_num) > 0
+                inspected_station = True
+
+                rpo_resp = client.get(
+                    f"/api/simulation/default_warehouse/entities/{st_detail['active_order_id']}"
+                )
+                assert rpo_resp.status_code == 200
+                rpo_ent = rpo_resp.json()
+                assert rpo_ent["entity_type"] == "RPO"
+                assert rpo_ent["general_info"]["rpo_number"] == order_num
+                inspected_rpo = True
+
+        if not inspected_pio:
+            active_z4 = [
+                s
+                for s in zones_by_id["ZONE_4_PICKING"]["stations"]
+                if s["active_order_id"] is not None
+            ]
+            if active_z4:
+                pio_resp = client.get(
+                    f"/api/simulation/default_warehouse/entities/{active_z4[0]['active_order_id']}"
+                )
+                assert pio_resp.status_code == 200
+                pio_ent = pio_resp.json()
+                assert pio_ent["entity_type"] == "PIO"
+                assert pio_ent["general_info"]["pio_number"].startswith("PIO-")
+                inspected_pio = True
+
+        if not inspected_lu and state["high_bay_zone"]["sample_lus"]:
+            lu_barcode = state["high_bay_zone"]["sample_lus"][0]["lu_barcode"]
+            lu_resp = client.get(
+                f"/api/simulation/default_warehouse/entities/{lu_barcode}"
+            )
+            assert lu_resp.status_code == 200
+            assert lu_resp.json()["entity_type"] == "LU"
+            inspected_lu = True
+
+        if not inspected_zone:
+            zn_resp = client.get(
+                "/api/simulation/default_warehouse/entities/ZONE_3_SCP_RESERVE"
+            )
+            assert zn_resp.status_code == 200
+            assert zn_resp.json()["entity_type"] == "ZONE"
+            inspected_zone = True
+
+        # Check /orders/timeline progression
+        tl_resp = client.get("/api/simulation/default_warehouse/orders/timeline")
+        assert tl_resp.status_code == 200
+        tl = tl_resp.json()
+        if tl["counts_by_stage"]["REPACKING"] > 0 or tl["counts_by_stage"]["PICKING"] > 0:
+            observed_mid_stage = True
+        if tl["counts_by_stage"]["SHIPPED"] >= 1:
+            shipped_orders = [
+                o for o in tl["orders"] if o["lifecycle_stage"] == "SHIPPED"
+            ]
+            if shipped_orders and any(
+                o["shipped_sim_time"] is not None for o in shipped_orders
+            ):
+                observed_shipped = True
+
+        if (
+            observed_corridor_b
+            and observed_corridor_c
+            and verified_ws_rest_parity
+            and inspected_tpo
+            and inspected_station
+            and inspected_rpo
+            and inspected_pio
+            and inspected_lu
+            and inspected_zone
+            and observed_mid_stage
+            and observed_shipped
+        ):
+            break
+
+        if state["sim_time"] >= 3000.0:
+            break
+
+    assert observed_corridor_b, "Expected to observe in-transit LUs on Corridor B"
+    assert observed_corridor_c, "Expected to observe in-transit LUs on Corridor C"
+    assert verified_ws_rest_parity, "Expected to verify WS/REST corridor parity"
+    assert inspected_tpo, "Expected to inspect an in-transit TPO from Corridor B/C"
+    assert inspected_station, "Expected to inspect an active STATION with order_lineage"
+    assert inspected_rpo, "Expected to inspect an active RPO"
+    assert inspected_pio, "Expected to inspect an active PIO"
+    assert inspected_lu, "Expected to inspect a High Bay LU"
+    assert inspected_zone, "Expected to inspect a ZONE entity"
+    assert observed_mid_stage, "Expected orders to progress through REPACKING/PICKING"
+    assert observed_shipped, "Expected at least one order to reach SHIPPED with shipped_sim_time"
+
+    # Verify historical replay parity at T1 across /state and all 5 /zones/{zone_id}?sim_time=T1
+    replay_state_resp = client.get(
+        f"/api/simulation/default_warehouse/state?sim_time={t1}"
+    )
+    assert replay_state_resp.status_code == 200
+    replay_state = replay_state_resp.json()
+    assert replay_state["mode"] == "REPLAY"
+    assert replay_state["sim_time"] == t1
+
+    replay_zones: dict[str, dict] = {}
+    for zid in zone_ids:
+        rz_resp = client.get(
+            f"/api/simulation/default_warehouse/zones/{zid}?sim_time={t1}"
+        )
+        assert rz_resp.status_code == 200
+        rz_data = rz_resp.json()
+        assert rz_data["sim_time"] == t1
+        assert rz_data["total_lus_count"] == len(rz_data["stationary_lus"])
+        replay_zones[zid] = rz_data
+
+    assert (
+        replay_zones["ZONE_1_HIGH_BAY"]["metrics"]["total_pallets"]
+        == replay_state["high_bay_zone"]["total_pallets"]
+    )
+    assert (
+        replay_zones["ZONE_3_SCP_RESERVE"]["metrics"]["current_trays"]
+        == replay_state["scp_reserve_zone"]["current_trays"]
+    )
+    assert (
+        replay_zones["ZONE_5_SHIPPING_BUFFER"]["metrics"]["completed_pallets_count"]
+        == replay_state["shipping_buffer_zone"]["completed_pallets_count"]
+    )
+
+    # Execute rewind to T1 and verify no post-rewind future artifacts remain
+    rewind_resp = client.post(
+        "/api/simulation/default_warehouse/control",
+        json={"action": "rewind", "target_sim_time": t1},
+    )
+    assert rewind_resp.status_code == 200
+    assert rewind_resp.json()["sim_time"] == t1
+
+    rewound_state_resp = client.get("/api/simulation/default_warehouse/state")
+    assert rewound_state_resp.status_code == 200
+    rewound_state = rewound_state_resp.json()
+    assert rewound_state["sim_time"] == t1
+    assert (
+        rewound_state["high_bay_zone"]["total_pallets"]
+        == baseline_state["high_bay_zone"]["total_pallets"]
+    )
+    assert (
+        rewound_state["scp_reserve_zone"]["current_trays"]
+        == baseline_state["scp_reserve_zone"]["current_trays"]
+    )
+    assert (
+        rewound_state["shipping_buffer_zone"]["completed_pallets_count"]
+        == baseline_state["shipping_buffer_zone"]["completed_pallets_count"]
+    )
+
+    rewound_z3_resp = client.get(
+        "/api/simulation/default_warehouse/zones/ZONE_3_SCP_RESERVE"
+    )
+    assert rewound_z3_resp.status_code == 200
+    rewound_z3 = rewound_z3_resp.json()
+    assert rewound_z3["sim_time"] == t1
+    assert rewound_z3["total_lus_count"] == baseline_z3["total_lus_count"]
+    assert (
+        rewound_z3["metrics"]["current_trays"]
+        == baseline_z3["metrics"]["current_trays"]
+    )
+
+    rewound_tl_resp = client.get("/api/simulation/default_warehouse/orders/timeline")
+    assert rewound_tl_resp.status_code == 200
+    rewound_tl = rewound_tl_resp.json()
+    assert rewound_tl["current_sim_time"] == t1
+    assert rewound_tl["total_orders"] == baseline_tl["total_orders"]
+    assert rewound_tl["counts_by_stage"]["SHIPPED"] == 0
+    assert rewound_tl["counts_by_stage"] == baseline_tl["counts_by_stage"]
+    assert all(o["shipped_sim_time"] is None for o in rewound_tl["orders"])
+
+
+def test_e2e_high_throughput_10000x_and_lanes(client: TestClient) -> None:
+    """Verifies high_throughput_warehouse 10,000x streaming cadence, <64 KB frames, and 11/10 corridor lanes."""
+    load_resp = client.post(
+        "/api/profiles/load", json={"profile_name": "high_throughput_warehouse"}
+    )
+    assert load_resp.status_code == 200
+
+    with client.websocket_connect("/ws/simulation/high_throughput_warehouse") as ws:
+        _ = ws.receive_json()
+
+        try:
+            ws.send_json({"action": "set_speed", "speed": 10000.0})
+            _ = ws.receive_json()
+
+            ws.send_json({"action": "start"})
+            _ = ws.receive_json()
+
+            start_wall = time.perf_counter()
+            count = 0
+            last_snap = None
+            while time.perf_counter() - start_wall < 1.0:
+                raw_text = ws.receive_text()
+                frame_size_bytes = len(raw_text.encode("utf-8"))
+                assert frame_size_bytes < 64 * 1024, (
+                    f"Frame size {frame_size_bytes} exceeds 64 KB limit"
+                )
+
+                snap = json.loads(raw_text)
+                corridors = snap.get("corridors", {})
+                assert corridors["CORRIDOR_B"]["lane_count"] == 11
+                assert corridors["CORRIDOR_C"]["lane_count"] == 10
+                for cid, cdata in corridors.items():
+                    transit_lus = cdata.get("in_transit_lus", [])
+                    assert len(transit_lus) <= 50, (
+                        f"Corridor {cid} exceeded token cap of 50"
+                    )
+                    lane_count = cdata.get("lane_count")
+                    if lane_count is not None:
+                        for lu in transit_lus:
+                            if lu.get("lane_index") is not None:
+                                assert 0 <= lu["lane_index"] < lane_count
+
+                last_snap = snap
+                count += 1
+
+            assert 20 <= count <= 35, (
+                f"Expected 20-35 frames per second, received {count}"
+            )
+            # high_throughput_warehouse's first 50s SQLite slice (~1,740 LUs) can take ~0.9-1.5s under load;
+            # drain briefly if sim_time has not yet ticked past 0.0 during the 1.0s cadence window.
+            deadline = time.perf_counter() + 2.5
+            while (last_snap is None or last_snap["sim_time"] <= 0.0) and time.perf_counter() < deadline:
+                raw_text = ws.receive_text()
+                frame_size_bytes = len(raw_text.encode("utf-8"))
+                assert frame_size_bytes < 64 * 1024, (
+                    f"Frame size {frame_size_bytes} exceeds 64 KB limit"
+                )
+                last_snap = json.loads(raw_text)
+                corridors = last_snap.get("corridors", {})
+                assert corridors["CORRIDOR_B"]["lane_count"] == 11
+                assert corridors["CORRIDOR_C"]["lane_count"] == 10
+
+            assert last_snap is not None
+            assert last_snap["sim_time"] > 0.0
+        finally:
+            try:
+                ws.send_json({"action": "pause"})
+            except Exception:
+                pass
+            client.post(
+                "/api/simulation/high_throughput_warehouse/control",
+                json={"action": "pause"},
+            )
+
+    z2_resp = client.get(
+        "/api/simulation/high_throughput_warehouse/zones/ZONE_2_REPACKING"
+    )
+    assert z2_resp.status_code == 200
+    assert len(z2_resp.json()["stations"]) == 11
+
+    tl_resp = client.get(
+        "/api/simulation/high_throughput_warehouse/orders/timeline"
+    )
+    assert tl_resp.status_code == 200
+
