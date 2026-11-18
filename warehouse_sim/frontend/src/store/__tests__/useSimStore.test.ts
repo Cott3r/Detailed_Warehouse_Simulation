@@ -712,4 +712,71 @@ describe('Zustand Simulation Store (src/store/useSimStore.ts)', () => {
     await useSimStore.getState().selectEntity('LU-001', 'LU');
     expect(getEntitySpy).toHaveBeenLastCalledWith('default_warehouse', 'LU-001', 245.5);
   });
+
+  it('loadProfile and rewindToTime clear stale EntityInspector selection state', async () => {
+    const staleDetail: EntityInspectorDetail = {
+      entity_id: 'LU-STALE-1',
+      entity_type: 'LU',
+      name: 'LU-STALE-1',
+      status: 'IN_TRANSIT',
+      general_info: { barcode: 'LU-STALE-1' },
+      items: null,
+    };
+
+    vi.spyOn(api, 'loadProfile').mockResolvedValue(mockSnapshot);
+    vi.spyOn(api, 'controlSimulation').mockResolvedValue({
+      ...mockSnapshot,
+      sim_time: 25.0,
+      mode: 'LIVE',
+    });
+    vi.spyOn(api, 'getTimeline').mockResolvedValue({
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      min_sim_time: 0,
+      max_sim_time: 100,
+      current_sim_time: 25,
+      max_trays: 200,
+      target_hours_of_supply: 2.0,
+      series: [],
+      markers: [],
+    });
+
+    // 1. Populate stale inspector selection prior to loadProfile
+    useSimStore.setState({
+      activeProfileId: 'old_profile',
+      selectedEntityId: 'LU-STALE-1',
+      selectedEntityType: 'LU',
+      selectedEntityDetail: staleDetail,
+      isLoadingEntityDetail: true,
+    });
+
+    await useSimStore.getState().loadProfile('default_warehouse');
+
+    let state = useSimStore.getState();
+    expect(state.selectedEntityId).toBeNull();
+    expect(state.selectedEntityType).toBeNull();
+    expect(state.selectedEntityDetail).toBeNull();
+    expect(state.isLoadingEntityDetail).toBe(false);
+
+    // 2. Populate stale inspector selection prior to rewindToTime
+    useSimStore.setState({
+      selectedEntityId: 'RS-STALE-2',
+      selectedEntityType: 'STATION',
+      selectedEntityDetail: {
+        ...staleDetail,
+        entity_id: 'RS-STALE-2',
+        entity_type: 'STATION',
+        name: 'RS-STALE-2',
+      },
+      isLoadingEntityDetail: true,
+    });
+
+    await useSimStore.getState().rewindToTime(25.0);
+
+    state = useSimStore.getState();
+    expect(state.selectedEntityId).toBeNull();
+    expect(state.selectedEntityType).toBeNull();
+    expect(state.selectedEntityDetail).toBeNull();
+    expect(state.isLoadingEntityDetail).toBe(false);
+  });
 });

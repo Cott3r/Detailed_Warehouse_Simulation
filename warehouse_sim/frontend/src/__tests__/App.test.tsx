@@ -8,6 +8,7 @@ import type {
   EntityType,
   WarehouseSnapshotPayload,
   ProfileWithStatesDTO,
+  ZoneDetailResponse,
 } from '../types/warehouse';
 
 function renderApp(initialEntries: string[] = ['/']) {
@@ -612,6 +613,316 @@ describe('App Application Shell', () => {
       expect(screen.getByTestId('entity-inspector-slot').className).toContain('w-96');
       expect(screen.getByTestId('entity-inspector')).toBeInTheDocument();
       expect(screen.getByTestId('entity-inspector')).toHaveTextContent('PIO-00999');
+    } finally {
+      cleanup();
+      useSimStore.setState({ selectEntity: originalSelectEntity });
+    }
+  });
+
+  it('clicking overview ZoneCards navigates to /zones/* and back to Overview', async () => {
+    const fetchZoneDetailSpy = vi.fn().mockResolvedValue(undefined);
+    useSimStore.setState({
+      fetchZoneDetail: fetchZoneDetailSpy,
+    });
+
+    renderApp(['/']);
+
+    expect(screen.getByTestId('warehouse-map-canvas')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('zone-card-picking-reserve'));
+
+    expect(screen.getByTestId('zone-detail-picking-reserve')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(fetchZoneDetailSpy).toHaveBeenCalledWith('ZONE_3_SCP_RESERVE', undefined);
+    });
+
+    fireEvent.click(screen.getByRole('link', { name: /← Back to Overview/i }));
+    expect(screen.getByTestId('warehouse-map-canvas')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('zone-card-picking'));
+
+    expect(screen.getByTestId('zone-detail-picking')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(fetchZoneDetailSpy).toHaveBeenCalledWith('ZONE_4_PICKING', undefined);
+    });
+  });
+
+  it.each<{
+    route: string;
+    triggerTestId: string;
+    expectedId: string;
+    expectedType: EntityType;
+    expectedName: string;
+    expectedStatus: string;
+    zoneDetail: ZoneDetailResponse;
+  }>([
+    {
+      route: '/zones/picking-reserve',
+      triggerTestId: 'lu-barcode-lu-tray-301',
+      expectedId: 'lu-tray-301',
+      expectedType: 'LU',
+      expectedName: 'TRAY-301',
+      expectedStatus: 'PICKING_RESERVE',
+      zoneDetail: {
+        profile_id: 'default_warehouse',
+        state_id: 'state-uuid-1',
+        sim_time: 120,
+        sim_time_formatted: '00:02:00',
+        zone_id: 'ZONE_3_SCP_RESERVE',
+        zone_name: 'Picking Reserve',
+        metrics: {
+          current_trays: 1,
+          inbound_reserved_trays: 0,
+          max_trays: 200,
+          utilization_pct: 0.5,
+          hours_of_supply: 2.0,
+          target_hours_of_supply: 2.0,
+          health_level: 'EMERALD',
+          sku_tray_counts: { 'SKU-301': 1 },
+        },
+        sku_breakdown: [],
+        stationary_lus: [
+          {
+            lu_id: 'lu-tray-301',
+            lu_barcode: 'TRAY-301',
+            loading_aid_type: 'TRAY',
+            item_number: 'SKU-301',
+            pkv_code: 'PKV-301',
+            cubature_name: 'SCP-TRAY',
+            quantity_cases: 12,
+            quantity_layers: 1,
+            is_full_pallet: false,
+            is_homogeneous: true,
+            is_robot_compatible: true,
+            current_load_volume_m3: 0.12,
+            max_load_volume_m3: 0.2,
+            enter_sim_time: 10,
+          },
+        ],
+        total_lus_count: 1,
+        stations: [],
+        inbound_queues: [],
+        outbound_queues: [],
+        extra: {},
+      },
+    },
+    {
+      route: '/zones/picking',
+      triggerTestId: 'station-link-PS-ROBOT-01',
+      expectedId: 'st-ps-robot-01',
+      expectedType: 'STATION',
+      expectedName: 'PS-ROBOT-01',
+      expectedStatus: 'BUSY',
+      zoneDetail: {
+        profile_id: 'default_warehouse',
+        state_id: 'state-uuid-1',
+        sim_time: 120,
+        sim_time_formatted: '00:02:00',
+        zone_id: 'ZONE_4_PICKING',
+        zone_name: 'Picking Stations',
+        metrics: {
+          total_stations: 1,
+          busy_stations: 1,
+          idle_stations: 0,
+          robot_stations: 1,
+          worker_stations: 0,
+        },
+        sku_breakdown: [],
+        stationary_lus: [],
+        total_lus_count: 0,
+        stations: [
+          {
+            station_id: 'st-ps-robot-01',
+            station_code: 'PS-ROBOT-01',
+            station_type: 'PICKING',
+            operator_type: 'ROBOT',
+            status: 'PICKING',
+            is_busy: true,
+            active_order_id: 'pio-401',
+            active_order_number: 'PIO-401',
+            order_type: 'PIO',
+            progress_completed: 4,
+            progress_total: 10,
+            progress_pct: 40,
+          },
+        ],
+        inbound_queues: [],
+        outbound_queues: [],
+        extra: {},
+      },
+    },
+    {
+      route: '/zones/shipping-buffer',
+      triggerTestId: 'lu-barcode-lu-out-501',
+      expectedId: 'lu-out-501',
+      expectedType: 'LU',
+      expectedName: 'PLT-OUT-501',
+      expectedStatus: 'SHIPPING_BUFFER',
+      zoneDetail: {
+        profile_id: 'default_warehouse',
+        state_id: 'state-uuid-1',
+        sim_time: 120,
+        sim_time_formatted: '00:02:00',
+        zone_id: 'ZONE_5_SHIPPING_BUFFER',
+        zone_name: 'Shipping Buffer',
+        metrics: {
+          completed_pallets_count: 1,
+          total_cases_shipped: 36,
+          on_time_pct: 100.0,
+          on_time_count: 1,
+          late_count: 0,
+          completed_orders_count: 1,
+        },
+        sku_breakdown: [],
+        stationary_lus: [
+          {
+            lu_id: 'lu-out-501',
+            lu_barcode: 'PLT-OUT-501',
+            loading_aid_type: 'PALLET',
+            item_number: 'SKU-501',
+            pkv_code: 'PKV-501',
+            cubature_name: 'EURO-1200x800',
+            quantity_cases: 36,
+            quantity_layers: 3,
+            is_full_pallet: false,
+            is_homogeneous: false,
+            is_robot_compatible: true,
+            current_load_volume_m3: 1.1,
+            max_load_volume_m3: 1.5,
+            allocated_order_number: 'PIO-501',
+            enter_sim_time: 80,
+          },
+        ],
+        total_lus_count: 1,
+        stations: [],
+        inbound_queues: [],
+        outbound_queues: [],
+        extra: {},
+      },
+    },
+  ])(
+    'inspecting $expectedName inside $route triggers selectEntity and opens EntityInspector',
+    async ({
+      route,
+      triggerTestId,
+      expectedId,
+      expectedType,
+      expectedName,
+      expectedStatus,
+      zoneDetail,
+    }) => {
+      const originalSelectEntity = useSimStore.getState().selectEntity;
+      const selectEntitySpy = vi.fn(async (entityId: string, entityType: EntityType) => {
+        useSimStore.setState({
+          selectedEntityId: entityId,
+          selectedEntityType: entityType,
+          selectedEntityDetail: {
+            entity_id: entityId,
+            entity_type: entityType,
+            name: expectedName,
+            status: expectedStatus,
+            general_info: {},
+          },
+        });
+      });
+
+      try {
+        useSimStore.setState({
+          selectEntity: selectEntitySpy,
+          zoneDetail,
+        });
+
+        renderApp([route]);
+
+        expect(screen.getByTestId('entity-inspector-slot').className).toContain('w-0');
+        fireEvent.click(screen.getByTestId(triggerTestId));
+
+        await waitFor(() => {
+          expect(selectEntitySpy).toHaveBeenCalledWith(expectedId, expectedType);
+        });
+
+        expect(screen.getByTestId('entity-inspector-slot').className).toContain('w-96');
+        expect(screen.getByTestId('entity-inspector')).toBeInTheDocument();
+        expect(screen.getByTestId('entity-inspector')).toHaveTextContent(expectedName);
+      } finally {
+        cleanup();
+        useSimStore.setState({ selectEntity: originalSelectEntity });
+      }
+    }
+  );
+
+  it('clicking an in-transit LU token on TransitCorridor in Overview opens EntityInspector', async () => {
+    const originalSelectEntity = useSimStore.getState().selectEntity;
+    const selectEntitySpy = vi.fn(async (entityId: string, entityType: EntityType) => {
+      useSimStore.setState({
+        selectedEntityId: entityId,
+        selectedEntityType: entityType,
+        selectedEntityDetail: {
+          entity_id: entityId,
+          entity_type: entityType,
+          name: 'TRAY-TRANSIT-B1',
+          status: 'IN_TRANSIT',
+          general_info: {
+            barcode: 'TRAY-TRANSIT-B1',
+            item_number: 'SKU-202',
+          },
+        },
+      });
+    });
+
+    const snapshotWithTransit: WarehouseSnapshotPayload = {
+      ...mockSnapshot,
+      corridors: {
+        ...mockSnapshot.corridors,
+        CORRIDOR_B: {
+          ...mockSnapshot.corridors.CORRIDOR_B,
+          lane_count: 3,
+          active_transit_count: 1,
+          in_transit_lus: [
+            {
+              lu_id: 'lu-transit-b1',
+              lu_barcode: 'TRAY-TRANSIT-B1',
+              tpo_id: 'tpo-b1',
+              tpo_number: 'TPO-B1',
+              related_order_number: 'RPO-201',
+              loading_aid_type: 'TRAY',
+              is_full_pallet: false,
+              is_homogeneous: true,
+              item_number: 'SKU-202',
+              pkv_code: 'PKV-202',
+              quantity_cases: 8,
+              quantity_layers: 1,
+              corridor_id: 'CORRIDOR_B',
+              source_zone: 'ZONE_2_REPACKING',
+              target_zone: 'ZONE_3_SCP_RESERVE',
+              start_sim_time: 100.0,
+              end_sim_time: 140.0,
+              progress: 0.5,
+              lane_index: 0,
+            },
+          ],
+        },
+      },
+    };
+
+    try {
+      useSimStore.setState({
+        snapshot: snapshotWithTransit,
+        selectEntity: selectEntitySpy,
+      });
+
+      renderApp(['/']);
+
+      expect(screen.getByTestId('entity-inspector-slot').className).toContain('w-0');
+      fireEvent.click(screen.getByTestId('tray-token-lu-transit-b1'));
+
+      await waitFor(() => {
+        expect(selectEntitySpy).toHaveBeenCalledWith('lu-transit-b1', 'LU');
+      });
+
+      expect(screen.getByTestId('entity-inspector-slot').className).toContain('w-96');
+      expect(screen.getByTestId('entity-inspector')).toBeInTheDocument();
+      expect(screen.getByTestId('entity-inspector')).toHaveTextContent('TRAY-TRANSIT-B1');
     } finally {
       cleanup();
       useSimStore.setState({ selectEntity: originalSelectEntity });
