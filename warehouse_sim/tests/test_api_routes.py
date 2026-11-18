@@ -561,3 +561,119 @@ def test_get_zone_detail_active_repacking_and_picking_stations(client: TestClien
     assert z4_replay.json()["sim_time"] == picking_active_time
 
 
+def test_high_throughput_profile_zones_and_order_timeline(client: TestClient) -> None:
+    """Verifies high_throughput_warehouse corridor lanes, all 5 zones, and order timeline parity."""
+    load_resp = client.post(
+        "/api/profiles/load", json={"profile_name": "high_throughput_warehouse"}
+    )
+    assert load_resp.status_code == 200
+    load_data = load_resp.json()
+    assert load_data["profile_name"] == "high_throughput_warehouse"
+    assert load_data["corridors"]["CORRIDOR_B"]["lane_count"] == 11
+    assert load_data["corridors"]["CORRIDOR_C"]["lane_count"] == 10
+
+    gen_resp = client.post(
+        "/api/simulation/high_throughput_warehouse/orders/generate",
+        json={"count": 4},
+    )
+    assert gen_resp.status_code == 200
+    assert gen_resp.json()["generated_count"] == 4
+
+    step_resp = client.post(
+        "/api/simulation/high_throughput_warehouse/control",
+        json={"action": "step", "step_seconds": 10.0},
+    )
+    assert step_resp.status_code == 200
+    assert step_resp.json()["sim_time"] >= 10.0
+
+    # Zone 1: High Bay (18 distinct SKUs)
+    z1_resp = client.get(
+        "/api/simulation/high_throughput_warehouse/zones/ZONE_1_HIGH_BAY"
+    )
+    assert z1_resp.status_code == 200
+    z1 = z1_resp.json()
+    assert z1["zone_id"] == "ZONE_1_HIGH_BAY"
+    assert len(z1["sku_breakdown"]) == 18
+    assert len({item["item_number"] for item in z1["sku_breakdown"]}) == 18
+    assert z1["total_lus_count"] == len(z1["stationary_lus"])
+
+    # Zone 2: Repacking (11 stations: 8 ROBOT + 3 WORKER)
+    z2_resp = client.get(
+        "/api/simulation/high_throughput_warehouse/zones/ZONE_2_REPACKING"
+    )
+    assert z2_resp.status_code == 200
+    z2 = z2_resp.json()
+    assert z2["zone_id"] == "ZONE_2_REPACKING"
+    assert len(z2["stations"]) == 11
+    assert len([s for s in z2["stations"] if s["operator_type"] == "ROBOT"]) == 8
+    assert len([s for s in z2["stations"] if s["operator_type"] == "WORKER"]) == 3
+    assert z2["metrics"]["total_stations"] == 11
+    assert z2["metrics"]["robot_stations"] == 8
+    assert z2["metrics"]["worker_stations"] == 3
+
+    # Zone 3: SCP Reserve (hours_of_supply & health_level populated)
+    z3_resp = client.get(
+        "/api/simulation/high_throughput_warehouse/zones/ZONE_3_SCP_RESERVE"
+    )
+    assert z3_resp.status_code == 200
+    z3 = z3_resp.json()
+    assert z3["zone_id"] == "ZONE_3_SCP_RESERVE"
+    assert isinstance(z3["metrics"]["hours_of_supply"], (int, float))
+    assert z3["metrics"]["health_level"] in ("EMERALD", "AMBER", "CRIMSON")
+    assert z3["total_lus_count"] == len(z3["stationary_lus"])
+
+    # Zone 4: Picking (10 ROBOT stations)
+    z4_resp = client.get(
+        "/api/simulation/high_throughput_warehouse/zones/ZONE_4_PICKING"
+    )
+    assert z4_resp.status_code == 200
+    z4 = z4_resp.json()
+    assert z4["zone_id"] == "ZONE_4_PICKING"
+    assert len(z4["stations"]) == 10
+    assert all(
+        s["operator_type"] == "ROBOT" and s["station_type"] == "PICKING"
+        for s in z4["stations"]
+    )
+    assert z4["metrics"]["total_stations"] == 10
+
+    # Zone 5: Shipping Buffer (valid schema fields)
+    z5_resp = client.get(
+        "/api/simulation/high_throughput_warehouse/zones/ZONE_5_SHIPPING_BUFFER"
+    )
+    assert z5_resp.status_code == 200
+    z5 = z5_resp.json()
+    assert z5["zone_id"] == "ZONE_5_SHIPPING_BUFFER"
+    assert z5["zone_name"] == "Shipping Buffer"
+    assert z5["total_lus_count"] == len(z5["stationary_lus"])
+    assert "completed_pallets_count" in z5["metrics"]
+    assert "total_cases_shipped" in z5["metrics"]
+    assert "on_time_pct" in z5["metrics"]
+    assert "completed_orders_count" in z5["metrics"]
+    assert len(z5["inbound_queues"]) == 1
+
+    # Order timeline parity
+    tl_resp = client.get(
+        "/api/simulation/high_throughput_warehouse/orders/timeline"
+    )
+    assert tl_resp.status_code == 200
+    tl = tl_resp.json()
+    assert tl["profile_id"] == "high_throughput_warehouse"
+    assert tl["total_orders"] >= 4
+    assert tl["filtered_orders_count"] == tl["total_orders"]
+    for stage_key in ("PLANNED", "REPACKING", "PICKING", "SHIPPING", "SHIPPED", "BLOCKED"):
+        assert stage_key in tl["counts_by_stage"]
+        assert tl["counts_by_stage"][stage_key] >= 0
+    assert sum(tl["counts_by_stage"].values()) == tl["total_orders"]
+    assert len(tl["orders"]) == tl["total_orders"]
+    for order in tl["orders"]:
+        assert order["pio_number"].startswith("PIO-")
+        assert len(order["stages"]) >= 1
+        for st in order["stages"]:
+            assert st["stage"] in ("PLANNED", "REPACKING", "PICKING", "SHIPPING", "SHIPPED", "BLOCKED")
+            assert st["status"] in ("PENDING", "ACTIVE", "COMPLETED", "BLOCKED")
+            if st["start_sim_time"] is not None and st["end_sim_time"] is not None:
+                assert st["end_sim_time"] >= st["start_sim_time"]
+                assert st["duration_s"] is not None and st["duration_s"] >= 0.0
+
+
+
