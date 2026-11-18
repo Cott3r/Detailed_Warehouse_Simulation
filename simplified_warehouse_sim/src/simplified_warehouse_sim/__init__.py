@@ -7,6 +7,16 @@ from simplified_warehouse_sim.preprocessing import (
     enrich_outbound_payload,
     precompute_item_demand_and_net_stock,
 )
+from simplified_warehouse_sim.schedule_verifier import (
+    CONSTRAINT_FLOAT_TOL,
+    DEFAULT_OBJECTIVE_TOL,
+    ObjectiveBreakdown,
+    OutboundErrorCode,
+    OutboundVerificationResult,
+    OutboundVerificationViolation,
+    evaluate_objective_j,
+    verify_outbound_schedule,
+)
 from simplified_warehouse_sim.schemas import (
     HorizonConfig,
     InboundItemData,
@@ -19,6 +29,16 @@ from simplified_warehouse_sim.schemas import (
     SolverPolicyConfig,
     StationSchedule,
     WarehouseConfig,
+)
+from simplified_warehouse_sim.simulator import (
+    CumulativeSimulationKPIs,
+    DiscreteWarehouseSimulator,
+    ExecutedBucketRecord,
+    ExecutedItemBucketState,
+    RollingStepResult,
+    ScheduleVerificationError,
+    SimulatorState,
+    SingleShotResult,
 )
 from simplified_warehouse_sim.validation import (
     PartialPalletFixingRule,
@@ -53,4 +73,22 @@ __all__ = [
     "PreFlightValidationResult",
     "validate_inbound_preflight",
     "enrich_and_validate_inbound",
+    # Outbound Schedule Verification & Objective J (Section 3 & ADR-V4-07/08)
+    "CONSTRAINT_FLOAT_TOL",
+    "DEFAULT_OBJECTIVE_TOL",
+    "OutboundErrorCode",
+    "OutboundVerificationViolation",
+    "ObjectiveBreakdown",
+    "OutboundVerificationResult",
+    "evaluate_objective_j",
+    "verify_outbound_schedule",
+    # Discrete Time-Bucket Simulation Engine (ADR-V4-09)
+    "ScheduleVerificationError",
+    "ExecutedItemBucketState",
+    "ExecutedBucketRecord",
+    "CumulativeSimulationKPIs",
+    "SimulatorState",
+    "SingleShotResult",
+    "RollingStepResult",
+    "DiscreteWarehouseSimulator",
 ]

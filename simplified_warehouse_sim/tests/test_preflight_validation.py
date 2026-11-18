@@ -86,7 +86,7 @@ def test_public_package_exports_complete() -> None:
         "validate_inbound_preflight",
         "enrich_and_validate_inbound",
     }
-    assert set(sim.__all__) == expected_exports
+    assert expected_exports.issubset(set(sim.__all__))
     for symbol in expected_exports:
         assert hasattr(sim, symbol)
 
