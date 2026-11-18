@@ -115,6 +115,12 @@ export const EntityInspector: React.FC = () => {
   const cubature = selectedEntityDetail?.cubature;
   const lineage = selectedEntityDetail?.order_lineage;
   const items = selectedEntityDetail?.items;
+  const corridorLaneIndex =
+    generalInfo.lane_index !== undefined
+      ? generalInfo.lane_index
+      : entityType === 'TPO'
+        ? selectedEntityDetail?.raw_data?.lane_index
+        : undefined;
 
   // Cubature utilization calculation
   const maxLoadVol =
@@ -421,6 +427,19 @@ export const EntityInspector: React.FC = () => {
                   </span>
                   <span className="font-mono text-slate-200">
                     {String(generalInfo.cases_to_yield)}
+                  </span>
+                </div>
+              )}
+              {corridorLaneIndex != null && !Number.isNaN(Number(corridorLaneIndex)) && (
+                <div>
+                  <span className="text-slate-400 block text-[10px] uppercase tracking-wider">
+                    Corridor Lane
+                  </span>
+                  <span
+                    data-testid="inspector-lane-index"
+                    className="font-mono text-slate-200"
+                  >
+                    {`Lane ${Number(corridorLaneIndex) + 1}`}
                   </span>
                 </div>
               )}
@@ -762,7 +781,13 @@ export const EntityInspector: React.FC = () => {
               </div>
 
               {/* Active / Parent Order Link */}
-              {Boolean(lineage && (lineage.order_id || lineage.order_number)) && (
+              {Boolean(
+                lineage &&
+                  (lineage.order_id ||
+                    lineage.order_number ||
+                    lineage.rpo_number ||
+                    lineage.pio_number)
+              ) && (
                 <div className="p-2 rounded bg-slate-900/80 border border-slate-800 flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 overflow-hidden">
                     {Boolean(lineage?.order_type) && (
@@ -775,14 +800,24 @@ export const EntityInspector: React.FC = () => {
                       </span>
                     )}
                     <span className="font-mono font-medium text-slate-200 truncate">
-                      {String(lineage?.order_number || lineage?.order_id)}
+                      {String(
+                        lineage?.order_number ||
+                          lineage?.rpo_number ||
+                          lineage?.pio_number ||
+                          lineage?.order_id
+                      )}
                     </span>
                   </div>
                   <button
                     data-testid="btn-inspect-lineage-order"
                     onClick={() =>
                       selectEntity(
-                        String(lineage?.order_id || lineage?.order_number),
+                        String(
+                          lineage?.order_id ||
+                            lineage?.order_number ||
+                            lineage?.rpo_number ||
+                            lineage?.pio_number
+                        ),
                         (lineage?.order_type as EntityType) || 'PIO'
                       )
                     }
