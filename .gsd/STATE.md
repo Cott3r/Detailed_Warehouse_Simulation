@@ -1,19 +1,19 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-18 13:34
-> **Milestone**: `v3.0` (Complete — Archived)
+> **Last Updated**: 2026-11-18 18:25
+> **Milestone**: `v4.0` — Simplified Warehouse Simulator (`./simplified_warehouse_sim`)
 
 ## Current Position
-- **Milestone**: `v3.0` — Parallel Corridor Lanes, Simplified Zone Overview, Zone Detail Routes & Order Timeline
-- **Phase**: All phases (`1`–`5`) complete and verified (`66/66` must-haves)
-- **Status**: Milestone `v3.0` complete (`v3.0` tagged; ready for next milestone)
+- **Milestone**: `v4.0` — Simplified Discrete-Bucket Warehouse Simulator (`./simplified_warehouse_sim`)
+- **Phase**: Not started (Milestone `v4.0` initialized; Phase 1 ready to plan)
+- **Status**: `SPEC.md` finalized, `REQUIREMENTS.md` (`REQ-V4-01`..`REQ-V4-09`) and `ROADMAP.md` (4 phases) initialized
 
 ## Last Session Summary
-- Completed and verified **Milestone `v3.0`** across Phases 1–5 (`66/66` must-haves verified; `257` backend `pytest` tests + `196` frontend `vitest` tests + live `uvicorn` + `vite preview` smoke test).
-- Generated `.gsd/milestones/v3.0-SUMMARY.md`, archived phases 1–5 and logs into `.gsd/milestones/v3.0/`, and refreshed `.gsd/ARCHITECTURE.md`, `.gsd/STACK.md`, `.gsd/REQUIREMENTS.md`, `.gsd/ROADMAP.md`, `.gsd/DECISIONS.md`, and `.gsd/JOURNAL.md`.
+- Completed **Milestone `v3.0`** across Phases 1–5 (`66/66` must-haves verified) for `warehouse_sim/`.
+- Initialized **Milestone `v4.0`** via `/new-project` to build `./simplified_warehouse_sim` satisfying all interface, validation, and operational requirements in `warehouse_solver_interface_requirements.md`.
 
 ## In-Progress Work
-- None
+- None (awaiting `/plan 1`)
 
 ## Blockers
 - None
@@ -21,9 +21,10 @@
 ## Context Dump
 
 ### Files of Interest
-- `.gsd/milestones/v3.0-SUMMARY.md`: Milestone `v3.0` deliverables, metrics, and lessons learned.
-- `.gsd/milestones/v3.0/5/VERIFICATION.md`: Final Phase 5 & end-to-end verification report (`12/12` must-haves).
-- `.gsd/ARCHITECTURE.md` & `.gsd/STACK.md`: Refreshed system architecture and dependency inventory.
+- `warehouse_solver_interface_requirements.md`: Canonical Inbound/Outbound JSON schemas, pre-computation formulas, pre-flight checks, and solver interface contract.
+- `.gsd/SPEC.md`: Finalized specification including Milestone `v4.0` goals, non-goals, constraints, and success criteria.
+- `.gsd/REQUIREMENTS.md`: Requirement traceability matrix (`REQ-V4-01`–`REQ-V4-09`).
+- `.gsd/ROADMAP.md`: 4-phase roadmap for `./simplified_warehouse_sim`.
 
 ## Next Steps
-1. Run `/new-milestone` to define the next milestone, or `/audit-milestone v3.0` to review Milestone `v3.0`.
+1. Run `/discuss-phase 1` (optional) or `/plan 1` to create Phase 1 execution plans for `./simplified_warehouse_sim`.
