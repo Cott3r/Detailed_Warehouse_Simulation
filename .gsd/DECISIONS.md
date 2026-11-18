@@ -34,3 +34,22 @@
 
 ### Constraints
 - All `simplified_warehouse_sim` dependencies, CLI runs, and `pytest` runs execute inside `./simplified_warehouse_sim/.venv`, completely isolated from `warehouse_sim/.venv`.
+
+---
+
+## Phase 2 Decisions (Milestone v4.0)
+
+**Date:** 2026-11-18
+
+### Scope
+- Phase 2 covers full Section 3 outbound schedule verification, objective $J$ evaluation, and discrete time-bucket state evolution (single-shot and rolling-horizon).
+
+### Approach
+- **ADR-V4-07 (Objective Function $J$ Formula & Comparison Policy):** Compute the unnormalized weighted objective:
+  $$J = w_1 \sum_{t=1}^{T_{max}} (\alpha_1 \theta_t^{(1)} + \alpha_2 \theta_t^{(2)}) + w_2 \sum_{t=1}^{T_{max}} \sum_{i \in \mathcal{I}} \Delta_{i,t} + w_3 \sum_{t=1}^{T_{max}} Z_t + w_4 \sum_{t=1}^{T_{max}} \sum_{i \in \mathcal{I}} P_{i,t}^{part}$$
+  along with its 4 component terms. By default, record an informational comparison (`computed_objective_j`, `reported_objective_j`, `objective_diff`) against `run_metadata.objective_value_j` without failing verification (so illustrative fixtures like Section 5.2 pass physical verification), while supporting an opt-in strict check (`enforce_objective_match=True`, `objective_tolerance=1e-4`).
+- **ADR-V4-08 (Station Capacity & Inter-Bucket Work-Splitting Constraints):** Enforce per-bucket station capacity $\sum_{i \in \mathcal{I}} L_i \cdot W_{i,t} \le T_{bucket} \cdot Z_t$ ($\forall t \in \mathcal{T}$) and inter-bucket work-splitting coupling $\sum_{\tau=1}^t N_{i,\tau} \le CW_{i,t} < \sum_{\tau=1}^t N_{i,\tau} + 1$ ($\forall i \in \mathcal{I}, \forall t \in \mathcal{T}$, i.e., fractional WIP $\in [0, 1)$ layers) with horizon-end closure $CW_{i,T_{max}} = \sum_{\tau=1}^{T_{max}} N_{i,\tau}$ (within floating-point tolerance `1e-6`).
+- **ADR-V4-09 (Rolling-Horizon State Carry-Over Rules):** After executing $M \le T_{max}$ buckets ($t = 1 \dots M$), construct the next $t=0$ Inbound Snapshot with $I_{i,0}^{new} = \text{round}(I_{i,M}) \ge 0$, and roll any unpaid backlog $\Delta_{i,M} > 0$ into bucket 1 of the new horizon ($O_{i,1}^{new} = O_{i,M+1}^{global} + \text{round}(\Delta_{i,M})$), preserving net stock balance $NS$ while satisfying $I_{i,0} \in \mathbb{Z}_{\ge 0}$.
+
+### Constraints
+- Keep outbound verification tolerances deterministic (default `1e-6` for floating-point equalities/bounds) and preserve `I_{i,0} \in \mathbb{Z}_{\ge 0}` and `O_{i,t} \in \mathbb{Z}_{\ge 0}` invariants across rolling steps.
