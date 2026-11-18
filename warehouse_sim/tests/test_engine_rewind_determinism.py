@@ -7,10 +7,16 @@ from warehouse_sim.src.config_schema import WarehouseConfig, load_warehouse_conf
 from warehouse_sim.src.database import DatabaseManager
 from warehouse_sim.src.models import (
     CheckpointType,
+    CorridorId,
     InvalidRewindTargetError,
     LoadingAidType,
+    LoadingUnit,
+    LoadingUnitItem,
+    LUStateType,
     OrderStatus,
     PackagingVersion,
+    PickingOrder,
+    PickingOrderLine,
     RepackingOrder,
     SimulationRunStatus,
     StationType,
@@ -20,6 +26,7 @@ from warehouse_sim.src.models import (
 from warehouse_sim.src.simulation.bootstrap import initialize_state_from_config
 from warehouse_sim.src.simulation.clock import EventType, SimEvent
 from warehouse_sim.src.simulation.engine import SCPEngine
+from warehouse_sim.src.simulation.recorder import MovementRecorder
 
 
 @pytest.fixture
@@ -582,3 +589,452 @@ def test_corridor_queuing_checkpoint_and_rewind():
     with db.unit_of_work() as uow:
         digest_75_replayed = uow.states.compute_state_digest(state_id)
         assert digest_75_replayed == digest_75_initial
+
+
+def _seed_corridor_c_picking_batch(
+    uow,
+    state,
+    tray_count: int,
+) -> tuple[UUID, list[UUID], str]:
+    """Seed an IN_PROGRESS PickingOrder and trays in PICKING_RESERVE for Corridor C tests."""
+    state_id = state.id
+    items = uow.inventory.get_items(state_id)
+    target_item = items[0]
+    target_pkv = uow.inventory.get_packaging_versions(state_id, target_item.id)[0]
+    picking_station = uow.stations.get_stations(state_id, StationType.PICKING)[0]
+
+    loading_aids = uow.inventory.get_loading_aids(state_id)
+    tray_aid = next(la for la in loading_aids if la.aid_type == LoadingAidType.TRAY)
+    cubatures = uow.inventory.get_cubatures(state_id)
+    tray_cub = next(c for c in cubatures if c.loading_aid_id == tray_aid.id)
+    pallet_cub = next(c for c in cubatures if c.loading_aid_id != tray_aid.id)
+
+    pio_id, pio_seq = uow.states.generate_deterministic_id(state, "PIO")
+    pio = PickingOrder(
+        id=pio_id,
+        state_id=state_id,
+        pio_number=f"PIO-{pio_seq:06d}",
+        status=OrderStatus.IN_PROGRESS,
+        priority=20,
+        target_station_id=picking_station.id,
+        target_cubature_id=pallet_cub.id,
+        planned_start_time=0.0,
+        actual_start_time=0.0,
+        planned_finish_time=120.0,
+        latest_finish_time=240.0,
+        total_cases_required=tray_count,
+        total_cases_picked=0,
+    )
+    uow.orders.save_picking_order(pio)
+
+    pol_id, _ = uow.states.generate_deterministic_id(state, "POL")
+    uow.orders.save_picking_order_line(
+        PickingOrderLine(
+            id=pol_id,
+            state_id=state_id,
+            pio_id=pio.id,
+            item_id=target_item.id,
+            pkv_id=target_pkv.id,
+            cases_required=tray_count,
+            cases_picked=0,
+        )
+    )
+
+    recorder = MovementRecorder()
+    tray_ids: list[UUID] = []
+    for _ in range(tray_count):
+        tid, tseq = uow.states.generate_deterministic_id(state, "TRY")
+        tray = LoadingUnit(
+            id=tid,
+            state_id=state_id,
+            lu_barcode=f"TRY-C-{tseq:06d}",
+            loading_aid_id=tray_aid.id,
+            cubature_id=tray_cub.id,
+            current_area_type=StorageAreaType.PICKING_RESERVE,
+        )
+        uow.inventory.save_loading_unit(tray)
+        tray_ids.append(tray.id)
+
+        lui_id, _ = uow.states.generate_deterministic_id(state, "LUI")
+        uow.inventory.save_loading_unit_item(
+            LoadingUnitItem(
+                id=lui_id,
+                state_id=state_id,
+                lu_id=tray.id,
+                item_id=target_item.id,
+                pkv_id=target_pkv.id,
+                case_quantity=1,
+                layer_quantity=0.25,
+            )
+        )
+        recorder.record_lu_storage_enter(uow, tray, StorageAreaType.PICKING_RESERVE, 0.0)
+
+    pr = uow.inventory.get_storage_area_by_type(state_id, StorageAreaType.PICKING_RESERVE)
+    if pr:
+        pr.current_units_count += tray_count
+        uow.inventory.save_storage_area(pr)
+
+    return pio.id, tray_ids, picking_station.station_code
+
+
+def _dispatch_corridor_c_tpos(
+    engine: SCPEngine,
+    db: DatabaseManager,
+    state_id: UUID,
+    pio_id: UUID,
+    tray_ids: list[UUID],
+    station_code: str,
+    transit_duration_s: float,
+    dispatch_time: float,
+) -> list[UUID]:
+    """Create and dispatch/queue Corridor C TransportOrders at dispatch_time."""
+    tpo_ids: list[UUID] = []
+    with db.unit_of_work() as uow:
+        state = uow.states.get_by_id(state_id)
+        for idx, tid in enumerate(tray_ids):
+            tray = uow.session.get(LoadingUnit, tid)
+            tpo_id, t_seq = uow.states.generate_deterministic_id(state, "TPO")
+            tpo = TransportOrder(
+                id=tpo_id,
+                state_id=state_id,
+                tpo_number=f"TPO-C-{t_seq:06d}",
+                status=OrderStatus.PLANNED,
+                priority=20 + idx,
+                lu_id=tid,
+                related_pio_id=pio_id,
+                source_zone=StorageAreaType.PICKING_RESERVE.value,
+                target_zone=station_code,
+                transit_duration_s=transit_duration_s,
+                release_time=dispatch_time + idx * 0.1,
+                start_time=None,
+                arrival_time=None,
+            )
+            uow.orders.save_transport_order(tpo)
+            dispatched = engine._dispatch_or_queue_corridor_tpo(
+                uow, state, tpo, tray, CorridorId.CORRIDOR_C, dispatch_time
+            )
+            if dispatched:
+                pr = uow.inventory.get_storage_area_by_type(
+                    state_id, StorageAreaType.PICKING_RESERVE
+                )
+                if pr:
+                    pr.current_units_count = max(0, pr.current_units_count - 1)
+                    uow.inventory.save_storage_area(pr)
+            tpo_ids.append(tpo.id)
+    return tpo_ids
+
+
+def test_corridor_c_queuing_checkpoint_and_rewind():
+    """Verify Corridor C queuing checkpoint/rewind restores digests, lane assignments, FIFO queue, and pruned MovementLogs."""
+    config = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    config.transport.corridor_c_paths = 2
+    config.transport.picking_reserve_to_picking_s = 12.0
+    assert config.corridor_c_paths == 2
+
+    db = DatabaseManager("sqlite:///:memory:")
+    db.create_db_and_tables()
+
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="test_ckpt_rewind_corridor_c",
+            config=config,
+            master_seed=42,
+        )
+        state_id = state.id
+        pio_id, tray_ids, picking_station_code = _seed_corridor_c_picking_batch(
+            uow, state, tray_count=6
+        )
+
+    engine = SCPEngine(state_id=state_id, config=config, db=db, auto_generate_pios=False)
+    engine.events.clear()
+
+    engine.run_slice(10.0)
+    assert round(engine.clock.sim_time, 6) == 10.0
+
+    _dispatch_corridor_c_tpos(
+        engine=engine,
+        db=db,
+        state_id=state_id,
+        pio_id=pio_id,
+        tray_ids=tray_ids,
+        station_code=picking_station_code,
+        transit_duration_s=12.0,
+        dispatch_time=10.0,
+    )
+
+    engine.run_slice(15.0)
+    assert round(engine.clock.sim_time, 6) == 15.0
+
+    recorder = MovementRecorder()
+    with db.unit_of_work() as uow:
+        digest_15 = uow.states.compute_state_digest(state_id)
+        c_tpos_15 = sorted(
+            [
+                t
+                for t in uow.orders.get_transport_orders(state_id)
+                if t.related_pio_id == pio_id
+                and t.source_zone == StorageAreaType.PICKING_RESERVE.value
+            ],
+            key=lambda t: (t.release_time or 0.0, t.priority, t.tpo_number),
+        )
+        assert len(c_tpos_15) == 6
+        in_prog_15 = [t for t in c_tpos_15 if t.status == OrderStatus.IN_PROGRESS]
+        waiting_15 = [t for t in c_tpos_15 if t.status == OrderStatus.WAITING_FOR_TRANSPORT]
+        assert len(in_prog_15) == 2
+        assert {t.lane_index for t in in_prog_15} == {0, 1}
+        assert len(waiting_15) == 4
+        assert all(t.lane_index is None for t in waiting_15)
+        expected_tpo_state_15 = {t.tpo_number: (t.status, t.lane_index) for t in c_tpos_15}
+        expected_fifo_15 = [t.tpo_number for t in waiting_15]
+
+        snap_15 = recorder.reconstruct_snapshot_at(uow, state_id, 15.0, mode="LIVE")
+        corr_c_15 = snap_15.corridors[CorridorId.CORRIDOR_C]
+        assert corr_c_15.lane_count == 2
+        assert corr_c_15.queued_count == 4
+        assert len(corr_c_15.queued_lus) == 4
+        assert [q.tpo_number for q in corr_c_15.queued_lus] == expected_fifo_15
+        assert {lu.lane_index for lu in corr_c_15.in_transit_lus} == {0, 1}
+
+    ckpt = engine.create_checkpoint("ckpt_corridor_c_t15", CheckpointType.MANUAL)
+
+    engine.run_slice(75.0)
+    assert round(engine.clock.sim_time, 6) == 75.0
+
+    with db.unit_of_work() as uow:
+        digest_75_initial = uow.states.compute_state_digest(state_id)
+        c_tpos_75 = [
+            t
+            for t in uow.orders.get_transport_orders(state_id)
+            if t.related_pio_id == pio_id
+            and t.source_zone == StorageAreaType.PICKING_RESERVE.value
+        ]
+        assert len(c_tpos_75) == 6
+        assert all(t.status == OrderStatus.COMPLETED for t in c_tpos_75)
+
+    engine.revert_to_checkpoint(ckpt.id)
+    assert round(engine.clock.sim_time, 6) == 15.0
+
+    with db.unit_of_work() as uow:
+        assert uow.states.compute_state_digest(state_id) == digest_15
+        c_tpos_restored = sorted(
+            [
+                t
+                for t in uow.orders.get_transport_orders(state_id)
+                if t.related_pio_id == pio_id
+                and t.source_zone == StorageAreaType.PICKING_RESERVE.value
+            ],
+            key=lambda t: (t.release_time or 0.0, t.priority, t.tpo_number),
+        )
+        assert {
+            t.tpo_number: (t.status, t.lane_index) for t in c_tpos_restored
+        } == expected_tpo_state_15
+        restored_fifo = [
+            t.tpo_number
+            for t in c_tpos_restored
+            if t.status == OrderStatus.WAITING_FOR_TRANSPORT
+        ]
+        assert restored_fifo == expected_fifo_15
+
+        logs_after_rewind = uow.replay.get_movement_logs(state_id)
+        assert all(ml.enter_sim_time <= 15.0 for ml in logs_after_rewind)
+        tray_id_set = set(tray_ids)
+        open_tray_logs = [
+            ml
+            for ml in logs_after_rewind
+            if ml.lu_id in tray_id_set
+            and (
+                ml.state_type == LUStateType.IN_TRANSIT
+                or (ml.state_type == LUStateType.IN_STORAGE and ml.exit_sim_time is None)
+            )
+        ]
+        assert len(open_tray_logs) == 6
+        assert all(ml.exit_sim_time is None for ml in open_tray_logs)
+
+        snap_restored = recorder.reconstruct_snapshot_at(uow, state_id, 15.0, mode="LIVE")
+        corr_c_restored = snap_restored.corridors[CorridorId.CORRIDOR_C]
+        assert corr_c_restored.lane_count == 2
+        assert corr_c_restored.queued_count == 4
+        assert len(corr_c_restored.queued_lus) == 4
+        assert [q.tpo_number for q in corr_c_restored.queued_lus] == expected_fifo_15
+        assert {lu.lane_index for lu in corr_c_restored.in_transit_lus} == {0, 1}
+
+    engine.run_slice(75.0)
+    assert round(engine.clock.sim_time, 6) == 75.0
+
+    with db.unit_of_work() as uow:
+        assert uow.states.compute_state_digest(state_id) == digest_75_initial
+
+
+def test_corridor_b_and_c_concurrent_queuing_rewind():
+    """Verify concurrent Corridor B and C queuing rewind via rewind_to_time preserves exact state and forward digests."""
+    config = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    config.stations.repacking_robot.count = 1
+    config.stations.repacking_worker.count = 1
+    config.stations.picking_robot.count = 2
+    config.transport.corridor_c_paths = 2
+    config.transport.repacking_to_picking_reserve_s = 15.0
+    config.transport.picking_reserve_to_picking_s = 15.0
+    assert config.corridor_b_paths == 2
+    assert config.corridor_c_paths == 2
+
+    db = DatabaseManager("sqlite:///:memory:")
+    db.create_db_and_tables()
+
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="test_ckpt_rewind_concurrent_bc",
+            config=config,
+            master_seed=42,
+        )
+        state_id = state.id
+
+        # Seed active Corridor B repacking order yielding 4 trays
+        hb_pallets = uow.inventory.get_loading_units(state_id, StorageAreaType.HIGH_BAY_RESERVE)
+        source_pallet = hb_pallets[0]
+        pallet_item = uow.inventory.get_loading_unit_items(source_pallet.id)[0]
+        pkv = uow.session.get(PackagingVersion, pallet_item.pkv_id)
+        pkv.cases_per_layer = 4
+        pkv.cases_per_pallet = 16
+        pkv.layers_per_pallet = 4
+        uow.inventory.save_packaging_version(pkv)
+        pallet_item.case_quantity = 16
+        pallet_item.layer_quantity = 4.0
+        uow.inventory.save_loading_unit_item(pallet_item)
+
+        repack_station = uow.stations.get_stations(state_id, StationType.REPACKING)[0]
+        source_pallet.current_station_id = repack_station.id
+        source_pallet.current_area_type = None
+        uow.inventory.save_loading_unit(source_pallet)
+
+        loading_aids = uow.inventory.get_loading_aids(state_id)
+        tray_aid = next(la for la in loading_aids if la.aid_type == LoadingAidType.TRAY)
+        cubatures = uow.inventory.get_cubatures(state_id)
+        tray_cub = next(c for c in cubatures if c.loading_aid_id == tray_aid.id)
+
+        rpo_id, rpo_seq = uow.states.generate_deterministic_id(state, "RPO")
+        rpo = RepackingOrder(
+            id=rpo_id,
+            state_id=state_id,
+            rpo_number=f"RPO-{rpo_seq:06d}",
+            item_id=pallet_item.item_id,
+            pkv_id=pkv.id,
+            source_lu_id=source_pallet.id,
+            target_station_id=repack_station.id,
+            target_loading_aid_id=tray_aid.id,
+            target_cubature_id=tray_cub.id,
+            layers_to_repack=1,
+            cases_to_yield=4,
+            layers_completed=0,
+            status=OrderStatus.IN_PROGRESS,
+            actual_start_time=0.0,
+            planned_start_time=0.0,
+            estimated_duration=40.0,
+            planned_finish_time=40.0,
+            latest_finish_time=120.0,
+        )
+        uow.orders.save_repacking_order(rpo)
+
+        pr = uow.inventory.get_storage_area_by_type(state_id, StorageAreaType.PICKING_RESERVE)
+        if pr:
+            pr.reserved_inbound_count += 4
+            uow.inventory.save_storage_area(pr)
+
+        # Seed active Corridor C picking batch of 4 trays
+        pio_id, tray_ids, picking_station_code = _seed_corridor_c_picking_batch(
+            uow, state, tray_count=4
+        )
+
+    engine = SCPEngine(state_id=state_id, config=config, db=db, auto_generate_pios=False)
+    engine.events.clear()
+    engine.schedule_event(
+        SimEvent(
+            sim_time=10.0,
+            priority=30,
+            sequence_id=1,
+            event_type=EventType.RPO_LAYER_COMPLETE,
+            entity_id=rpo.id,
+            payload={"layer": 1},
+        )
+    )
+
+    engine.run_slice(10.0)
+    assert round(engine.clock.sim_time, 6) == 10.0
+
+    _dispatch_corridor_c_tpos(
+        engine=engine,
+        db=db,
+        state_id=state_id,
+        pio_id=pio_id,
+        tray_ids=tray_ids,
+        station_code=picking_station_code,
+        transit_duration_s=15.0,
+        dispatch_time=10.0,
+    )
+
+    engine.run_slice(15.0)
+    assert round(engine.clock.sim_time, 6) == 15.0
+
+    recorder = MovementRecorder()
+    with db.unit_of_work() as uow:
+        digest_15 = uow.states.compute_state_digest(state_id)
+        snap_15 = recorder.reconstruct_snapshot_at(uow, state_id, 15.0, mode="LIVE")
+        corr_b_15 = snap_15.corridors[CorridorId.CORRIDOR_B]
+        corr_c_15 = snap_15.corridors[CorridorId.CORRIDOR_C]
+        assert corr_b_15.lane_count == 2
+        assert corr_b_15.active_transit_count == 2
+        assert corr_b_15.queued_count == 2
+        assert {lu.lane_index for lu in corr_b_15.in_transit_lus} == {0, 1}
+        assert corr_c_15.lane_count == 2
+        assert corr_c_15.active_transit_count == 2
+        assert corr_c_15.queued_count == 2
+        assert {lu.lane_index for lu in corr_c_15.in_transit_lus} == {0, 1}
+
+    engine.create_checkpoint("ckpt_concurrent_bc_t15", CheckpointType.MANUAL)
+
+    engine.run_slice(80.0)
+    assert round(engine.clock.sim_time, 6) == 80.0
+
+    with db.unit_of_work() as uow:
+        digest_80_initial = uow.states.compute_state_digest(state_id)
+        all_tpos_80 = uow.orders.get_transport_orders(state_id)
+        b_tpos_80 = [
+            t
+            for t in all_tpos_80
+            if t.related_rpo_id == rpo.id
+            and t.target_zone == StorageAreaType.PICKING_RESERVE.value
+        ]
+        c_tpos_80 = [
+            t
+            for t in all_tpos_80
+            if t.related_pio_id == pio_id
+            and t.source_zone == StorageAreaType.PICKING_RESERVE.value
+        ]
+        assert len(b_tpos_80) == 4 and all(t.status == OrderStatus.COMPLETED for t in b_tpos_80)
+        assert len(c_tpos_80) == 4 and all(t.status == OrderStatus.COMPLETED for t in c_tpos_80)
+
+    engine.rewind_to_time(15.0)
+    assert round(engine.clock.sim_time, 6) == 15.0
+
+    with db.unit_of_work() as uow:
+        assert uow.states.compute_state_digest(state_id) == digest_15
+        snap_rewound = recorder.reconstruct_snapshot_at(uow, state_id, 15.0, mode="LIVE")
+        corr_b_rew = snap_rewound.corridors[CorridorId.CORRIDOR_B]
+        corr_c_rew = snap_rewound.corridors[CorridorId.CORRIDOR_C]
+        assert corr_b_rew.lane_count == 2
+        assert corr_b_rew.active_transit_count == 2
+        assert corr_b_rew.queued_count == 2
+        assert {lu.lane_index for lu in corr_b_rew.in_transit_lus} == {0, 1}
+        assert corr_c_rew.lane_count == 2
+        assert corr_c_rew.active_transit_count == 2
+        assert corr_c_rew.queued_count == 2
+        assert {lu.lane_index for lu in corr_c_rew.in_transit_lus} == {0, 1}
+
+    engine.run_slice(80.0)
+    assert round(engine.clock.sim_time, 6) == 80.0
+
+    with db.unit_of_work() as uow:
+        assert uow.states.compute_state_digest(state_id) == digest_80_initial
