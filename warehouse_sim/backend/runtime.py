@@ -153,6 +153,9 @@ class ProfileRunner:
             try:
                 await asyncio.sleep(interval)
 
+                if self.lock.locked():
+                    continue
+
                 live_sessions = [s for s in list(self.sessions.values()) if s.mode == "LIVE"]
                 if not live_sessions:
                     continue

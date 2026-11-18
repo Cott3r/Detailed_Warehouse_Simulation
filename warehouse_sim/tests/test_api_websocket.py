@@ -12,6 +12,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from warehouse_sim.backend.main import create_app
 from warehouse_sim.backend.schemas import WarehouseSnapshotPayload
+from warehouse_sim.src.models import CorridorId
 
 
 @pytest.fixture
@@ -173,3 +174,122 @@ def test_ws_cadence_at_10000x_speed(client: TestClient) -> None:
             except Exception:
                 pass
             client.post("/api/simulation/default_warehouse/control", json={"action": "pause"})
+
+
+def _assert_parallel_corridor_lanes(snapshot: WarehouseSnapshotPayload) -> None:
+    """Assert every in-transit LU in Corridors B and C holds a valid unique lane_index."""
+    for cid in (CorridorId.CORRIDOR_B, CorridorId.CORRIDOR_C):
+        corr = snapshot.corridors[cid]
+        assert corr.lane_count is not None and corr.lane_count >= 1
+        seen_lanes: set[int] = set()
+        for lu in corr.in_transit_lus:
+            assert lu.lane_index is not None
+            assert 0 <= lu.lane_index < corr.lane_count
+            assert lu.lane_index not in seen_lanes
+            seen_lanes.add(lu.lane_index)
+
+
+def test_ws_corridor_lane_telemetry_and_high_speed_toggle(client: TestClient) -> None:
+    """Verify Corridor B/C lane_count, lane_index bounds/uniqueness, and high-speed aggregation toggle over WS."""
+    load_resp = client.post("/api/profiles/load", json={"profile_name": "default_warehouse"})
+    assert load_resp.status_code == 200
+
+    with client.websocket_connect("/ws/simulation/default_warehouse") as ws:
+        try:
+            initial = WarehouseSnapshotPayload.model_validate(ws.receive_json())
+            assert initial.corridors[CorridorId.CORRIDOR_B].lane_count == 3
+            assert initial.corridors[CorridorId.CORRIDOR_C].lane_count == 2
+            assert initial.corridors[CorridorId.CORRIDOR_A_FORWARD].lane_count is None
+            assert initial.corridors[CorridorId.CORRIDOR_A_RETURN].lane_count is None
+            assert initial.corridors[CorridorId.CORRIDOR_D].lane_count is None
+
+            gen_resp = client.post(
+                "/api/simulation/default_warehouse/orders/generate",
+                json={"count": 10},
+            )
+            assert gen_resp.status_code == 200
+
+            observed_transit = False
+            for _ in range(30):
+                ws.send_json({"action": "step", "step_seconds": 10.0})
+                stepped = WarehouseSnapshotPayload.model_validate(ws.receive_json())
+                _assert_parallel_corridor_lanes(stepped)
+                if (
+                    stepped.corridors[CorridorId.CORRIDOR_B].in_transit_lus
+                    or stepped.corridors[CorridorId.CORRIDOR_C].in_transit_lus
+                ):
+                    observed_transit = True
+                    break
+
+            assert observed_transit, "Expected in-transit LUs in Corridor B or C after stepping"
+
+            ws.send_json({"action": "set_speed", "speed": 1500.0})
+            high_snap = WarehouseSnapshotPayload.model_validate(ws.receive_json())
+            assert high_snap.speed_multiplier == 1500.0
+            assert high_snap.high_speed_aggregation_active is True
+            for corr in high_snap.corridors.values():
+                assert corr.high_speed_aggregated_mode is True
+                assert corr.queued_lus == []
+
+            ws.send_json({"action": "set_speed", "speed": 500.0})
+            low_snap = WarehouseSnapshotPayload.model_validate(ws.receive_json())
+            assert low_snap.speed_multiplier == 500.0
+            assert low_snap.high_speed_aggregation_active is False
+            for corr in low_snap.corridors.values():
+                assert corr.high_speed_aggregated_mode is False
+        finally:
+            try:
+                ws.send_json({"action": "pause"})
+            except Exception:
+                pass
+            client.post("/api/simulation/default_warehouse/control", json={"action": "pause"})
+
+
+def test_ws_high_throughput_warehouse_lane_telemetry(client: TestClient) -> None:
+    """Verify high_throughput_warehouse WS stream preserves 11/10 corridor lanes and stays < 100 KB per frame."""
+    load_resp = client.post("/api/profiles/load", json={"profile_name": "high_throughput_warehouse"})
+    assert load_resp.status_code == 200
+
+    with client.websocket_connect("/ws/simulation/high_throughput_warehouse") as ws:
+        try:
+            initial = WarehouseSnapshotPayload.model_validate(ws.receive_json())
+            assert initial.profile_name == "high_throughput_warehouse"
+            assert initial.corridors[CorridorId.CORRIDOR_B].lane_count == 11
+            assert initial.corridors[CorridorId.CORRIDOR_C].lane_count == 10
+
+            gen_resp = client.post(
+                "/api/simulation/high_throughput_warehouse/orders/generate",
+                json={"count": 10},
+            )
+            assert gen_resp.status_code == 200
+
+            ws.send_json({"action": "set_speed", "speed": 10000.0})
+            speed_snap = WarehouseSnapshotPayload.model_validate(ws.receive_json())
+            assert speed_snap.high_speed_aggregation_active is True
+
+            ws.send_json({"action": "start"})
+            start_snap = WarehouseSnapshotPayload.model_validate(ws.receive_json())
+            assert start_snap.corridors[CorridorId.CORRIDOR_B].lane_count == 11
+            assert start_snap.corridors[CorridorId.CORRIDOR_C].lane_count == 10
+
+            start_wall = time.perf_counter()
+            frames_validated = 0
+            while frames_validated < 10 and (time.perf_counter() - start_wall) < 1.0:
+                raw_frame = ws.receive_text()
+                assert len(raw_frame.encode("utf-8")) < 100 * 1024
+                frame = WarehouseSnapshotPayload.model_validate_json(raw_frame)
+                assert frame.corridors[CorridorId.CORRIDOR_B].lane_count == 11
+                assert frame.corridors[CorridorId.CORRIDOR_C].lane_count == 10
+                assert frame.high_speed_aggregation_active is True
+                for corr in frame.corridors.values():
+                    assert corr.queued_lus == []
+                _assert_parallel_corridor_lanes(frame)
+                frames_validated += 1
+
+            assert frames_validated >= 3
+        finally:
+            try:
+                ws.send_json({"action": "pause"})
+            except Exception:
+                pass
+            client.post("/api/simulation/high_throughput_warehouse/control", json={"action": "pause"})
