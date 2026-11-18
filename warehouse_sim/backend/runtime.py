@@ -490,6 +490,7 @@ class ProfileRunner:
                         order_lineage = {
                             "order_type": "RPO",
                             "order_id": str(rpo.id),
+                            "order_number": rpo.rpo_number,
                             "rpo_number": rpo.rpo_number,
                             "status": rpo.status.value,
                             "cases_to_yield": rpo.cases_to_yield,
@@ -501,6 +502,7 @@ class ProfileRunner:
                             order_lineage = {
                                 "order_type": "PIO",
                                 "order_id": str(pio.id),
+                                "order_number": pio.pio_number,
                                 "pio_number": pio.pio_number,
                                 "status": pio.status.value,
                                 "cases_required": pio.total_cases_required,
@@ -699,6 +701,7 @@ class ProfileRunner:
                     "lu_barcode": lu_obj.lu_barcode if lu_obj else None,
                     "source_zone": tpo_obj.source_zone,
                     "target_zone": tpo_obj.target_zone,
+                    "lane_index": tpo_obj.lane_index,
                     "priority": tpo_obj.priority,
                     "transit_duration_s": tpo_obj.transit_duration_s,
                     "release_time": tpo_obj.release_time,
