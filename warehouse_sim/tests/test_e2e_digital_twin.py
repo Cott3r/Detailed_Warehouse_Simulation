@@ -726,3 +726,197 @@ def test_e2e_high_throughput_10000x_and_lanes(client: TestClient) -> None:
     )
     assert tl_resp.status_code == 200
 
+
+def test_e2e_mid_run_rewind_determinism_under_dynamic_pio_config(client: TestClient) -> None:
+    """Verifies mid-run checkpoint + rewind_to_time(>0) replay parity and restart after live PIO updates."""
+    load_resp = client.post("/api/profiles/load", json={"profile_name": "default_warehouse"})
+    assert load_resp.status_code == 200, load_resp.text
+
+    runner = client.app.state.registry.get_runner("default_warehouse")
+    assert runner is not None
+    with runner.manager.db.unit_of_work() as uow:
+        genesis_digest = uow.states.compute_state_digest(runner.manager._active_state_id)
+
+    genesis_cfg_resp = client.get("/api/simulation/default_warehouse/orders/config")
+    assert genesis_cfg_resp.status_code == 200, genesis_cfg_resp.text
+    genesis_cfg = genesis_cfg_resp.json()
+
+    # Step 10.0s (consumes bootstrap t=0.0 wave; next wave scheduled at 180.0s)
+    step_10 = client.post(
+        "/api/simulation/default_warehouse/control",
+        json={"action": "step", "step_seconds": 10.0},
+    )
+    assert step_10.status_code == 200, step_10.text
+    assert step_10.json()["sim_time"] == pytest.approx(10.0)
+
+    # First live PUT /orders/config: configure exact_queue with 3 waves at 30.0s interval -> next at 40.0s
+    put_1_resp = client.put(
+        "/api/simulation/default_warehouse/orders/config",
+        json={
+            "auto_mode": "exact_queue",
+            "order_arrival_interval_s": 30.0,
+            "queue_exhausted_behavior": "stop",
+            "exact_wave_queue": [
+                [{"lines": [{"item_number": "SKU-1001", "cases_needed": 2}]}],
+                [{"lines": [{"item_number": "SKU-1002", "cases_needed": 2}]}],
+                [{"lines": [{"item_number": "SKU-1003", "cases_needed": 1}]}],
+            ],
+        },
+    )
+    assert put_1_resp.status_code == 200, put_1_resp.text
+    put_1 = put_1_resp.json()
+    assert put_1["auto_mode"] == "exact_queue"
+    assert put_1["exact_wave_cursor"] == 0
+    assert put_1["remaining_exact_waves"] == 3
+    assert put_1["next_wave_sim_time"] == pytest.approx(40.0)
+
+    # Step 35.0s to t=45.0 (executes wave 0 at 40.0s -> cursor=1, next wave at 70.0s)
+    step_45 = client.post(
+        "/api/simulation/default_warehouse/control",
+        json={"action": "step", "step_seconds": 35.0},
+    )
+    assert step_45.status_code == 200, step_45.text
+    assert step_45.json()["sim_time"] == pytest.approx(45.0)
+
+    cfg_45 = client.get("/api/simulation/default_warehouse/orders/config").json()
+    assert cfg_45["exact_wave_cursor"] == 1
+    assert cfg_45["remaining_exact_waves"] == 2
+    assert cfg_45["next_wave_sim_time"] == pytest.approx(70.0)
+
+    # Second live PUT /orders/config: reschedule interval to 20.0s -> next wave moves to 65.0s
+    put_2_resp = client.put(
+        "/api/simulation/default_warehouse/orders/config",
+        json={"order_arrival_interval_s": 20.0},
+    )
+    assert put_2_resp.status_code == 200, put_2_resp.text
+    put_2 = put_2_resp.json()
+    assert put_2["order_arrival_interval_s"] == 20.0
+    assert put_2["exact_wave_cursor"] == 1
+    assert put_2["remaining_exact_waves"] == 2
+    assert put_2["next_wave_sim_time"] == pytest.approx(65.0)
+
+    # Save MANUAL checkpoint CP_MID_QUEUE at t_ckpt = 45.0 > 0.0
+    ckpt_resp = client.post(
+        "/api/simulation/default_warehouse/control",
+        json={"action": "save_state", "checkpoint_name": "CP_MID_QUEUE"},
+    )
+    assert ckpt_resp.status_code == 200, ckpt_resp.text
+    assert ckpt_resp.json()["sim_time"] == pytest.approx(45.0)
+
+    # Step 30.0s to t_target = 75.0 (crosses wave 1 at 65.0s -> cursor=2, next wave at 85.0s)
+    step_75 = client.post(
+        "/api/simulation/default_warehouse/control",
+        json={"action": "step", "step_seconds": 30.0},
+    )
+    assert step_75.status_code == 200, step_75.text
+    assert step_75.json()["sim_time"] == pytest.approx(75.0)
+
+    with runner.manager.db.unit_of_work() as uow:
+        digest_75_ref = uow.states.compute_state_digest(runner.manager._active_state_id)
+    cfg_75_ref = client.get("/api/simulation/default_warehouse/orders/config").json()
+    tl_75_ref = client.get("/api/simulation/default_warehouse/orders/timeline").json()
+    state_75_ref = client.get("/api/simulation/default_warehouse/state").json()
+
+    assert cfg_75_ref["auto_mode"] == "exact_queue"
+    assert cfg_75_ref["order_arrival_interval_s"] == 20.0
+    assert cfg_75_ref["exact_wave_cursor"] == 2
+    assert cfg_75_ref["remaining_exact_waves"] == 1
+    assert cfg_75_ref["next_wave_sim_time"] == pytest.approx(85.0)
+
+    # Step 30.0s to t=105.0 (crosses wave 2 at 85.0s -> exhausts queue & disables auto_generate_pios)
+    step_105 = client.post(
+        "/api/simulation/default_warehouse/control",
+        json={"action": "step", "step_seconds": 30.0},
+    )
+    assert step_105.status_code == 200, step_105.text
+    assert step_105.json()["sim_time"] == pytest.approx(105.0)
+
+    cfg_105 = client.get("/api/simulation/default_warehouse/orders/config").json()
+    assert cfg_105["auto_generate_pios"] is False
+    assert cfg_105["exact_wave_cursor"] == 3
+    assert cfg_105["remaining_exact_waves"] == 0
+    assert cfg_105["next_wave_sim_time"] is None
+
+    # Further mutate config post-exhaustion and advance to t=110.0
+    put_3_resp = client.put(
+        "/api/simulation/default_warehouse/orders/config",
+        json={
+            "auto_generate_pios": True,
+            "auto_mode": "statistical",
+            "order_arrival_interval_s": 99.0,
+        },
+    )
+    assert put_3_resp.status_code == 200, put_3_resp.text
+    step_110 = client.post(
+        "/api/simulation/default_warehouse/control",
+        json={"action": "step", "step_seconds": 5.0},
+    )
+    assert step_110.status_code == 200, step_110.text
+    assert step_110.json()["sim_time"] == pytest.approx(110.0)
+
+    # Rewind to t_target = 75.0 > t_ckpt (45.0): forces CP_MID_QUEUE restore + deterministic replay of wave 1
+    rewind_resp = client.post(
+        "/api/simulation/default_warehouse/control",
+        json={"action": "rewind", "target_sim_time": 75.0},
+    )
+    assert rewind_resp.status_code == 200, rewind_resp.text
+    assert rewind_resp.json()["sim_time"] == pytest.approx(75.0)
+    assert rewind_resp.json()["mode"] == "LIVE"
+
+    with runner.manager.db.unit_of_work() as uow:
+        digest_75_rew = uow.states.compute_state_digest(runner.manager._active_state_id)
+    assert digest_75_rew == digest_75_ref
+
+    cfg_75_rew = client.get("/api/simulation/default_warehouse/orders/config").json()
+    tl_75_rew = client.get("/api/simulation/default_warehouse/orders/timeline").json()
+    state_75_rew = client.get("/api/simulation/default_warehouse/state").json()
+
+    assert cfg_75_rew["auto_mode"] == "exact_queue"
+    assert cfg_75_rew["order_arrival_interval_s"] == 20.0
+    assert cfg_75_rew["auto_generate_pios"] is True
+    assert cfg_75_rew["exact_wave_cursor"] == 2
+    assert cfg_75_rew["remaining_exact_waves"] == 1
+    assert cfg_75_rew["next_wave_sim_time"] == pytest.approx(85.0)
+    assert cfg_75_rew == cfg_75_ref
+
+    assert tl_75_rew["total_orders"] == tl_75_ref["total_orders"]
+    assert tl_75_rew["counts_by_stage"] == tl_75_ref["counts_by_stage"]
+    assert tl_75_rew["orders"] == tl_75_ref["orders"]
+
+    assert (
+        state_75_rew["high_bay_zone"]["total_pallets"]
+        == state_75_ref["high_bay_zone"]["total_pallets"]
+    )
+    assert (
+        state_75_rew["scp_reserve_zone"]["current_trays"]
+        == state_75_ref["scp_reserve_zone"]["current_trays"]
+    )
+    assert (
+        state_75_rew["shipping_buffer_zone"]["completed_pallets_count"]
+        == state_75_ref["shipping_buffer_zone"]["completed_pallets_count"]
+    )
+    assert state_75_rew["run_status"] == "PAUSED"
+    assert {k: v for k, v in state_75_rew.items() if k != "run_status"} == {
+        k: v for k, v in state_75_ref.items() if k != "run_status"
+    }
+
+    # Restart to GENESIS and confirm full initial state_digest and PIO config restoration
+    restart_resp = client.post(
+        "/api/simulation/default_warehouse/control",
+        json={"action": "restart"},
+    )
+    assert restart_resp.status_code == 200, restart_resp.text
+    assert restart_resp.json()["sim_time"] == 0.0
+
+    with runner.manager.db.unit_of_work() as uow:
+        digest_genesis_rew = uow.states.compute_state_digest(runner.manager._active_state_id)
+    assert digest_genesis_rew == genesis_digest
+
+    cfg_genesis_rew = client.get("/api/simulation/default_warehouse/orders/config").json()
+    assert cfg_genesis_rew["auto_mode"] == "statistical"
+    assert cfg_genesis_rew["auto_generate_pios"] is True
+    assert cfg_genesis_rew["exact_wave_cursor"] == 0
+    assert cfg_genesis_rew["exact_wave_queue"] == []
+    assert cfg_genesis_rew == genesis_cfg
+
+
