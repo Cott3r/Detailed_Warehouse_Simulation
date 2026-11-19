@@ -5,6 +5,7 @@ import type {
   EntityInspectorDetail,
   GenerateOrdersResponse,
   OrderTimelineResponse,
+  PIOConfigResponse,
   WarehouseSnapshotPayload,
   ZoneDetailResponse,
 } from '../../types/warehouse';
@@ -778,5 +779,317 @@ describe('Zustand Simulation Store (src/store/useSimStore.ts)', () => {
     expect(state.selectedEntityType).toBeNull();
     expect(state.selectedEntityDetail).toBeNull();
     expect(state.isLoadingEntityDetail).toBe(false);
+  });
+
+  it('fetchOrdersConfig early-returns null without activeProfileId, populates ordersConfig, ignores stale responses, and handles errors safely', async () => {
+    const getOrdersSpy = vi.spyOn(api, 'getOrdersConfig');
+
+    // 1. No activeProfileId -> early return null
+    const emptyRes = await useSimStore.getState().fetchOrdersConfig();
+    expect(emptyRes).toBeNull();
+    expect(getOrdersSpy).not.toHaveBeenCalled();
+
+    const mockOrdersConfig: PIOConfigResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      sim_time: 100.0,
+      auto_generate_pios: true,
+      auto_mode: 'statistical',
+      auto_wave_batch_size: 4,
+      order_arrival_interval_s: 120.0,
+      strategy_name: 'statistical_multi_sku',
+      avg_items_needed_per_order: 4.0,
+      sku_count_distribution: 'POISSON',
+      avg_cases_per_item: 3.0,
+      cases_per_item_distribution: 'POISSON',
+      simultaneous_items_picked: 2,
+      planned_start_lead_time_s: 600.0,
+      staging_slack_time_s: 1800.0,
+      target_outbound_cubature: 'CUB-EURO-PALLET-STD',
+      random_seed: 42,
+      custom_options: {},
+      exact_orders: [],
+      exact_wave_queue: [],
+      queue_exhausted_behavior: 'stop',
+      exact_wave_cursor: 0,
+      remaining_exact_waves: 0,
+      next_wave_sim_time: 220.0,
+      target_cubature: {
+        name: 'CUB-EURO-PALLET-STD',
+        loading_aid_code: 'EURO',
+        max_load_volume_m3: 1.44,
+        max_weight_kg: 1000,
+      },
+      available_items: [],
+      snapshot: null,
+    };
+
+    useSimStore.setState({
+      activeProfileId: 'default_warehouse',
+      activeStateId: 'state-uuid-1',
+    });
+    getOrdersSpy.mockResolvedValueOnce(mockOrdersConfig);
+
+    const pending = useSimStore.getState().fetchOrdersConfig();
+    expect(useSimStore.getState().isLoadingOrdersConfig).toBe(true);
+    const loaded = await pending;
+
+    expect(loaded).toEqual(mockOrdersConfig);
+    expect(useSimStore.getState().ordersConfig).toEqual(mockOrdersConfig);
+    expect(useSimStore.getState().isLoadingOrdersConfig).toBe(false);
+
+    // 2. Stale response ignored after loadProfile/reset
+    let resolveStale!: (val: PIOConfigResponse) => void;
+    const stalePromise = new Promise<PIOConfigResponse>((resolve) => {
+      resolveStale = resolve;
+    });
+    getOrdersSpy.mockReturnValueOnce(stalePromise);
+    const inFlight = useSimStore.getState().fetchOrdersConfig();
+
+    useSimStore.getState().reset();
+    resolveStale(mockOrdersConfig);
+    const staleResult = await inFlight;
+    expect(staleResult).toBeNull();
+    expect(useSimStore.getState().ordersConfig).toBeNull();
+    expect(useSimStore.getState().isLoadingOrdersConfig).toBe(false);
+
+    // 3. Error handling surfaces lastError safely and returns null
+    useSimStore.setState({
+      activeProfileId: 'default_warehouse',
+      activeStateId: 'state-uuid-1',
+    });
+    getOrdersSpy.mockRejectedValueOnce(new Error('Config endpoint unavailable'));
+    const failed = await useSimStore.getState().fetchOrdersConfig();
+    expect(failed).toBeNull();
+    expect(useSimStore.getState().isLoadingOrdersConfig).toBe(false);
+    expect(useSimStore.getState().lastError).toBe('Config endpoint unavailable');
+  });
+
+  it('updateOrdersConfig updates config/snapshot/dataRevision, fetches timeline, and rethrows validation errors cleanly', async () => {
+    await expect(
+      useSimStore.getState().updateOrdersConfig({ auto_generate_pios: false }),
+    ).rejects.toThrow('Cannot update order config: no active profile.');
+
+    useSimStore.setState({
+      activeProfileId: 'default_warehouse',
+      activeStateId: 'state-uuid-1',
+      snapshot: mockSnapshot,
+      dataRevision: 1,
+    });
+
+    const updatedSnapshot: WarehouseSnapshotPayload = {
+      ...mockSnapshot,
+      sim_time: 100.0,
+      run_status: 'PAUSED',
+    };
+    const updatedConfig: PIOConfigResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      sim_time: 100.0,
+      auto_generate_pios: false,
+      auto_mode: 'exact_repeat',
+      auto_wave_batch_size: null,
+      order_arrival_interval_s: 60.0,
+      strategy_name: 'statistical_multi_sku',
+      avg_items_needed_per_order: 4.0,
+      sku_count_distribution: 'POISSON',
+      avg_cases_per_item: 3.0,
+      cases_per_item_distribution: 'POISSON',
+      simultaneous_items_picked: 2,
+      planned_start_lead_time_s: 600.0,
+      staging_slack_time_s: 1800.0,
+      target_outbound_cubature: 'CUB-EURO-PALLET-STD',
+      random_seed: 42,
+      custom_options: {},
+      exact_orders: [{ lines: [{ item_number: 'SKU-001', cases_needed: 5 }] }],
+      exact_wave_queue: [],
+      queue_exhausted_behavior: 'stop',
+      exact_wave_cursor: 0,
+      remaining_exact_waves: 0,
+      next_wave_sim_time: null,
+      target_cubature: {
+        name: 'CUB-EURO-PALLET-STD',
+        loading_aid_code: 'EURO',
+        max_load_volume_m3: 1.44,
+        max_weight_kg: 1000,
+      },
+      available_items: [],
+      snapshot: updatedSnapshot,
+    };
+
+    const updateSpy = vi
+      .spyOn(api, 'updateOrdersConfig')
+      .mockResolvedValueOnce(updatedConfig);
+    const timelineSpy = vi.spyOn(api, 'getTimeline').mockResolvedValue({
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      min_sim_time: 0,
+      max_sim_time: 100,
+      current_sim_time: 100,
+      max_trays: 200,
+      target_hours_of_supply: 2.0,
+      series: [],
+      markers: [],
+    });
+
+    const pending = useSimStore.getState().updateOrdersConfig({
+      auto_generate_pios: false,
+      auto_mode: 'exact_repeat',
+      exact_orders: [{ lines: [{ item_number: 'SKU-001', cases_needed: 5 }] }],
+    });
+    expect(useSimStore.getState().isUpdatingOrdersConfig).toBe(true);
+    const res = await pending;
+
+    expect(updateSpy).toHaveBeenCalledWith('default_warehouse', {
+      auto_generate_pios: false,
+      auto_mode: 'exact_repeat',
+      exact_orders: [{ lines: [{ item_number: 'SKU-001', cases_needed: 5 }] }],
+    });
+    expect(res).toEqual(updatedConfig);
+    expect(useSimStore.getState().ordersConfig).toEqual(updatedConfig);
+    expect(useSimStore.getState().snapshot).toEqual(updatedSnapshot);
+    expect(useSimStore.getState().isUpdatingOrdersConfig).toBe(false);
+    expect(useSimStore.getState().dataRevision).toBe(2);
+    expect(useSimStore.getState().lastError).toBeNull();
+    expect(timelineSpy).toHaveBeenCalledTimes(1);
+
+    // 422 failure resets isUpdatingOrdersConfig, sets lastError, and rethrows
+    updateSpy.mockRejectedValueOnce(
+      new Error('exact_orders is required when auto_mode="exact_repeat"'),
+    );
+    await expect(
+      useSimStore.getState().updateOrdersConfig({ auto_mode: 'exact_repeat', exact_orders: [] }),
+    ).rejects.toThrow('exact_orders is required when auto_mode="exact_repeat"');
+    expect(useSimStore.getState().isUpdatingOrdersConfig).toBe(false);
+    expect(useSimStore.getState().lastError).toBe(
+      'exact_orders is required when auto_mode="exact_repeat"',
+    );
+  });
+
+  it('loadProfile and rewindToTime clear stale ordersConfig and trigger api.getOrdersConfig', async () => {
+    const staleConfig: PIOConfigResponse = {
+      profile_id: 'old_profile',
+      state_id: 'old-state',
+      sim_time: 999.0,
+      auto_generate_pios: false,
+      auto_mode: 'exact_queue',
+      auto_wave_batch_size: null,
+      order_arrival_interval_s: 300.0,
+      strategy_name: 'statistical_multi_sku',
+      avg_items_needed_per_order: 2.0,
+      sku_count_distribution: 'FIXED',
+      avg_cases_per_item: 2.0,
+      cases_per_item_distribution: 'FIXED',
+      simultaneous_items_picked: 1,
+      planned_start_lead_time_s: 600.0,
+      staging_slack_time_s: 1800.0,
+      target_outbound_cubature: 'CUB-EURO-PALLET-STD',
+      random_seed: 1,
+      custom_options: {},
+      exact_orders: [],
+      exact_wave_queue: [],
+      queue_exhausted_behavior: 'stop',
+      exact_wave_cursor: 2,
+      remaining_exact_waves: 1,
+      next_wave_sim_time: null,
+      target_cubature: {
+        name: 'CUB-EURO-PALLET-STD',
+        loading_aid_code: 'EURO',
+        max_load_volume_m3: 1.44,
+        max_weight_kg: 1000,
+      },
+      available_items: [],
+      snapshot: null,
+    };
+
+    const freshProfileConfig: PIOConfigResponse = {
+      ...staleConfig,
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      sim_time: 100.0,
+      auto_generate_pios: true,
+      auto_mode: 'statistical',
+      exact_wave_cursor: 0,
+      remaining_exact_waves: 0,
+      next_wave_sim_time: 220.0,
+    };
+
+    const rewoundConfig: PIOConfigResponse = {
+      ...freshProfileConfig,
+      sim_time: 30.0,
+      next_wave_sim_time: 150.0,
+    };
+
+    useSimStore.setState({ ordersConfig: staleConfig });
+
+    vi.spyOn(api, 'loadProfile').mockResolvedValueOnce(mockSnapshot);
+    vi.spyOn(api, 'getTimeline').mockResolvedValue({
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      min_sim_time: 0,
+      max_sim_time: 100,
+      current_sim_time: 100,
+      max_trays: 200,
+      target_hours_of_supply: 2.0,
+      series: [],
+      markers: [],
+    });
+
+    let resolveProfileConfig!: (val: PIOConfigResponse) => void;
+    const profileConfigPromise = new Promise<PIOConfigResponse>((resolve) => {
+      resolveProfileConfig = resolve;
+    });
+    const getOrdersSpy = vi
+      .spyOn(api, 'getOrdersConfig')
+      .mockReturnValueOnce(profileConfigPromise);
+
+    await useSimStore.getState().loadProfile('default_warehouse');
+
+    // Immediately cleared before new config resolves
+    expect(useSimStore.getState().ordersConfig).toBeNull();
+    expect(getOrdersSpy).toHaveBeenCalledWith('default_warehouse');
+
+    resolveProfileConfig(freshProfileConfig);
+    await vi.waitFor(() => {
+      expect(useSimStore.getState().ordersConfig).toEqual(freshProfileConfig);
+    });
+
+    // Now test rewindToTime clears stale config and triggers getOrdersConfig
+    vi.spyOn(api, 'controlSimulation').mockResolvedValueOnce({
+      ...mockSnapshot,
+      sim_time: 30.0,
+      mode: 'LIVE',
+    });
+    let resolveRewoundConfig!: (val: PIOConfigResponse) => void;
+    const rewoundConfigPromise = new Promise<PIOConfigResponse>((resolve) => {
+      resolveRewoundConfig = resolve;
+    });
+    getOrdersSpy.mockReturnValueOnce(rewoundConfigPromise);
+
+    await useSimStore.getState().rewindToTime(30.0);
+    expect(useSimStore.getState().ordersConfig).toBeNull();
+    expect(getOrdersSpy).toHaveBeenCalledTimes(2);
+
+    resolveRewoundConfig(rewoundConfig);
+    await vi.waitFor(() => {
+      expect(useSimStore.getState().ordersConfig).toEqual(rewoundConfig);
+    });
+  });
+
+  it('setOrderModalOpen routes orderModalTab to auto and resets to manual on close', () => {
+    expect(useSimStore.getState().isOrderModalOpen).toBe(false);
+    expect(useSimStore.getState().orderModalTab).toBe('manual');
+
+    useSimStore.getState().setOrderModalOpen(true, 'auto');
+    expect(useSimStore.getState().isOrderModalOpen).toBe(true);
+    expect(useSimStore.getState().orderModalTab).toBe('auto');
+
+    useSimStore.getState().setOrderModalOpen(false);
+    expect(useSimStore.getState().isOrderModalOpen).toBe(false);
+    expect(useSimStore.getState().orderModalTab).toBe('manual');
+
+    useSimStore.getState().setOrderModalOpen(true);
+    expect(useSimStore.getState().isOrderModalOpen).toBe(true);
+    expect(useSimStore.getState().orderModalTab).toBe('manual');
   });
 });

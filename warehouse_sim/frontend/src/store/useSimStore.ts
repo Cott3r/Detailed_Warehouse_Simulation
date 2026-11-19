@@ -13,10 +13,13 @@ import type {
   EntityType,
   GenerateOrdersRequest,
   GenerateOrdersResponse,
+  OrderModalTab,
   OrderTimelineResponse,
+  PIOConfigResponse,
   ProfileWithStatesDTO,
   SimMode,
   TimelineResponse,
+  UpdatePIOConfigRequest,
   WarehouseSnapshotPayload,
   ZoneDetailResponse,
 } from '../types/warehouse';
@@ -40,7 +43,11 @@ export interface SimState {
   isLoadingZoneDetail: boolean;
   orderTimeline: OrderTimelineResponse | null;
   isLoadingOrderTimeline: boolean;
+  ordersConfig: PIOConfigResponse | null;
+  isLoadingOrdersConfig: boolean;
+  isUpdatingOrdersConfig: boolean;
   isOrderModalOpen: boolean;
+  orderModalTab: OrderModalTab;
   isSavingState: boolean;
   replaySimTime: number | null;
   timelineData: TimelineResponse | null;
@@ -67,7 +74,9 @@ export interface SimActions {
   scrubToTime: (simTime: number) => Promise<void>;
   selectEntity: (entityId: string, entityType: EntityType) => Promise<void>;
   clearSelectedEntity: () => void;
-  setOrderModalOpen: (open: boolean) => void;
+  setOrderModalOpen: (open: boolean, tab?: OrderModalTab) => void;
+  fetchOrdersConfig: () => Promise<PIOConfigResponse | null>;
+  updateOrdersConfig: (req: UpdatePIOConfigRequest) => Promise<PIOConfigResponse>;
   fetchTimeline: (maxPoints?: number) => Promise<void>;
   fetchZoneDetail: (zoneId: string, simTime?: number) => Promise<void>;
   fetchOrderTimeline: (filters?: {
@@ -101,7 +110,11 @@ const initialState: SimState = {
   isLoadingZoneDetail: false,
   orderTimeline: null,
   isLoadingOrderTimeline: false,
+  ordersConfig: null,
+  isLoadingOrdersConfig: false,
+  isUpdatingOrdersConfig: false,
   isOrderModalOpen: false,
+  orderModalTab: 'manual',
   isSavingState: false,
   replaySimTime: null,
   timelineData: null,
@@ -111,6 +124,8 @@ const initialState: SimState = {
 };
 
 let activeWsClient: SimWebSocketClient | null = null;
+let ordersConfigResetSeq = 0;
+let ordersConfigFetchSeq = 0;
 
 export const useSimStore = create<SimStore>((set, get) => ({
   ...initialState,
@@ -122,6 +137,8 @@ export const useSimStore = create<SimStore>((set, get) => ({
       activeWsClient.disconnect();
       activeWsClient = null;
     }
+    ordersConfigResetSeq += 1;
+    ordersConfigFetchSeq += 1;
     set({ ...initialState });
   },
 
@@ -143,6 +160,8 @@ export const useSimStore = create<SimStore>((set, get) => ({
         state_id: stateId,
       });
 
+      ordersConfigResetSeq += 1;
+      ordersConfigFetchSeq += 1;
       set({
         snapshot,
         activeProfileId: profileName,
@@ -157,12 +176,16 @@ export const useSimStore = create<SimStore>((set, get) => ({
         isLoadingZoneDetail: false,
         orderTimeline: null,
         isLoadingOrderTimeline: false,
+        ordersConfig: null,
+        isLoadingOrdersConfig: false,
+        isUpdatingOrdersConfig: false,
         dataRevision: get().dataRevision + 1,
         lastError: null,
       });
 
       get().connectWebSocket(profileName, snapshot.state_id);
       void get().fetchTimeline();
+      void get().fetchOrdersConfig();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       set({ lastError: message });
@@ -385,6 +408,8 @@ export const useSimStore = create<SimStore>((set, get) => ({
         action: 'rewind',
         target_sim_time: targetSimTime,
       });
+      ordersConfigResetSeq += 1;
+      ordersConfigFetchSeq += 1;
       set({
         snapshot: updated,
         mode: 'LIVE',
@@ -393,6 +418,8 @@ export const useSimStore = create<SimStore>((set, get) => ({
         selectedEntityType: null,
         selectedEntityDetail: null,
         isLoadingEntityDetail: false,
+        ordersConfig: null,
+        isLoadingOrdersConfig: false,
         dataRevision: get().dataRevision + 1,
         lastError: null,
       });
@@ -400,6 +427,7 @@ export const useSimStore = create<SimStore>((set, get) => ({
         activeWsClient.send({ action: 'live' });
       }
       await get().fetchTimeline();
+      void get().fetchOrdersConfig();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       set({ lastError: message });
@@ -466,8 +494,83 @@ export const useSimStore = create<SimStore>((set, get) => ({
     });
   },
 
-  setOrderModalOpen: (open: boolean) => {
-    set({ isOrderModalOpen: open });
+  setOrderModalOpen: (open: boolean, tab?: OrderModalTab) => {
+    set((state) => ({
+      isOrderModalOpen: open,
+      orderModalTab: open ? (tab ?? state.orderModalTab) : 'manual',
+    }));
+  },
+
+  fetchOrdersConfig: async () => {
+    const { activeProfileId, activeStateId } = get();
+    if (!activeProfileId) {
+      return null;
+    }
+
+    const fetchSeq = ++ordersConfigFetchSeq;
+    const resetSeq = ordersConfigResetSeq;
+    set({ isLoadingOrdersConfig: true });
+
+    try {
+      const config = await api.getOrdersConfig(activeProfileId);
+      if (
+        fetchSeq === ordersConfigFetchSeq &&
+        resetSeq === ordersConfigResetSeq &&
+        get().activeProfileId === activeProfileId &&
+        get().activeStateId === activeStateId
+      ) {
+        set({ ordersConfig: config, isLoadingOrdersConfig: false });
+        return config;
+      }
+      return null;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (
+        fetchSeq === ordersConfigFetchSeq &&
+        resetSeq === ordersConfigResetSeq &&
+        get().activeProfileId === activeProfileId &&
+        get().activeStateId === activeStateId
+      ) {
+        set({ isLoadingOrdersConfig: false, lastError: message });
+      }
+      return null;
+    }
+  },
+
+  updateOrdersConfig: async (req: UpdatePIOConfigRequest) => {
+    const { activeProfileId, activeStateId } = get();
+    if (!activeProfileId) {
+      throw new Error('Cannot update order config: no active profile.');
+    }
+
+    const resetSeq = ordersConfigResetSeq;
+    set({ isUpdatingOrdersConfig: true, lastError: null });
+
+    try {
+      const res = await api.updateOrdersConfig(activeProfileId, req);
+      if (
+        resetSeq === ordersConfigResetSeq &&
+        get().activeProfileId === activeProfileId &&
+        get().activeStateId === activeStateId
+      ) {
+        ordersConfigFetchSeq += 1;
+        set({
+          ordersConfig: res,
+          ...(res.snapshot ? { snapshot: res.snapshot } : {}),
+          isUpdatingOrdersConfig: false,
+          dataRevision: get().dataRevision + 1,
+          lastError: null,
+        });
+        void get().fetchTimeline();
+      } else {
+        set({ isUpdatingOrdersConfig: false });
+      }
+      return res;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      set({ isUpdatingOrdersConfig: false, lastError: message });
+      throw err;
+    }
   },
 
   fetchTimeline: async (maxPoints?: number) => {
