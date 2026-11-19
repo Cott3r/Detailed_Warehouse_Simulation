@@ -70,3 +70,20 @@
 
 ### Constraints
 - Always run Section 4 pre-flight validation before invoking any solver adapter and Section 3/4 outbound schedule verification before committing any bucket execution in the rolling-horizon orchestrator.
+
+---
+
+## Phase 4 Decisions (Milestone v4.0)
+
+**Date:** 2026-11-19
+
+### Scope
+- Phase 4 delivers the user-facing CLI runner, canonical YAML scenario fixtures (including the exact Section 5.1/5.2 `SKU_A`/`SKU_B` example and rolling-horizon scenarios), and the full compliance `pytest` suite against `warehouse_solver_interface_requirements.md`.
+
+### Approach
+- **ADR-V4-13 (CLI Subcommands & Dual Entry Points):** Expose `validate-inbound`, `verify-schedule`, `run-single-shot`, `run-rolling-horizon`, and `baseline-optimizer` (`stdin` $\rightarrow$ `stdout` JSON pipe solver wrapping `DeterministicBaselineSolverAdapter`) via both `python -m simplified_warehouse_sim` (`__main__.py`) and the `simplified-warehouse-sim` console script (`[project.scripts]` in `pyproject.toml`).
+- **ADR-V4-14 (YAML-Only Scenario Configuration Files):** Scenario configuration files (`load_scenario` / `simplified_warehouse_sim/scenarios/*.yaml`) must use **YAML format only** (`.yaml` / `.yml`, consistent with `warehouse_sim/config/*.yaml`), while the solver wire boundary (`CLISolverAdapter` `stdin`/`stdout` pipe and Section 5.1/5.2 payload serialization) remains JSON as required by `warehouse_solver_interface_requirements.md`. Bundle canonical YAML scenarios under `simplified_warehouse_sim/scenarios/` (including the exact Section 5.1/5.2 `SKU_A`/`SKU_B` reference scenario and a multi-step rolling-horizon scenario).
+- **ADR-V4-15 (Structured JSON CLI Output & Deterministic Exit Codes):** CLI commands emit structured JSON results to `stdout` (or `--output <path>`) and use deterministic exit codes: `0` (success / valid), `1` (CLI usage, file, or scenario config error), `2` (Section 4 pre-flight validation failure), `3` (Section 3/4 outbound schedule verification failure), and `4` (external solver execution failure).
+
+### Constraints
+- Keep `simplified_warehouse_sim` scenario inputs YAML-only while validating and emitting strict JSON at the solver interface boundary.
