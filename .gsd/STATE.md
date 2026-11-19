@@ -1,17 +1,21 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-19 18:15
+> **Last Updated**: 2026-11-19 18:25
 > **Milestone**: `v5.0` — Modifiable & Exact Picking Order (PIO) Generation (`warehouse_sim`)
 
 ## Current Position
 - **Milestone**: `v5.0` — Modifiable & Exact Picking Order (PIO) Generation (`warehouse_sim`)
-- **Phase**: `1` (completed)
-- **Task**: All tasks complete (`4/4` plans, `10/10` tasks, `12/12` must-haves verified)
-- **Status**: Verified
+- **Phase**: `2` — `SimulationManager` Service & FastAPI Backend API
+- **Task**: Planning complete (`1-PLAN.md`..`4-PLAN.md` across 3 waves)
+- **Status**: Ready for execution
 
 ## Last Session Summary
-- Phase 1 (`Core Modifiable & Exact PIO Generation Engine`) executed successfully across 3 waves (`1-PLAN.md`..`4-PLAN.md`, 4 plans, 10 tasks completed) and verified by `gsd-verifier` (`12/12` must-haves verified in `.gsd/phases/1/VERIFICATION.md`).
-- Extended `PIOGeneratorConfig` (`ExactOrderLineSpec`, `ExactOrderSpec`, `auto_generate_pios`, `auto_wave_batch_size`, `auto_mode`, `exact_orders`, `exact_wave_queue`, `queue_exhausted_behavior`), `SimulationState` (`pio_config_json`, `exact_wave_cursor`, SQLite migration, checkpointing, digest), `PickingOrderGenerator` (`ExactOrderStrategy`, `generate_exact_orders()`, `generate_wave()`), and `SCPEngine`/`StateBootstrapper` (`update_pio_config()`, live interval rescheduling, deterministic checkpoint/rewind/genesis).
+- Researched and planned Phase 2 (`SimulationManager` Service & FastAPI Backend API):
+  - `1-PLAN.md` (wave 1): Add `SimulationManager` PIO config DTOs, lifecycle `_config` sync, `get_pio_config`, `update_pio_config`, and extended `trigger_pio_batch`.
+  - `2-PLAN.md` (wave 2): Add `SimulationManager` integration tests for PIO config updates, exact/statistical batches, queue exhaustion, and rewind/resume parity.
+  - `3-PLAN.md` (wave 2): Add backend Pydantic schemas, `ProfileRunner` WS broadcasts on order/config updates, and `GET`/`PUT`/`POST` FastAPI routes with 422 mapping.
+  - `4-PLAN.md` (wave 3): Add backend schema tests, FastAPI TestClient/SQLite REST & paused WS broadcast integration tests, and regression suites.
+- Phase 1 (`Core Modifiable & Exact PIO Generation Engine`) completed and verified (`12/12` must-haves).
 
 ## In-Progress Work
 - None
@@ -20,4 +24,4 @@
 - None
 
 ## Next Steps
-1. Proceed to Phase 2: `/plan 2` (`SimulationManager` Service & FastAPI Backend API).
+1. Run `/execute 2` to execute Phase 2 plans (`SimulationManager` Service & FastAPI Backend API).
