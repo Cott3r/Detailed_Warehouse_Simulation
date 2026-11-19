@@ -658,6 +658,11 @@ class PickingOrderGenerator:
         self.config = config
         self.strategy: BasePIOGenerationStrategy = PIOStrategyRegistry.create(config, rng)
 
+    @property
+    def rng(self) -> np.random.Generator:
+        """Returns the PRNG instance managed by the active strategy."""
+        return self.strategy.rng
+
     def export_rng_state(self) -> str:
         """Serializes current PRNG state to JSON."""
         return self.strategy.export_rng_state()
@@ -711,6 +716,62 @@ class PickingOrderGenerator:
             picking_reserve_to_station_transit_s=picking_reserve_to_station_transit_s,
         )
 
+    def _persist_generated_orders(
+        self,
+        uow: UnitOfWork,
+        state: SimulationState,
+        generated: list[tuple[PickingOrder, list[PickingOrderLine]]],
+        advance_rng: bool,
+        event_extra: Optional[dict[str, Any]] = None,
+    ) -> list[PickingOrder]:
+        """Assign deterministic IDs, persist generated PickingOrders/Lines, and record PIO_BATCH_GENERATED."""
+        persisted_orders: list[PickingOrder] = []
+        for order, lines in generated:
+            order_id, pio_seq = uow.states.generate_deterministic_id(state, "PIO")
+            order.id = order_id
+            order.state_id = state.id
+            order.pio_number = f"PIO-{pio_seq:06d}"
+
+            persisted_lines: list[PickingOrderLine] = []
+            for line in lines:
+                line_id, _pol_seq = uow.states.generate_deterministic_id(state, "POL")
+                line.id = line_id
+                line.state_id = state.id
+                line.pio_id = order.id
+                uow.orders.save_picking_order_line(line)
+                persisted_lines.append(line)
+
+            order.lines = persisted_lines
+            uow.orders.save_picking_order(order)
+            persisted_orders.append(order)
+
+        if advance_rng and not isinstance(self.strategy, ExactOrderStrategy):
+            state.rng_state_json = self.export_rng_state()
+
+        event_seq = uow.states.next_event_sequence_id(state)
+        uow.states.save(state)
+
+        payload: dict[str, Any] = {
+            "orders_generated": len(persisted_orders),
+            "order_numbers": [o.pio_number for o in persisted_orders],
+        }
+        if event_extra:
+            payload.update(event_extra)
+
+        event_record = SimulationEventRecord(
+            id=uuid5(state.id, f"EVENT:{event_seq}"),
+            state_id=state.id,
+            sequence_id=event_seq,
+            sim_time=state.sim_time,
+            priority=10,
+            event_type="PIO_BATCH_GENERATED",
+            payload_json=json.dumps(payload),
+        )
+        uow.states.save_event(event_record)
+        uow.session.flush()
+
+        return persisted_orders
+
     def generate_and_persist(
         self,
         uow: UnitOfWork,
@@ -728,44 +789,111 @@ class PickingOrderGenerator:
 
         context = self.build_context(uow.session, state, config)
         generated = self.strategy.generate_orders(context, batch_size=batch_size)
-
-        persisted_orders: list[PickingOrder] = []
-        for order, lines in generated:
-            order_id, pio_seq = uow.states.generate_deterministic_id(state, "PIO")
-            order.id = order_id
-            order.state_id = state.id
-            order.pio_number = f"PIO-{pio_seq:06d}"
-
-            persisted_lines: list[PickingOrderLine] = []
-            for line in lines:
-                line_id, pol_seq = uow.states.generate_deterministic_id(state, "POL")
-                line.id = line_id
-                line.state_id = state.id
-                line.pio_id = order.id
-                uow.orders.save_picking_order_line(line)
-                persisted_lines.append(line)
-
-            order.lines = persisted_lines
-            uow.orders.save_picking_order(order)
-            persisted_orders.append(order)
-
-        state.rng_state_json = self.export_rng_state()
-        uow.states.save(state)
-
-        event_seq = uow.states.next_event_sequence_id(state)
-        event_record = SimulationEventRecord(
-            id=uuid5(state.id, f"EVENT:{event_seq}"),
-            state_id=state.id,
-            sequence_id=event_seq,
-            sim_time=state.sim_time,
-            priority=10,
-            event_type="PIO_BATCH_GENERATED",
-            payload_json=json.dumps({
-                "orders_generated": len(persisted_orders),
-                "order_numbers": [o.pio_number for o in persisted_orders],
-            }),
+        advance_rng = not isinstance(self.strategy, ExactOrderStrategy)
+        return self._persist_generated_orders(
+            uow=uow,
+            state=state,
+            generated=generated,
+            advance_rng=advance_rng,
         )
-        uow.states.save_event(event_record)
-        uow.session.flush()
 
-        return persisted_orders
+    def generate_exact_orders(
+        self,
+        uow: UnitOfWork,
+        state_id: UUID,
+        config: WarehouseConfig,
+        exact_orders: Sequence[ExactOrderSpec],
+    ) -> list[PickingOrder]:
+        """Generates and persists explicit PickingOrders without perturbing statistical PRNG state."""
+        if not exact_orders:
+            raise ValueError("exact_orders must contain at least one ExactOrderSpec.")
+
+        state = uow.states.get_by_id(state_id)
+        if state is None:
+            raise ValueError(f"SimulationState with id '{state_id}' not found.")
+
+        context = self.build_context(uow.session, state, config)
+        exact_strategy = ExactOrderStrategy(config.pio_generator, self.rng)
+        generated = exact_strategy.generate_from_specs(context, exact_orders)
+        return self._persist_generated_orders(
+            uow=uow,
+            state=state,
+            generated=generated,
+            advance_rng=False,
+            event_extra={"mode": "exact"},
+        )
+
+    def generate_wave(
+        self,
+        uow: UnitOfWork,
+        state_id: UUID,
+        config: WarehouseConfig,
+        batch_size: Optional[int] = None,
+    ) -> tuple[list[PickingOrder], bool]:
+        """Dispatches one automatic PIO generation wave and returns (orders, should_continue)."""
+        state = uow.states.get_by_id(state_id)
+        if state is None:
+            raise ValueError(f"SimulationState with id '{state_id}' not found.")
+
+        pio_cfg = config.pio_generator
+
+        if pio_cfg.auto_mode == "statistical":
+            orders = self.generate_and_persist(uow, state_id, config, batch_size=batch_size)
+            return orders, True
+
+        if pio_cfg.auto_mode == "exact_repeat":
+            if not pio_cfg.exact_orders:
+                return [], True
+            context = self.build_context(uow.session, state, config)
+            exact_strategy = ExactOrderStrategy(pio_cfg, self.rng)
+            generated = exact_strategy.generate_from_specs(context, pio_cfg.exact_orders)
+            orders = self._persist_generated_orders(
+                uow=uow,
+                state=state,
+                generated=generated,
+                advance_rng=False,
+                event_extra={"mode": "exact_repeat"},
+            )
+            return orders, True
+
+        if pio_cfg.auto_mode == "exact_queue":
+            cursor = state.exact_wave_cursor
+            queue = pio_cfg.exact_wave_queue
+            if cursor < len(queue):
+                context = self.build_context(uow.session, state, config)
+                exact_strategy = ExactOrderStrategy(pio_cfg, self.rng)
+                generated = exact_strategy.generate_from_specs(context, queue[cursor])
+                orders = self._persist_generated_orders(
+                    uow=uow,
+                    state=state,
+                    generated=generated,
+                    advance_rng=False,
+                    event_extra={"mode": "exact_queue", "wave_index": cursor},
+                )
+                state.exact_wave_cursor = cursor + 1
+                uow.states.save(state)
+                uow.session.flush()
+                should_continue = not (
+                    state.exact_wave_cursor >= len(queue)
+                    and pio_cfg.queue_exhausted_behavior == "stop"
+                )
+                return orders, should_continue
+
+            if pio_cfg.queue_exhausted_behavior == "fallback_statistical":
+                if isinstance(self.strategy, ExactOrderStrategy):
+                    fallback_cfg = pio_cfg.model_copy(
+                        update={"strategy_name": "statistical_multi_sku"}
+                    )
+                    fallback_gen = PickingOrderGenerator(fallback_cfg, self.rng)
+                    orders = fallback_gen.generate_and_persist(
+                        uow, state_id, config, batch_size=batch_size
+                    )
+                else:
+                    orders = self.generate_and_persist(
+                        uow, state_id, config, batch_size=batch_size
+                    )
+                return orders, True
+
+            return [], False
+
+        raise ValueError(f"Unsupported pio_generator.auto_mode '{pio_cfg.auto_mode}'.")
