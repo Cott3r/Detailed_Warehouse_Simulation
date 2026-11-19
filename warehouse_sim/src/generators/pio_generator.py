@@ -10,14 +10,14 @@ from __future__ import annotations
 import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Callable, ClassVar, Optional, TypeVar
+from typing import Any, Callable, ClassVar, Iterable, Optional, Sequence, TypeVar
 from uuid import UUID, uuid5
 
 import numpy as np
 
 from sqlmodel import Session, select
 
-from warehouse_sim.src.config_schema import PIOGeneratorConfig, WarehouseConfig
+from warehouse_sim.src.config_schema import ExactOrderSpec, PIOGeneratorConfig, WarehouseConfig
 from warehouse_sim.src.database import UnitOfWork
 from warehouse_sim.src.models import (
     IncompatibleCubatureError,
@@ -39,6 +39,7 @@ __all__ = [
     "PIOStrategyRegistry",
     "StatisticalMultiSKUStrategy",
     "ABCVelocityWeightedStrategy",
+    "ExactOrderStrategy",
     "PickingOrderGenerator",
     "sample_distribution",
     "UnknownPIOStrategyError",
@@ -167,6 +168,185 @@ class PIOStrategyRegistry:
         return strategy_cls(config=config, rng=rng)
 
 
+def _validate_items_cubature(
+    items: Iterable[Item],
+    pkvs_by_item_id: dict[UUID, list[PackagingVersion]],
+    target_cubature: LoadingUnitCubature,
+) -> None:
+    """Ensures that no single case exceeds the target cubature's volume or weight capacity."""
+    max_vol = target_cubature.max_load_volume_m3 + 1e-6
+    max_wt = target_cubature.max_weight_kg + 1e-6
+
+    for item in items:
+        if item.weight_kg_per_case > max_wt:
+            raise IncompatibleCubatureError(
+                f"Item '{item.item_number}' case weight ({item.weight_kg_per_case:.3f} kg) "
+                f"exceeds target cubature '{target_cubature.name}' max_weight_kg "
+                f"({target_cubature.max_weight_kg:.3f} kg)"
+            )
+        pkvs = pkvs_by_item_id.get(item.id, [])
+        for pkv in pkvs:
+            if pkv.case_volume_m3 > max_vol:
+                raise IncompatibleCubatureError(
+                    f"Item '{item.item_number}' PKV '{pkv.version_code}' case volume "
+                    f"({pkv.case_volume_m3:.6f} m3) exceeds target cubature "
+                    f"'{target_cubature.name}' max_load_volume_m3 "
+                    f"({target_cubature.max_load_volume_m3:.6f} m3)"
+                )
+
+
+def _resolve_default_pkv(
+    item: Item,
+    pkvs: Sequence[PackagingVersion],
+) -> PackagingVersion:
+    """Resolve an item's default PackagingVersion or fall back to canonical first PKV."""
+    sorted_pkvs = sorted(pkvs, key=lambda p: p.version_code)
+    if item.default_pkv_id is not None:
+        for pkv in sorted_pkvs:
+            if pkv.id == item.default_pkv_id:
+                return pkv
+    if sorted_pkvs:
+        return sorted_pkvs[0]
+    raise ValueError(f"Item '{item.item_number}' has no packaging version.")
+
+
+def _pack_pattern_key(
+    cand: tuple[Item, PackagingVersion, int],
+) -> tuple[float, float, float, str]:
+    """Deterministic pack-pattern sort key (densest/heaviest first, tie-broken by item_number)."""
+    cand_item, cand_pkv, _ = cand
+    density = cand_item.weight_kg_per_case / max(1e-9, cand_pkv.case_volume_m3)
+    layer_weight = cand_pkv.cases_per_layer * cand_item.weight_kg_per_case
+    return (
+        -round(density, 6),
+        -round(layer_weight, 6),
+        -round(cand_pkv.case_volume_m3, 6),
+        cand_item.item_number,
+    )
+
+
+def _partition_candidates_into_pallets(
+    sorted_candidates: Sequence[tuple[Item, PackagingVersion, int]],
+    max_vol: float,
+    max_wt: float,
+    overflow_mode: str,
+) -> list[list[tuple[Item, PackagingVersion, int]]]:
+    """Partition pre-sorted (Item, PackagingVersion, cases) candidates into cubature-feasible pallets."""
+    pallets: list[list[tuple[Item, PackagingVersion, int]]] = []
+    if overflow_mode == "cap":
+        current_vol = 0.0
+        current_wt = 0.0
+        capped_lines: list[tuple[Item, PackagingVersion, int]] = []
+        for cand_item, cand_pkv, cases in sorted_candidates:
+            rem_vol = max_vol - current_vol
+            rem_wt = max_wt - current_wt
+            if rem_vol <= 1e-9 or rem_wt <= 1e-9:
+                continue
+            case_vol = cand_pkv.case_volume_m3
+            case_wt = cand_item.weight_kg_per_case
+            fit_vol = int((rem_vol + 1e-6) / case_vol)
+            fit_wt = int((rem_wt + 1e-6) / case_wt)
+            fit_cases = min(cases, fit_vol, fit_wt)
+            if fit_cases > 0:
+                capped_lines.append((cand_item, cand_pkv, fit_cases))
+                current_vol += fit_cases * case_vol
+                current_wt += fit_cases * case_wt
+        if capped_lines:
+            pallets.append(capped_lines)
+    elif overflow_mode == "split":
+        current_vol = 0.0
+        current_wt = 0.0
+        current_pallet_lines: list[tuple[Item, PackagingVersion, int]] = []
+        for cand_item, cand_pkv, cases in sorted_candidates:
+            cases_remaining = cases
+            case_vol = cand_pkv.case_volume_m3
+            case_wt = cand_item.weight_kg_per_case
+            while cases_remaining > 0:
+                rem_vol = max_vol - current_vol
+                rem_wt = max_wt - current_wt
+                fit_vol = int((rem_vol + 1e-6) / case_vol)
+                fit_wt = int((rem_wt + 1e-6) / case_wt)
+                fit_cases = min(cases_remaining, fit_vol, fit_wt)
+                if fit_cases > 0:
+                    current_pallet_lines.append((cand_item, cand_pkv, fit_cases))
+                    current_vol += fit_cases * case_vol
+                    current_wt += fit_cases * case_wt
+                    cases_remaining -= fit_cases
+                if cases_remaining > 0:
+                    if current_pallet_lines:
+                        pallets.append(current_pallet_lines)
+                        current_pallet_lines = []
+                        current_vol = 0.0
+                        current_wt = 0.0
+                    elif fit_cases == 0:
+                        raise IncompatibleCubatureError(
+                            f"Item '{cand_item.item_number}' single case cannot fit into target cubature "
+                            f"(vol={case_vol:.6f} m3 vs {max_vol:.6f} m3, wt={case_wt:.3f} kg vs {max_wt:.3f} kg)"
+                        )
+        if current_pallet_lines:
+            pallets.append(current_pallet_lines)
+    else:
+        raise ValueError(
+            f"Unsupported cubature_overflow_mode '{overflow_mode}'. Must be 'split' or 'cap'."
+        )
+    return pallets
+
+
+def _build_picking_order_from_pallet(
+    context: PIOGenerationContext,
+    pallet_lines: Sequence[tuple[Item, PackagingVersion, int]],
+    order_counter: int,
+    planned_start_lead_time_s: float,
+    staging_slack_time_s: float,
+) -> tuple[PickingOrder, list[PickingOrderLine]]:
+    """Build a PickingOrder and pack-pattern sorted PickingOrderLines from one pallet."""
+    order_id = uuid5(context.state_id, f"PIO:{order_counter}")
+
+    # Ensure strict pack-pattern sort on this pallet
+    sorted_pallet = sorted(pallet_lines, key=_pack_pattern_key)
+    order_lines: list[PickingOrderLine] = []
+    for seq_idx, (cand_item, cand_pkv, cases) in enumerate(sorted_pallet):
+        line_id = uuid5(order_id, f"POL:{seq_idx + 1}")
+        line = PickingOrderLine(
+            id=line_id,
+            state_id=context.state_id,
+            pio_id=order_id,
+            item_id=cand_item.id,
+            pkv_id=cand_pkv.id,
+            cases_required=cases,
+            cases_allocated_in_reserve=0,
+            cases_picked=0,
+            sequence_index=seq_idx,
+        )
+        order_lines.append(line)
+
+    total_cases = sum(l.cases_required for l in order_lines)
+    planned_start = round(context.current_sim_time + planned_start_lead_time_s, 6)
+    est_duration = round(
+        total_cases * context.fastest_picking_case_time_s
+        + context.picking_reserve_to_station_transit_s,
+        6,
+    )
+    planned_finish = round(planned_start + est_duration, 6)
+    latest_finish = round(planned_finish + staging_slack_time_s, 6)
+
+    order = PickingOrder(
+        id=order_id,
+        state_id=context.state_id,
+        pio_number=f"PIO-{order_counter:06d}",
+        target_cubature_id=context.target_cubature.id,
+        status=OrderStatus.PLANNED,
+        total_cases_required=total_cases,
+        total_cases_picked=0,
+        planned_start_time=planned_start,
+        estimated_duration=est_duration,
+        planned_finish_time=planned_finish,
+        latest_finish_time=latest_finish,
+        lines=order_lines,
+    )
+    return order, order_lines
+
+
 @PIOStrategyRegistry.register("statistical_multi_sku")
 class StatisticalMultiSKUStrategy(BasePIOGenerationStrategy):
     """Default statistical multi-SKU PIO generation strategy.
@@ -178,25 +358,11 @@ class StatisticalMultiSKUStrategy(BasePIOGenerationStrategy):
 
     def _validate_cubature(self, context: PIOGenerationContext) -> None:
         """Ensures that no single case exceeds the target cubature's volume or weight capacity."""
-        max_vol = context.target_cubature.max_load_volume_m3 + 1e-6
-        max_wt = context.target_cubature.max_weight_kg + 1e-6
-
-        for item in context.available_items:
-            if item.weight_kg_per_case > max_wt:
-                raise IncompatibleCubatureError(
-                    f"Item '{item.item_number}' case weight ({item.weight_kg_per_case:.3f} kg) "
-                    f"exceeds target cubature '{context.target_cubature.name}' max_weight_kg "
-                    f"({context.target_cubature.max_weight_kg:.3f} kg)"
-                )
-            pkvs = context.pkvs_by_item_id.get(item.id, [])
-            for pkv in pkvs:
-                if pkv.case_volume_m3 > max_vol:
-                    raise IncompatibleCubatureError(
-                        f"Item '{item.item_number}' PKV '{pkv.version_code}' case volume "
-                        f"({pkv.case_volume_m3:.6f} m3) exceeds target cubature "
-                        f"'{context.target_cubature.name}' max_load_volume_m3 "
-                        f"({context.target_cubature.max_load_volume_m3:.6f} m3)"
-                    )
+        _validate_items_cubature(
+            context.available_items,
+            context.pkvs_by_item_id,
+            context.target_cubature,
+        )
 
     def _select_skus(
         self,
@@ -225,12 +391,15 @@ class StatisticalMultiSKUStrategy(BasePIOGenerationStrategy):
             for item in sorted_items
         }
 
-        # Wave sizing: if batch_size not provided, calculate from simultaneous_items_picked
+        # Wave sizing: explicit batch_size > auto_wave_batch_size > simultaneous_items_picked heuristic
         if batch_size is None:
-            effective_batch_size = max(
-                1,
-                int(round(self.config.simultaneous_items_picked / self.config.avg_items_needed_per_order)),
-            )
+            if self.config.auto_wave_batch_size is not None:
+                effective_batch_size = max(1, int(self.config.auto_wave_batch_size))
+            else:
+                effective_batch_size = max(
+                    1,
+                    int(round(self.config.simultaneous_items_picked / self.config.avg_items_needed_per_order)),
+                )
         else:
             effective_batch_size = max(1, int(batch_size))
 
@@ -239,17 +408,6 @@ class StatisticalMultiSKUStrategy(BasePIOGenerationStrategy):
         ).lower().strip()
         max_vol = context.target_cubature.max_load_volume_m3
         max_wt = context.target_cubature.max_weight_kg
-
-        def _pack_pattern_key(cand: tuple[Item, PackagingVersion, int]):
-            cand_item, cand_pkv, _ = cand
-            density = cand_item.weight_kg_per_case / max(1e-9, cand_pkv.case_volume_m3)
-            layer_weight = cand_pkv.cases_per_layer * cand_item.weight_kg_per_case
-            return (
-                -round(density, 6),
-                -round(layer_weight, 6),
-                -round(cand_pkv.case_volume_m3, 6),
-                cand_item.item_number,
-            )
 
         results: list[tuple[PickingOrder, list[PickingOrderLine]]] = []
         order_counter = order_offset
@@ -270,17 +428,7 @@ class StatisticalMultiSKUStrategy(BasePIOGenerationStrategy):
             line_candidates: list[tuple[Item, PackagingVersion, int]] = []
             for item in chosen_items:
                 pkvs = sorted_pkvs_by_item_id.get(item.id, [])
-                resolved_pkv: Optional[PackagingVersion] = None
-                if item.default_pkv_id is not None:
-                    for pkv in pkvs:
-                        if pkv.id == item.default_pkv_id:
-                            resolved_pkv = pkv
-                            break
-                if resolved_pkv is None and pkvs:
-                    resolved_pkv = pkvs[0]
-
-                if resolved_pkv is None:
-                    raise ValueError(f"Item '{item.item_number}' has no packaging version.")
+                resolved_pkv = _resolve_default_pkv(item, pkvs)
 
                 cases_required = sample_distribution(
                     self.rng,
@@ -294,107 +442,22 @@ class StatisticalMultiSKUStrategy(BasePIOGenerationStrategy):
             sorted_candidates = sorted(line_candidates, key=_pack_pattern_key)
 
             # Partition into pallets based on cubature overflow_mode
-            pallets: list[list[tuple[Item, PackagingVersion, int]]] = []
-            if overflow_mode == "cap":
-                current_vol = 0.0
-                current_wt = 0.0
-                capped_lines: list[tuple[Item, PackagingVersion, int]] = []
-                for cand_item, cand_pkv, cases in sorted_candidates:
-                    rem_vol = max_vol - current_vol
-                    rem_wt = max_wt - current_wt
-                    if rem_vol <= 1e-9 or rem_wt <= 1e-9:
-                        continue
-                    case_vol = cand_pkv.case_volume_m3
-                    case_wt = cand_item.weight_kg_per_case
-                    fit_vol = int((rem_vol + 1e-6) / case_vol)
-                    fit_wt = int((rem_wt + 1e-6) / case_wt)
-                    fit_cases = min(cases, fit_vol, fit_wt)
-                    if fit_cases > 0:
-                        capped_lines.append((cand_item, cand_pkv, fit_cases))
-                        current_vol += fit_cases * case_vol
-                        current_wt += fit_cases * case_wt
-                if capped_lines:
-                    pallets.append(capped_lines)
-            elif overflow_mode == "split":
-                current_vol = 0.0
-                current_wt = 0.0
-                current_pallet_lines: list[tuple[Item, PackagingVersion, int]] = []
-                for cand_item, cand_pkv, cases in sorted_candidates:
-                    cases_remaining = cases
-                    case_vol = cand_pkv.case_volume_m3
-                    case_wt = cand_item.weight_kg_per_case
-                    while cases_remaining > 0:
-                        rem_vol = max_vol - current_vol
-                        rem_wt = max_wt - current_wt
-                        fit_vol = int((rem_vol + 1e-6) / case_vol)
-                        fit_wt = int((rem_wt + 1e-6) / case_wt)
-                        fit_cases = min(cases_remaining, fit_vol, fit_wt)
-                        if fit_cases > 0:
-                            current_pallet_lines.append((cand_item, cand_pkv, fit_cases))
-                            current_vol += fit_cases * case_vol
-                            current_wt += fit_cases * case_wt
-                            cases_remaining -= fit_cases
-                        if cases_remaining > 0:
-                            if current_pallet_lines:
-                                pallets.append(current_pallet_lines)
-                                current_pallet_lines = []
-                                current_vol = 0.0
-                                current_wt = 0.0
-                if current_pallet_lines:
-                    pallets.append(current_pallet_lines)
-            else:
-                raise ValueError(
-                    f"Unsupported cubature_overflow_mode '{overflow_mode}'. Must be 'split' or 'cap'."
-                )
+            pallets = _partition_candidates_into_pallets(
+                sorted_candidates=sorted_candidates,
+                max_vol=max_vol,
+                max_wt=max_wt,
+                overflow_mode=overflow_mode,
+            )
 
             # Build PickingOrder and PickingOrderLine objects for each resulting pallet
             for pallet_lines in pallets:
                 order_counter += 1
-                order_id = uuid5(context.state_id, f"PIO:{order_counter}")
-
-                # Ensure strict pack-pattern sort on this pallet
-                sorted_pallet = sorted(pallet_lines, key=_pack_pattern_key)
-                order_lines: list[PickingOrderLine] = []
-                for seq_idx, (cand_item, cand_pkv, cases) in enumerate(sorted_pallet):
-                    line_id = uuid5(order_id, f"POL:{seq_idx + 1}")
-                    line = PickingOrderLine(
-                        id=line_id,
-                        state_id=context.state_id,
-                        pio_id=order_id,
-                        item_id=cand_item.id,
-                        pkv_id=cand_pkv.id,
-                        cases_required=cases,
-                        cases_allocated_in_reserve=0,
-                        cases_picked=0,
-                        sequence_index=seq_idx,
-                    )
-                    order_lines.append(line)
-
-                total_cases = sum(l.cases_required for l in order_lines)
-                planned_start = round(
-                    context.current_sim_time + self.config.planned_start_lead_time_s, 6
-                )
-                est_duration = round(
-                    total_cases * context.fastest_picking_case_time_s
-                    + context.picking_reserve_to_station_transit_s,
-                    6,
-                )
-                planned_finish = round(planned_start + est_duration, 6)
-                latest_finish = round(planned_finish + self.config.staging_slack_time_s, 6)
-
-                order = PickingOrder(
-                    id=order_id,
-                    state_id=context.state_id,
-                    pio_number=f"PIO-{order_counter:06d}",
-                    target_cubature_id=context.target_cubature.id,
-                    status=OrderStatus.PLANNED,
-                    total_cases_required=total_cases,
-                    total_cases_picked=0,
-                    planned_start_time=planned_start,
-                    estimated_duration=est_duration,
-                    planned_finish_time=planned_finish,
-                    latest_finish_time=latest_finish,
-                    lines=order_lines,
+                order, order_lines = _build_picking_order_from_pallet(
+                    context=context,
+                    pallet_lines=pallet_lines,
+                    order_counter=order_counter,
+                    planned_start_lead_time_s=self.config.planned_start_lead_time_s,
+                    staging_slack_time_s=self.config.staging_slack_time_s,
                 )
                 results.append((order, order_lines))
 
@@ -481,6 +544,103 @@ class ABCVelocityWeightedStrategy(StatisticalMultiSKUStrategy):
             p=item_probs,
         )
         return [sorted_items[i] for i in chosen_indices]
+
+
+@PIOStrategyRegistry.register("exact_orders", "exact")
+class ExactOrderStrategy(BasePIOGenerationStrategy):
+    """Deterministic exact SKU and case-count PIO generation strategy.
+
+    Generates picking orders directly from ExactOrderSpec definitions without
+    consuming or modifying the PCG64 PRNG stream.
+    """
+
+    def generate_from_specs(
+        self,
+        context: PIOGenerationContext,
+        specs: Sequence[ExactOrderSpec],
+        order_offset: int = 0,
+    ) -> list[tuple[PickingOrder, list[PickingOrderLine]]]:
+        """Generate PickingOrders and PickingOrderLines from explicit ExactOrderSpec definitions."""
+        if not specs:
+            return []
+
+        items_by_number = {it.item_number: it for it in context.available_items}
+        overflow_mode = str(
+            self.config.custom_options.get(
+                "cubature_overflow_mode",
+                context.config.custom_options.get("cubature_overflow_mode", "split"),
+            )
+        ).lower().strip()
+        max_vol = context.target_cubature.max_load_volume_m3
+        max_wt = context.target_cubature.max_weight_kg
+
+        results: list[tuple[PickingOrder, list[PickingOrderLine]]] = []
+        order_counter = order_offset
+
+        for spec in specs:
+            aggregated_cases: dict[str, int] = {}
+            for line in spec.lines:
+                aggregated_cases[line.item_number] = (
+                    aggregated_cases.get(line.item_number, 0) + line.cases_needed
+                )
+
+            line_candidates: list[tuple[Item, PackagingVersion, int]] = []
+            for item_number, cases_needed in aggregated_cases.items():
+                item = items_by_number.get(item_number)
+                if item is None:
+                    raise ValueError(
+                        f"Unknown SKU item_number '{item_number}' in exact order specification."
+                    )
+                resolved_pkv = _resolve_default_pkv(item, context.pkvs_by_item_id.get(item.id, []))
+                _validate_items_cubature(
+                    [item],
+                    {item.id: [resolved_pkv]},
+                    context.target_cubature,
+                )
+                line_candidates.append((item, resolved_pkv, cases_needed))
+
+            sorted_candidates = sorted(line_candidates, key=_pack_pattern_key)
+            pallets = _partition_candidates_into_pallets(
+                sorted_candidates=sorted_candidates,
+                max_vol=max_vol,
+                max_wt=max_wt,
+                overflow_mode=overflow_mode,
+            )
+
+            lead_time_s = (
+                spec.planned_start_lead_time_s
+                if spec.planned_start_lead_time_s is not None
+                else context.config.planned_start_lead_time_s
+            )
+            slack_time_s = (
+                spec.staging_slack_time_s
+                if spec.staging_slack_time_s is not None
+                else context.config.staging_slack_time_s
+            )
+
+            for pallet_lines in pallets:
+                order_counter += 1
+                order, order_lines = _build_picking_order_from_pallet(
+                    context=context,
+                    pallet_lines=pallet_lines,
+                    order_counter=order_counter,
+                    planned_start_lead_time_s=lead_time_s,
+                    staging_slack_time_s=slack_time_s,
+                )
+                results.append((order, order_lines))
+
+        return results
+
+    def generate_orders(
+        self,
+        context: PIOGenerationContext,
+        batch_size: Optional[int] = None,
+        order_offset: int = 0,
+    ) -> list[tuple[PickingOrder, list[PickingOrderLine]]]:
+        specs = self.config.exact_orders
+        if batch_size is not None:
+            specs = specs[: max(0, int(batch_size))]
+        return self.generate_from_specs(context, specs, order_offset=order_offset)
 
 
 class PickingOrderGenerator:
