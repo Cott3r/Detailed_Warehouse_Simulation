@@ -1,3 +1,3 @@
 # TODO.md
 
-- [ ] Run `/execute 1` to execute Phase 1 of Milestone `v5.0` (`Core Modifiable & Exact PIO Generation Engine`)
+- [ ] Run `/plan 2` to plan Phase 2 of Milestone `v5.0` (`SimulationManager Service & FastAPI Backend API`)

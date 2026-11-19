@@ -1,21 +1,17 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-19 17:25
+> **Last Updated**: 2026-11-19 18:15
 > **Milestone**: `v5.0` — Modifiable & Exact Picking Order (PIO) Generation (`warehouse_sim`)
 
 ## Current Position
 - **Milestone**: `v5.0` — Modifiable & Exact Picking Order (PIO) Generation (`warehouse_sim`)
-- **Phase**: `1` — Core Modifiable & Exact PIO Generation Engine
-- **Task**: Planning complete (`1-PLAN.md`..`4-PLAN.md` across 3 waves)
-- **Status**: Ready for execution
+- **Phase**: `1` (completed)
+- **Task**: All tasks complete (`4/4` plans, `10/10` tasks, `12/12` must-haves verified)
+- **Status**: Verified
 
 ## Last Session Summary
-- Researched and planned Phase 1 (`Core Modifiable & Exact PIO Generation Engine`):
-  - `1-PLAN.md` (wave 1): Extend `PIOGeneratorConfig` with `ExactOrderLineSpec`, `ExactOrderSpec`, auto-wave fields, and cross-field validation.
-  - `2-PLAN.md` (wave 1): Persist `pio_config_json` and `exact_wave_cursor` on `SimulationState` with SQLite migration, checkpointing, and digest inclusion.
-  - `3-PLAN.md` (wave 2): Implement `ExactOrderStrategy`, `auto_wave_batch_size`, and `PickingOrderGenerator.generate_exact_orders()` / `generate_wave()`.
-  - `4-PLAN.md` (wave 3): Wire `StateBootstrapper` and `SCPEngine` live `update_pio_config()`, wave mode dispatch, and deterministic checkpoint/rewind/genesis.
-- Updated `.gsd/ROADMAP.md`, `.gsd/STATE.md`, `.gsd/SPEC.md`, `.gsd/REQUIREMENTS.md`, and `.gsd/TODO.md`.
+- Phase 1 (`Core Modifiable & Exact PIO Generation Engine`) executed successfully across 3 waves (`1-PLAN.md`..`4-PLAN.md`, 4 plans, 10 tasks completed) and verified by `gsd-verifier` (`12/12` must-haves verified in `.gsd/phases/1/VERIFICATION.md`).
+- Extended `PIOGeneratorConfig` (`ExactOrderLineSpec`, `ExactOrderSpec`, `auto_generate_pios`, `auto_wave_batch_size`, `auto_mode`, `exact_orders`, `exact_wave_queue`, `queue_exhausted_behavior`), `SimulationState` (`pio_config_json`, `exact_wave_cursor`, SQLite migration, checkpointing, digest), `PickingOrderGenerator` (`ExactOrderStrategy`, `generate_exact_orders()`, `generate_wave()`), and `SCPEngine`/`StateBootstrapper` (`update_pio_config()`, live interval rescheduling, deterministic checkpoint/rewind/genesis).
 
 ## In-Progress Work
 - None
@@ -24,4 +20,4 @@
 - None
 
 ## Next Steps
-1. Run `/execute 1` to execute Phase 1 plans (`Core Modifiable & Exact PIO Generation Engine`).
+1. Proceed to Phase 2: `/plan 2` (`SimulationManager` Service & FastAPI Backend API).

@@ -18,7 +18,7 @@
 ## Phases
 
 ### Phase 1: Core Modifiable & Exact PIO Generation Engine
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 **Objective**: Extend `PIOGeneratorConfig`, `PickingOrderGenerator` / strategy registry, `SCPEngine`, and checkpoint/rewind persistence in `warehouse_sim/src/` to support exact SKU/case order specs, explicit wave batch sizes, repeating vs. queued exact auto-waves, and live modification of auto-generation state and `order_arrival_interval_s`.
 
 ### Phase 2: `SimulationManager` Service & FastAPI Backend API
