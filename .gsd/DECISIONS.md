@@ -53,3 +53,20 @@
 
 ### Constraints
 - Keep outbound verification tolerances deterministic (default `1e-6` for floating-point equalities/bounds) and preserve `I_{i,0} \in \mathbb{Z}_{\ge 0}` and `O_{i,t} \in \mathbb{Z}_{\ge 0}` invariants across rolling steps.
+
+---
+
+## Phase 3 Decisions (Milestone v4.0)
+
+**Date:** 2026-11-19
+
+### Scope
+- Phase 3 covers the external Python optimizer CLI subprocess interface, pluggable solver adapters for orchestration/testing, and the end-to-end rolling-horizon orchestrator connecting snapshot extraction, pre-computation/pre-flight validation, solver invocation, outbound schedule verification, discrete bucket execution, and trajectory logging.
+
+### Approach
+- **ADR-V4-10 (`stdin` / `stdout` JSON Pipe Mode for `CLISolverAdapter`):** `CLISolverAdapter` invokes the external Python optimizer CLI command via `subprocess.run` using **`stdin` / `stdout` JSON pipe mode only** (serializing the validated `InboundPayload` JSON to `stdin`, parsing the `OutboundPayload` JSON from `stdout`, capturing `stderr` for diagnostics, and enforcing a subprocess timeout derived from `inbound.run_metadata.time_limit_seconds` plus a configurable grace buffer).
+- **ADR-V4-11 (Outbound Auto-Enrichment Toggle in Solver Adapters):** Default `auto_enrich_outbound=True` in solver adapters so compact Section 5.2 JSON responses from the external optimizer are passed through `enrich_outbound_payload(inbound, raw_outbound)` (which populates omitted derived fields and still verifies consistency if present), while supporting `auto_enrich_outbound=False` for strict raw-JSON validation.
+- **ADR-V4-12 (Pluggable Solver Adapter Suite for Orchestration & Testing):** Provide `SolverAdapter` protocol/interface along with `CLISolverAdapter` (`stdin`/`stdout`), `StaticScheduleSolverAdapter` (pre-recorded JSON schedule replay), `CallableSolverAdapter` (in-process Python function wrapper), and `DeterministicBaselineSolverAdapter` (a deterministic, feasibility-respecting greedy replenishment heuristic that generates valid Section 3/4 outbound schedules for multi-step rolling-horizon verification without requiring an external solver process).
+
+### Constraints
+- Always run Section 4 pre-flight validation before invoking any solver adapter and Section 3/4 outbound schedule verification before committing any bucket execution in the rolling-horizon orchestrator.
