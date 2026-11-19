@@ -920,3 +920,241 @@ def test_e2e_mid_run_rewind_determinism_under_dynamic_pio_config(client: TestCli
     assert cfg_genesis_rew == genesis_cfg
 
 
+def test_e2e_exact_orders_full_physical_flow_and_replay_scrub(client: TestClient) -> None:
+    """Verifies exact orders execute end-to-end through all zones/corridors with valid REPLAY scrubbing."""
+    load_resp = client.post("/api/profiles/load", json={"profile_name": "default_warehouse"})
+    assert load_resp.status_code == 200, load_resp.text
+
+    # Disable automatic waves so only manually triggered exact orders flow through the warehouse
+    disable_resp = client.put(
+        "/api/simulation/default_warehouse/orders/config",
+        json={"auto_generate_pios": False},
+    )
+    assert disable_resp.status_code == 200, disable_resp.text
+    disable_data = disable_resp.json()
+    assert disable_data["auto_generate_pios"] is False
+    assert disable_data["next_wave_sim_time"] is None
+
+    # 1. Trigger multi-SKU exact order (satisfied from initial Picking Reserve)
+    gen_resp = client.post(
+        "/api/simulation/default_warehouse/orders/generate",
+        json={
+            "mode": "exact",
+            "exact_orders": [
+                {
+                    "lines": [
+                        {"item_number": "SKU-1001", "cases_needed": 3},
+                        {"item_number": "SKU-3002", "cases_needed": 2},
+                    ],
+                    "simultaneous_items_picked": 2,
+                    "planned_start_lead_time_s": 30.0,
+                    "staging_slack_time_s": 600.0,
+                }
+            ],
+        },
+    )
+    assert gen_resp.status_code == 200, gen_resp.text
+    gen_data = gen_resp.json()
+    assert gen_data["generated_count"] == 1
+    pio_number = gen_data["pio_numbers"][0]
+
+    transit_timestamps: list[float] = []
+    mid_stage_timestamps: list[float] = []
+    shipped_order_1: dict | None = None
+
+    for _ in range(30):  # up to 1800.0s in 60.0s increments
+        step_resp = client.post(
+            "/api/simulation/default_warehouse/control",
+            json={"action": "step", "step_seconds": 60.0},
+        )
+        assert step_resp.status_code == 200, step_resp.text
+        snap = step_resp.json()
+        t_now = snap["sim_time"]
+
+        corridors = snap["corridors"]
+        if (
+            corridors["CORRIDOR_B"]["in_transit_lus"]
+            or corridors["CORRIDOR_C"]["in_transit_lus"]
+        ):
+            transit_timestamps.append(t_now)
+
+        tl_resp = client.get("/api/simulation/default_warehouse/orders/timeline")
+        assert tl_resp.status_code == 200, tl_resp.text
+        tl_data = tl_resp.json()
+        if (
+            tl_data["counts_by_stage"]["REPACKING"] > 0
+            or tl_data["counts_by_stage"]["PICKING"] > 0
+        ):
+            mid_stage_timestamps.append(t_now)
+
+        if tl_data["counts_by_stage"]["SHIPPED"] == 1:
+            matching = [
+                o for o in tl_data["orders"] if o["pio_number"] == pio_number
+            ]
+            assert len(matching) == 1
+            if matching[0]["shipped_sim_time"] is not None:
+                shipped_order_1 = matching[0]
+                break
+
+    assert shipped_order_1 is not None, "Expected exact order 1 to reach SHIPPED stage"
+    assert shipped_order_1["shipped_sim_time"] is not None
+
+    # Inspect exact PIO entity details and Zone 5 Shipping Buffer totals
+    pio_detail_resp = client.get(
+        f"/api/simulation/default_warehouse/entities/{pio_number}"
+    )
+    assert pio_detail_resp.status_code == 200, pio_detail_resp.text
+    pio_detail = pio_detail_resp.json()
+    assert pio_detail["entity_type"] == "PIO"
+    assert pio_detail["general_info"]["status"] == "COMPLETED"
+    assert pio_detail["general_info"]["total_cases_required"] == 5
+    assert pio_detail["general_info"]["total_cases_picked"] == 5
+    assert {
+        item["item_number"]: (item["cases_required"], item["cases_picked"])
+        for item in pio_detail["items"]
+    } == {
+        "SKU-1001": (3, 3),
+        "SKU-3002": (2, 2),
+    }
+
+    z5_resp = client.get(
+        "/api/simulation/default_warehouse/zones/ZONE_5_SHIPPING_BUFFER"
+    )
+    assert z5_resp.status_code == 200, z5_resp.text
+    z5_metrics = z5_resp.json()["metrics"]
+    assert z5_metrics["completed_pallets_count"] >= 1
+    assert z5_metrics["total_cases_shipped"] >= 5
+
+    # Verify historical REPLAY scrubbing via REST and WebSocket at observed mid-flight transit timestamp
+    assert transit_timestamps or mid_stage_timestamps
+    t_transit = (
+        transit_timestamps[0]
+        if transit_timestamps
+        else mid_stage_timestamps[0]
+    )
+
+    replay_resp = client.get(
+        f"/api/simulation/default_warehouse/state?sim_time={t_transit}"
+    )
+    assert replay_resp.status_code == 200, replay_resp.text
+    replay_state = replay_resp.json()
+    assert replay_state["mode"] == "REPLAY"
+    assert replay_state["sim_time"] == pytest.approx(t_transit)
+    for cid, corridor in replay_state["corridors"].items():
+        for lu in corridor["in_transit_lus"]:
+            assert 0.0 <= lu["progress"] <= 1.0, (
+                f"Progress {lu['progress']} out of [0.0, 1.0] in {cid}"
+            )
+    if transit_timestamps:
+        assert (
+            replay_state["corridors"]["CORRIDOR_B"]["in_transit_lus"]
+            or replay_state["corridors"]["CORRIDOR_C"]["in_transit_lus"]
+        )
+
+    with client.websocket_connect("/ws/simulation/default_warehouse") as ws:
+        _ = ws.receive_json()
+        ws.send_json({"action": "scrub", "sim_time": t_transit})
+        ws_replay = ws.receive_json()
+        assert ws_replay["mode"] == "REPLAY"
+        assert ws_replay["sim_time"] == pytest.approx(t_transit)
+
+        ws.send_json({"action": "live"})
+        ws_live = ws.receive_json()
+        assert ws_live["mode"] == "LIVE"
+
+    # 2. Trigger a second exact order exceeding remaining SKU-3002 reserve (8 cases left -> needs 12)
+    # to force full upstream RPO -> CORRIDOR_B -> ZONE_3_SCP_RESERVE -> CORRIDOR_C -> ZONE_4_PICKING -> CORRIDOR_D -> ZONE_5_SHIPPING_BUFFER flow
+    gen_resp_2 = client.post(
+        "/api/simulation/default_warehouse/orders/generate",
+        json={
+            "mode": "exact",
+            "exact_orders": [
+                {
+                    "lines": [{"item_number": "SKU-3002", "cases_needed": 12}],
+                    "simultaneous_items_picked": 1,
+                    "planned_start_lead_time_s": 30.0,
+                    "staging_slack_time_s": 900.0,
+                }
+            ],
+        },
+    )
+    assert gen_resp_2.status_code == 200, gen_resp_2.text
+    assert gen_resp_2.json()["generated_count"] == 1
+    pio_number_2 = gen_resp_2.json()["pio_numbers"][0]
+
+    corridor_b_timestamps: list[float] = []
+    observed_repacking = False
+    observed_corridor_c = False
+    observed_corridor_d = False
+    shipped_order_2: dict | None = None
+
+    for _ in range(120):  # up to +1800.0s in 15.0s increments so all corridors/stages are sampled
+        step_resp = client.post(
+            "/api/simulation/default_warehouse/control",
+            json={"action": "step", "step_seconds": 15.0},
+        )
+        assert step_resp.status_code == 200, step_resp.text
+        snap = step_resp.json()
+        t_now = snap["sim_time"]
+        corridors = snap["corridors"]
+
+        if corridors["CORRIDOR_B"]["in_transit_lus"]:
+            corridor_b_timestamps.append(t_now)
+        if corridors["CORRIDOR_C"]["in_transit_lus"]:
+            observed_corridor_c = True
+        if corridors["CORRIDOR_D"]["in_transit_lus"]:
+            observed_corridor_d = True
+
+        tl_resp = client.get("/api/simulation/default_warehouse/orders/timeline")
+        assert tl_resp.status_code == 200, tl_resp.text
+        tl_data = tl_resp.json()
+        if tl_data["counts_by_stage"]["REPACKING"] > 0:
+            observed_repacking = True
+
+        if tl_data["counts_by_stage"]["SHIPPED"] == 2:
+            matching_2 = [
+                o for o in tl_data["orders"] if o["pio_number"] == pio_number_2
+            ]
+            assert len(matching_2) == 1
+            if matching_2[0]["shipped_sim_time"] is not None:
+                shipped_order_2 = matching_2[0]
+                break
+
+    assert observed_repacking, "Expected exact order 2 to trigger RPO repacking in Zone 2"
+    assert corridor_b_timestamps, "Expected exact order 2 trays to transit CORRIDOR_B"
+    assert observed_corridor_c, "Expected exact order 2 trays to transit CORRIDOR_C"
+    assert observed_corridor_d, "Expected exact order 2 pallet to transit CORRIDOR_D"
+    assert shipped_order_2 is not None, "Expected exact order 2 to reach SHIPPED stage"
+    assert shipped_order_2["repacking_start_time"] is not None
+    assert shipped_order_2["picking_start_time"] is not None
+    assert shipped_order_2["shipped_sim_time"] is not None
+
+    pio_2_detail = client.get(
+        f"/api/simulation/default_warehouse/entities/{pio_number_2}"
+    ).json()
+    assert pio_2_detail["general_info"]["status"] == "COMPLETED"
+    assert pio_2_detail["general_info"]["total_cases_required"] == 12
+    assert pio_2_detail["general_info"]["total_cases_picked"] == 12
+    assert {
+        item["item_number"]: (item["cases_required"], item["cases_picked"])
+        for item in pio_2_detail["items"]
+    } == {"SKU-3002": (12, 12)}
+
+    z5_after_2 = client.get(
+        "/api/simulation/default_warehouse/zones/ZONE_5_SHIPPING_BUFFER"
+    ).json()["metrics"]
+    assert z5_after_2["completed_pallets_count"] >= 2
+    assert z5_after_2["total_cases_shipped"] >= 17
+
+    # Also validate REPLAY scrub during CORRIDOR_B transit
+    t_corridor_b = corridor_b_timestamps[0]
+    replay_b = client.get(
+        f"/api/simulation/default_warehouse/state?sim_time={t_corridor_b}"
+    ).json()
+    assert replay_b["mode"] == "REPLAY"
+    assert len(replay_b["corridors"]["CORRIDOR_B"]["in_transit_lus"]) > 0
+    for lu in replay_b["corridors"]["CORRIDOR_B"]["in_transit_lus"]:
+        assert 0.0 <= lu["progress"] <= 1.0
+
+
+
