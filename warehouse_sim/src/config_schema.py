@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+from itertools import chain
 from pathlib import Path
 from typing import Any, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, Field, computed_field, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PrivateAttr,
+    TypeAdapter,
+    computed_field,
+    field_validator,
+    model_validator,
+)
+
+_BOOL_ADAPTER = TypeAdapter(bool)
 
 
 class ConfigValidationError(ValueError):
@@ -124,6 +135,30 @@ class ItemCatalogEntry(BaseModel):
     packaging_versions: list[PKVConfig] = Field(..., min_length=1)
 
 
+class ExactOrderLineSpec(BaseModel):
+    """Exact line specification for a single SKU and case quantity."""
+
+    item_number: str = Field(..., min_length=1)
+    cases_needed: int = Field(..., ge=1)
+
+    @field_validator("item_number")
+    @classmethod
+    def validate_item_number_not_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("item_number must not be blank")
+        return stripped
+
+
+class ExactOrderSpec(BaseModel):
+    """Exact specification for a single picking order."""
+
+    lines: list[ExactOrderLineSpec] = Field(..., min_length=1)
+    simultaneous_items_picked: Optional[int] = Field(default=None, ge=1)
+    planned_start_lead_time_s: Optional[float] = Field(default=None, ge=0.0)
+    staging_slack_time_s: Optional[float] = Field(default=None, gt=0.0)
+
+
 class PIOGeneratorConfig(BaseModel):
     strategy_name: str = Field(default="statistical_multi_sku")
     random_seed: int = Field(default=42)
@@ -137,6 +172,52 @@ class PIOGeneratorConfig(BaseModel):
     staging_slack_time_s: float = Field(default=1800.0, gt=0.0)
     target_outbound_cubature: str = Field(default="CUB-EURO-PALLET-STD")
     custom_options: dict[str, Any] = Field(default_factory=dict)
+    auto_generate_pios: bool = Field(default=True)
+    auto_wave_batch_size: Optional[int] = Field(default=None, ge=1)
+    auto_mode: Literal["statistical", "exact_repeat", "exact_queue"] = Field(default="statistical")
+    exact_orders: list[ExactOrderSpec] = Field(default_factory=list)
+    exact_wave_queue: list[list[ExactOrderSpec]] = Field(default_factory=list)
+    queue_exhausted_behavior: Literal["stop", "fallback_statistical"] = Field(default="stop")
+
+    _synced_legacy_auto_opt: Optional[bool] = PrivateAttr(default=None)
+
+    @model_validator(mode="after")
+    def validate_and_sync_pio_options(self) -> PIOGeneratorConfig:
+        if "auto_generate_pios" in self.custom_options:
+            parsed_bool = _BOOL_ADAPTER.validate_python(self.custom_options["auto_generate_pios"])
+            if "auto_generate_pios" not in self.model_fields_set:
+                self.auto_generate_pios = parsed_bool
+            else:
+                self.custom_options = {
+                    **self.custom_options,
+                    "auto_generate_pios": self.auto_generate_pios,
+                }
+            self._synced_legacy_auto_opt = bool(self.auto_generate_pios)
+        else:
+            self._synced_legacy_auto_opt = None
+
+        if any(len(wave) == 0 for wave in self.exact_wave_queue):
+            raise ValueError("exact_wave_queue must not contain empty waves")
+
+        if self.auto_generate_pios:
+            if self.auto_mode == "exact_repeat" and not self.exact_orders:
+                raise ValueError(
+                    "auto_mode='exact_repeat' requires non-empty exact_orders when auto_generate_pios is True"
+                )
+            if self.auto_mode == "exact_queue" and not self.exact_wave_queue:
+                raise ValueError(
+                    "auto_mode='exact_queue' requires non-empty exact_wave_queue when auto_generate_pios is True"
+                )
+
+        return self
+
+    def effective_auto_generate_pios(self) -> bool:
+        """Resolve effective auto_generate_pios honoring post-load custom_options mutations."""
+        if "auto_generate_pios" in self.custom_options:
+            parsed_custom = _BOOL_ADAPTER.validate_python(self.custom_options["auto_generate_pios"])
+            if parsed_custom != self._synced_legacy_auto_opt:
+                return parsed_custom
+        return bool(self.auto_generate_pios)
 
 
 class WarehouseConfig(BaseModel):
@@ -230,7 +311,43 @@ class WarehouseConfig(BaseModel):
                             f"PKV '{pkv.version_code}' exceeds max_load_volume_m3 of all pallet cubatures"
                         )
 
-        # 5. Station fleet viability
+        # 5. Exact order SKU and single-case target cubature validation
+        if self.pio_generator.exact_orders or self.pio_generator.exact_wave_queue:
+            item_map = {item.item_number: item for item in self.items}
+            default_pkv_by_item = {
+                item.item_number: next(
+                    pkv
+                    for pkv in item.packaging_versions
+                    if pkv.version_code == item.default_pkv_code
+                )
+                for item in self.items
+            }
+            target_cubature = cubature_map[target_cub]
+
+            for order_spec in chain(
+                self.pio_generator.exact_orders, *self.pio_generator.exact_wave_queue
+            ):
+                for line in order_spec.lines:
+                    if line.item_number not in item_map:
+                        raise ConfigValidationError(
+                            f"Exact order references unknown SKU '{line.item_number}'"
+                        )
+                    item = item_map[line.item_number]
+                    default_pkv = default_pkv_by_item[line.item_number]
+                    if item.weight_kg_per_case > target_cubature.max_weight_kg + 1e-6:
+                        raise ConfigValidationError(
+                            f"Exact order SKU '{line.item_number}' single-case weight "
+                            f"({item.weight_kg_per_case} kg) exceeds target outbound cubature "
+                            f"'{target_cubature.name}' max_weight_kg ({target_cubature.max_weight_kg} kg)"
+                        )
+                    if default_pkv.case_volume_m3 > target_cubature.max_load_volume_m3 + 1e-6:
+                        raise ConfigValidationError(
+                            f"Exact order SKU '{line.item_number}' single-case volume "
+                            f"({default_pkv.case_volume_m3} m3) exceeds target outbound cubature "
+                            f"'{target_cubature.name}' max_load_volume_m3 ({target_cubature.max_load_volume_m3} m3)"
+                        )
+
+        # 6. Station fleet viability
         total_repacking = self.stations.total_repacking_stations
         if total_repacking < 1:
             raise ConfigValidationError("At least one repacking station (robot or worker) must be configured")
@@ -248,7 +365,7 @@ class WarehouseConfig(BaseModel):
                             f"PKV '{pkv.version_code}' has robot_depalletizable == False"
                         )
 
-        # 6. Default corridor_c_paths to picking_robot.count if omitted
+        # 7. Default corridor_c_paths to picking_robot.count if omitted
         if self.transport.corridor_c_paths is None:
             self.transport.corridor_c_paths = self.stations.picking_robot.count
 
