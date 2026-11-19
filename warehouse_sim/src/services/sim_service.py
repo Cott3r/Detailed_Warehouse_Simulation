@@ -71,6 +71,15 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_UNSET: Any = object()
+
+
+def _coerce_exact_order_spec(spec: ExactOrderSpec | dict[str, Any]) -> ExactOrderSpec:
+    """Normalizes an ExactOrderSpec instance or dict payload into a validated ExactOrderSpec."""
+    if isinstance(spec, ExactOrderSpec):
+        return spec
+    return ExactOrderSpec.model_validate(spec)
+
 # =============================================================================
 # Custom Domain & Service Exceptions
 # =============================================================================
@@ -969,6 +978,160 @@ class SimulationManager:
                     target_cubature=target_cubature,
                     available_items=available_items,
                 )
+
+    def update_pio_config(
+        self,
+        updates: Optional[PIOGeneratorConfig | dict[str, Any]] = None,
+        *,
+        auto_generate_pios: Optional[bool] = None,
+        auto_mode: Optional[Literal["statistical", "exact_repeat", "exact_queue"]] = None,
+        auto_wave_batch_size: Any = _UNSET,
+        order_arrival_interval_s: Optional[float] = None,
+        strategy_name: Optional[str] = None,
+        avg_items_needed_per_order: Optional[float] = None,
+        sku_count_distribution: Optional[Literal["POISSON", "NORMAL", "FIXED"]] = None,
+        avg_cases_per_item: Optional[float] = None,
+        cases_per_item_distribution: Optional[
+            Literal["POISSON", "NORMAL", "UNIFORM", "FIXED"]
+        ] = None,
+        simultaneous_items_picked: Optional[int] = None,
+        planned_start_lead_time_s: Optional[float] = None,
+        staging_slack_time_s: Optional[float] = None,
+        target_outbound_cubature: Optional[str] = None,
+        random_seed: Optional[int] = None,
+        custom_options: Optional[dict[str, Any]] = None,
+        exact_orders: Optional[Sequence[ExactOrderSpec | dict[str, Any]]] = None,
+        exact_wave_queue: Optional[Sequence[Sequence[ExactOrderSpec | dict[str, Any]]]] = None,
+        queue_exhausted_behavior: Optional[Literal["stop", "fallback_statistical"]] = None,
+        reset_exact_wave_cursor: Optional[bool] = None,
+        reschedule_pending_wave: bool = True,
+    ) -> PIOConfigSnapshot:
+        """Validates and applies live PIOGeneratorConfig updates, refreshes caches, and returns updated snapshot."""
+        with self._lock:
+            if self._active_state_id is None or self._engine is None:
+                raise StateNotFoundError("No active state initialized.")
+            self._sync_config_from_engine()
+
+            base_dict = self._engine.config.pio_generator.model_dump(mode="python")
+            base_dict["auto_generate_pios"] = bool(self._engine.auto_generate_pios)
+
+            auto_updated_explicitly = False
+            custom_auto_explicitly_set = False
+
+            if isinstance(updates, PIOGeneratorConfig):
+                dumped_updates = updates.model_dump(mode="python")
+                dumped_updates["auto_generate_pios"] = updates.effective_auto_generate_pios()
+                base_dict.update(dumped_updates)
+                auto_updated_explicitly = True
+                if (
+                    isinstance(dumped_updates.get("custom_options"), dict)
+                    and "auto_generate_pios" in dumped_updates["custom_options"]
+                ):
+                    custom_auto_explicitly_set = True
+            elif isinstance(updates, dict):
+                updates_dict = dict(updates)
+                if "reset_exact_wave_cursor" in updates_dict:
+                    popped_reset = updates_dict.pop("reset_exact_wave_cursor")
+                    if reset_exact_wave_cursor is None:
+                        reset_exact_wave_cursor = popped_reset
+                if "reschedule_pending_wave" in updates_dict:
+                    popped_resched = updates_dict.pop("reschedule_pending_wave")
+                    if reschedule_pending_wave is True:
+                        reschedule_pending_wave = bool(popped_resched)
+
+                if "auto_generate_pios" in updates_dict:
+                    auto_updated_explicitly = True
+                if (
+                    isinstance(updates_dict.get("custom_options"), dict)
+                    and "auto_generate_pios" in updates_dict["custom_options"]
+                ):
+                    custom_auto_explicitly_set = True
+
+                base_dict.update(updates_dict)
+            elif updates is not None:
+                raise TypeError("updates must be a PIOGeneratorConfig, dict, or None")
+
+            kw_overrides: dict[str, Any] = {
+                "auto_generate_pios": auto_generate_pios,
+                "auto_mode": auto_mode,
+                "order_arrival_interval_s": order_arrival_interval_s,
+                "strategy_name": strategy_name,
+                "avg_items_needed_per_order": avg_items_needed_per_order,
+                "sku_count_distribution": sku_count_distribution,
+                "avg_cases_per_item": avg_cases_per_item,
+                "cases_per_item_distribution": cases_per_item_distribution,
+                "simultaneous_items_picked": simultaneous_items_picked,
+                "planned_start_lead_time_s": planned_start_lead_time_s,
+                "staging_slack_time_s": staging_slack_time_s,
+                "target_outbound_cubature": target_outbound_cubature,
+                "random_seed": random_seed,
+                "custom_options": custom_options,
+                "queue_exhausted_behavior": queue_exhausted_behavior,
+            }
+            for key, val in kw_overrides.items():
+                if val is not None:
+                    base_dict[key] = val
+
+            if auto_generate_pios is not None:
+                auto_updated_explicitly = True
+            if custom_options is not None:
+                custom_auto_explicitly_set = "auto_generate_pios" in custom_options
+
+            if auto_wave_batch_size is not _UNSET:
+                base_dict["auto_wave_batch_size"] = auto_wave_batch_size
+
+            if exact_orders is not None:
+                base_dict["exact_orders"] = [
+                    _coerce_exact_order_spec(spec).model_dump(mode="python")
+                    for spec in exact_orders
+                ]
+            if exact_wave_queue is not None:
+                base_dict["exact_wave_queue"] = [
+                    [
+                        _coerce_exact_order_spec(spec).model_dump(mode="python")
+                        for spec in wave
+                    ]
+                    for wave in exact_wave_queue
+                ]
+
+            if custom_auto_explicitly_set and not auto_updated_explicitly:
+                base_dict.pop("auto_generate_pios", None)
+            elif (
+                auto_updated_explicitly
+                and isinstance(base_dict.get("custom_options"), dict)
+                and "auto_generate_pios" in base_dict["custom_options"]
+                and not custom_auto_explicitly_set
+            ):
+                base_dict["custom_options"] = {
+                    **base_dict["custom_options"],
+                    "auto_generate_pios": base_dict["auto_generate_pios"],
+                }
+
+            validated_pio = PIOGeneratorConfig.model_validate(base_dict)
+            self._engine.update_pio_config(
+                validated_pio,
+                reset_queue_cursor=reset_exact_wave_cursor,
+                reschedule_pending_wave=reschedule_pending_wave,
+            )
+            self._sync_config_from_engine()
+
+            with self.db.unit_of_work() as uow:
+                st = uow.states.get_by_id(self._active_state_id)
+                if st is None:
+                    raise StateNotFoundError(f"State {self._active_state_id} not found.")
+                self.recorder.record_telemetry_sample(uow, st, st.sim_time)
+                self._cached_metrics = self._build_metrics_snapshot_in_uow(
+                    uow,
+                    st,
+                    self._config,
+                    self._engine.clock.status,
+                    self._engine.clock.speed_multiplier,
+                )
+                self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
+                    uow, st.id, st.sim_time, mode="LIVE"
+                )
+
+            return self.get_pio_config()
 
     def trigger_pio_batch(
         self,
