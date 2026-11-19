@@ -1,6 +1,6 @@
 # ROADMAP.md
 
-> **Current Phase**: Phase 3 (Complete)
+> **Current Phase**: Phase 4 (Complete)
 > **Milestone**: `v4.0` — Simplified Warehouse Simulator (`./simplified_warehouse_sim`)
 
 ## Archived Milestones
@@ -13,7 +13,7 @@
 - [x] Outbound schedule verifier enforcing all Section 3 physical/mathematical constraints and evaluating objective $J$
 - [x] Discrete time-bucket simulation engine supporting both single-shot ($1..T_{max}$) and rolling-horizon ($M \le T_{max}$ buckets/step) state evolution
 - [x] External Python optimizer CLI adapter (`CLISolverAdapter`) + deterministic test/static adapters + rolling-horizon orchestrator
-- [ ] CLI runner, Section 5.1/5.2 reference scenarios, and comprehensive `pytest` verification suite under `./simplified_warehouse_sim`
+- [x] CLI runner, Section 5.1/5.2 reference scenarios, and comprehensive `pytest` verification suite under `./simplified_warehouse_sim`
 
 ## Phases
 
@@ -33,6 +33,6 @@
 **Requirements**: `REQ-V4-06`, `REQ-V4-07`
 
 ### Phase 4: CLI Runner, Reference Scenarios & Full Compliance Verification
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 **Objective**: Deliver the user-facing CLI runner, Section 5.1/5.2 reference scenario fixtures (`SKU_A`/`SKU_B`) and rolling-horizon scenario configs, and a complete `pytest` verification suite covering all requirements in `warehouse_solver_interface_requirements.md`.
 **Requirements**: `REQ-V4-08`, `REQ-V4-09`
