@@ -41,3 +41,13 @@
 | REQ-V4-07 | Rolling-horizon orchestrator coordinating snapshot extraction $\rightarrow$ pre-computation & Section 4 validation $\rightarrow$ external CLI optimizer invocation $\rightarrow$ outbound schedule verification $\rightarrow$ bucket execution and trajectory logging | SPEC v4.0 goal 3 | Complete (`Phase 3 1-PLAN.md`..`3-PLAN.md`) |
 | REQ-V4-08 | CLI runner (`simplified_warehouse_sim/cli.py` or `main.py`) and reference scenario fixtures (including the exact Section 5.1/5.2 `SKU_A`/`SKU_B` payload example) for single-shot, rolling-horizon, and payload-validation workflows | SPEC v4.0 goal 4 | Complete (`Phase 4 1-PLAN.md`, `2-PLAN.md`) |
 | REQ-V4-09 | Automated `pytest` suite under `simplified_warehouse_sim/tests/` proving compliance with every requirement and edge case in `warehouse_solver_interface_requirements.md` | SPEC v4.0 goal 4 | Complete (`Phase 4 1-PLAN.md`..`3-PLAN.md`) |
+
+## v5.0 Requirements (`warehouse_sim` Modifiable & Exact PIO Generation)
+| ID | Requirement | Source | Status |
+|----|-------------|--------|--------|
+| REQ-V5-01 | Preserve backward-compatible statistical PIO generation (`statistical_multi_sku`, `abc_velocity_weighted`, distributions `POISSON`/`NORMAL`/`UNIFORM`/`FIXED`, manual wave overrides, and deterministic `PCG64` checkpoint/rewind) | `ROADMAP.md` (`v5.0`) | Not Started |
+| REQ-V5-02 | Support exact/custom picking order specifications (`ExactOrderSpec` with SKU `item_number` + `cases_needed` lines, optional `simultaneous_items_picked`, lead/slack timing, and cubature/SKU validation) for both manual batches and automatic waves | `ROADMAP.md` (`v5.0`) | Not Started |
+| REQ-V5-03 | Support configurable automatic PIO wave mode (`statistical`, `exact_repeat`, `exact_queue` with `stop` or `fallback_statistical` on exhaustion), explicit wave batch count, live `auto_generate_pios` toggle, and live `order_arrival_interval_s` frequency updates with checkpoint/rewind parity | `ROADMAP.md` (`v5.0`) | Not Started |
+| REQ-V5-04 | Expose `SimulationManager`, `ProfileRunner`, Pydantic v2 schemas, and FastAPI endpoints (`GET`/`PUT /simulation/{profile_id}/orders/config` and extended `POST /simulation/{profile_id}/orders/generate`) | `ROADMAP.md` (`v5.0`) | Not Started |
+| REQ-V5-05 | Update `warehouse_sim/frontend` (`OrderGeneratorModal`, store, API client, and types) to configure both manual and automatic order generation (Statistical and Exact SKU/case builders) plus automatic wave frequency (`order_arrival_interval_s`) | `ROADMAP.md` (`v5.0`) | Not Started |
+| REQ-V5-06 | Automated unit, integration, API, and frontend (`pytest`, Vitest, `tsc`, `vite build`) test coverage with zero regressions | `ROADMAP.md` (`v5.0`) | Not Started |

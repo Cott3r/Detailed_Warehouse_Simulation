@@ -1,3 +1,3 @@
 # TODO.md
 
-- [ ] Run `/execute 4` to execute Phase 4 of Milestone `v4.0` (`CLI Runner, Reference Scenarios & Full Compliance Verification`)
+- [ ] Run `/plan 1` to plan Phase 1 of Milestone `v5.0` (`Core Modifiable & Exact PIO Generation Engine`)
