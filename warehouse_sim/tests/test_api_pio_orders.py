@@ -10,6 +10,7 @@ import yaml
 from starlette.testclient import TestClient
 
 from warehouse_sim.backend.main import create_app
+from warehouse_sim.backend.schemas import WarehouseSnapshotPayload
 
 
 @pytest.fixture
@@ -557,3 +558,135 @@ def test_orders_config_and_generate_404_and_422_errors(
         )
         assert cubature_err_resp.status_code == 422
         assert "exceeds target cubature" in cubature_err_resp.json()["detail"].lower()
+
+
+def test_ws_receives_snapshot_while_paused_on_generate_and_config_update(
+    tmp_path: Path,
+) -> None:
+    """Verifies paused LIVE WS clients immediately receive refreshed snapshots on generate/config PUT."""
+    db_file = tmp_path / f"ws_pio_orders_{uuid4().hex[:8]}.db"
+    config_dir = Path("warehouse_sim/config").resolve()
+    app = create_app(db_url=f"sqlite:///{db_file}", config_dir=config_dir)
+
+    with TestClient(app) as client:
+        load_resp = client.post(
+            "/api/profiles/load",
+            json={"profile_name": "default_warehouse"},
+        )
+        assert load_resp.status_code == 200, load_resp.text
+
+        step_resp = client.post(
+            "/api/simulation/default_warehouse/control",
+            json={"action": "step", "step_seconds": 1.0},
+        )
+        assert step_resp.status_code == 200, step_resp.text
+
+        pause_resp = client.post(
+            "/api/simulation/default_warehouse/control",
+            json={"action": "pause"},
+        )
+        assert pause_resp.status_code == 200, pause_resp.text
+        assert pause_resp.json()["run_status"] == "PAUSED"
+
+        with client.websocket_connect("/ws/simulation/default_warehouse") as ws:
+            initial_ws_snap = ws.receive_json()
+            validated_init = WarehouseSnapshotPayload.model_validate(initial_ws_snap)
+            assert validated_init.mode == "LIVE"
+            assert validated_init.run_status.value == "PAUSED"
+            initial_hos = initial_ws_snap["scp_reserve_zone"]["hours_of_supply"]
+
+            gen_resp = client.post(
+                "/api/simulation/default_warehouse/orders/generate",
+                json={
+                    "mode": "exact",
+                    "exact_orders": [
+                        {
+                            "lines": [
+                                {"item_number": "SKU-1001", "cases_needed": 200},
+                                {"item_number": "SKU-1002", "cases_needed": 200},
+                            ],
+                            "planned_start_lead_time_s": 30.0,
+                            "staging_slack_time_s": 120.0,
+                        }
+                    ],
+                },
+            )
+            assert gen_resp.status_code == 200, gen_resp.text
+            gen_http_hos = gen_resp.json()["snapshot"]["scp_reserve_zone"]["hours_of_supply"]
+
+            gen_ws_raw = ws.receive_json()
+            gen_ws_snap = WarehouseSnapshotPayload.model_validate(gen_ws_raw)
+            assert gen_ws_snap.mode == "LIVE"
+            assert gen_ws_snap.run_status.value == "PAUSED"
+            assert gen_ws_snap.scp_reserve_zone.hours_of_supply < initial_hos
+            assert gen_ws_snap.scp_reserve_zone.hours_of_supply == pytest.approx(gen_http_hos)
+
+            put_resp = client.put(
+                "/api/simulation/default_warehouse/orders/config",
+                json={"order_arrival_interval_s": 30.0, "avg_cases_per_item": 12.0},
+            )
+            assert put_resp.status_code == 200, put_resp.text
+            put_http_hos = put_resp.json()["snapshot"]["scp_reserve_zone"]["hours_of_supply"]
+
+            put_ws_raw = ws.receive_json()
+            put_ws_snap = WarehouseSnapshotPayload.model_validate(put_ws_raw)
+            assert put_ws_snap.mode == "LIVE"
+            assert put_ws_snap.run_status.value == "PAUSED"
+            assert put_ws_snap.scp_reserve_zone.hours_of_supply == pytest.approx(put_http_hos)
+            assert put_ws_snap.scp_reserve_zone.hours_of_supply < gen_ws_snap.scp_reserve_zone.hours_of_supply
+
+
+def test_ws_receives_snapshot_while_initialized_on_config_update_and_generate(
+    tmp_path: Path,
+) -> None:
+    """Verifies INITIALIZED LIVE WS clients also receive immediate snapshots on PUT/POST."""
+    db_file = tmp_path / f"ws_pio_init_{uuid4().hex[:8]}.db"
+    config_dir = Path("warehouse_sim/config").resolve()
+    app = create_app(db_url=f"sqlite:///{db_file}", config_dir=config_dir)
+
+    with TestClient(app) as client:
+        load_resp = client.post(
+            "/api/profiles/load",
+            json={"profile_name": "default_warehouse"},
+        )
+        assert load_resp.status_code == 200, load_resp.text
+        assert load_resp.json()["run_status"] == "INITIALIZED"
+
+        with client.websocket_connect("/ws/simulation/default_warehouse") as ws:
+            init_frame = WarehouseSnapshotPayload.model_validate(ws.receive_json())
+            assert init_frame.mode == "LIVE"
+            assert init_frame.run_status.value == "INITIALIZED"
+            init_hos = init_frame.scp_reserve_zone.hours_of_supply
+
+            gen_resp = client.post(
+                "/api/simulation/default_warehouse/orders/generate",
+                json={
+                    "mode": "exact",
+                    "exact_orders": [
+                        {
+                            "lines": [
+                                {"item_number": "SKU-1001", "cases_needed": 200},
+                                {"item_number": "SKU-1002", "cases_needed": 200},
+                            ],
+                            "planned_start_lead_time_s": 30.0,
+                            "staging_slack_time_s": 120.0,
+                        }
+                    ],
+                },
+            )
+            assert gen_resp.status_code == 200, gen_resp.text
+            gen_ws = WarehouseSnapshotPayload.model_validate(ws.receive_json())
+            assert gen_ws.mode == "LIVE"
+            assert gen_ws.run_status.value == "INITIALIZED"
+            assert gen_ws.scp_reserve_zone.hours_of_supply < init_hos
+
+            put_resp = client.put(
+                "/api/simulation/default_warehouse/orders/config",
+                json={"order_arrival_interval_s": 30.0, "avg_cases_per_item": 12.0},
+            )
+            assert put_resp.status_code == 200, put_resp.text
+            put_hos = put_resp.json()["snapshot"]["scp_reserve_zone"]["hours_of_supply"]
+            put_ws = WarehouseSnapshotPayload.model_validate(ws.receive_json())
+            assert put_ws.mode == "LIVE"
+            assert put_ws.run_status.value == "INITIALIZED"
+            assert put_ws.scp_reserve_zone.hours_of_supply == pytest.approx(put_hos)
