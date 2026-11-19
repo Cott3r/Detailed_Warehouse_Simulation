@@ -1,21 +1,22 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-19 19:46
+> **Last Updated**: 2026-11-19 22:36
 > **Milestone**: `v5.0` — Modifiable & Exact Picking Order (PIO) Generation (`warehouse_sim`)
 
 ## Current Position
 - **Milestone**: `v5.0` — Modifiable & Exact Picking Order (PIO) Generation (`warehouse_sim`)
-- **Phase**: `3` (`React Frontend UI — OrderGeneratorModal & Auto-Generation Controls`)
-- **Task**: Planning complete (`5` plans across `4` waves verified by `plan-checker`)
-- **Status**: Ready for execution
+- **Phase**: `3` (completed) — between Phase 3 and Phase 4 (`End-to-End Verification & Documentation`)
+- **Task**: All Phase 3 tasks complete and verified (`5` plans, `13` tasks, `17/17` must-haves in `.gsd/phases/3/VERIFICATION.md`)
+- **Status**: Verified
 
 ## Last Session Summary
 - Created Milestone `v5.0` (`Modifiable & Exact Picking Order (PIO) Generation`) with 4 phases.
 - Completed & verified **Phase 1** (`Core Modifiable & Exact PIO Generation Engine`, `4/4` plans, `10/10` tasks, `12/12` must-haves verified in `.gsd/phases/1/VERIFICATION.md`).
 - Completed & verified **Phase 2** (`SimulationManager Service & FastAPI Backend API`, `4/4` plans, `11/11` tasks, `11/11` must-haves verified in `.gsd/phases/2/VERIFICATION.md`).
+- Completed & verified **Phase 3** (`React Frontend UI — OrderGeneratorModal & Auto-Generation Controls`, `5/5` plans across `4` waves, `13/13` tasks, `17/17` must-haves verified in `.gsd/phases/3/VERIFICATION.md`).
 
 ## In-Progress Work
-- Phase 3 planned in `.gsd/phases/3/` (`RESEARCH.md` and `1-PLAN.md` through `5-PLAN.md`).
+- None (clean handoff between Phase 3 and Phase 4).
 - Note: `warehouse_sim/src/data/warehouse_sim.db-shm` and `warehouse_sim/src/data/warehouse_sim.db-wal` are pre-existing untracked-in-state SQLite WAL sidecars.
 
 ## Blockers
@@ -35,9 +36,8 @@
 - `warehouse_sim/src/simulation/engine.py` & `bootstrap.py`: `SCPEngine.update_pio_config()`, live `PIO_WAVE_ARRIVAL` rescheduling
 - `warehouse_sim/src/services/sim_service.py`: `get_pio_config()`, `update_pio_config()`, extended `trigger_pio_batch()`
 - `warehouse_sim/backend/schemas.py`, `runtime.py`, `routes.py`: `GET/PUT /simulation/{profile_id}/orders/config`, extended `POST /simulation/{profile_id}/orders/generate`, `DomainError` -> 422 mapping
-- `warehouse_sim/frontend/src/components/OrderGeneratorModal.tsx`, `ControlHeader.tsx`, `store/useSimStore.ts`, `services/api.ts`, `types/warehouse.ts`: Phase 3 targets
+- `warehouse_sim/frontend/src/types/warehouse.ts`, `services/api.ts`, `store/useSimStore.ts`, `utils/orderBuilder.ts`, `components/orders/ExactOrdersEditor.tsx`, `components/orders/AutoWaveConfigPanel.tsx`, `components/OrderGeneratorModal.tsx`, `components/ControlHeader.tsx`: Phase 3 implemented and verified
 
 ## Next Steps
-1. Run `/execute 3` to implement and verify Phase 3 (`React Frontend UI — OrderGeneratorModal & Auto-Generation Controls`) in `warehouse_sim/frontend/`.
-2. Run `/verify 3` after Phase 3 execution completes.
-3. Run `/plan 4` and `/execute 4` to complete Milestone `v5.0` end-to-end verification and documentation.
+1. Run `/plan 4` to plan Phase 4 (`End-to-End Verification & Documentation`).
+2. Run `/execute 4` to complete Milestone `v5.0` end-to-end verification and documentation.

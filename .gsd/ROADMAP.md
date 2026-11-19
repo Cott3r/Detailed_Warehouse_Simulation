@@ -26,7 +26,7 @@
 **Objective**: Expose live PIO configuration inspection/update and exact/statistical batch generation in `SimulationManager`, `ProfileRunner`, Pydantic schemas, and FastAPI REST endpoints, backed by comprehensive `pytest` integration tests.
 
 ### Phase 3: React Frontend UI (`OrderGeneratorModal` & Auto-Generation Controls)
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 **Objective**: Update `warehouse_sim/frontend` types, API client, Zustand store, and `OrderGeneratorModal` (with supporting header/status indicators) so users can configure Statistical or Exact orders for both manual batches and automatic waves, as well as toggle and set automatic wave frequency (`order_arrival_interval_s`), backed by Vitest tests.
 
 ### Phase 4: End-to-End Verification & Documentation
