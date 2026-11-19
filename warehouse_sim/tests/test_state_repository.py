@@ -4,7 +4,9 @@ Option A checkpoint cloning, restore, genesis reset, and canonical SHA-256 state
 
 from __future__ import annotations
 
+import sqlite3
 import uuid
+from datetime import datetime, timezone
 import numpy as np
 import pytest
 
@@ -481,3 +483,158 @@ def test_transport_order_lane_index_clone_restore_and_digest(db: DatabaseManager
         assert restored_tpos[0].lane_index == 1
         restored_digest = uow.states.compute_state_digest(state.id)
         assert restored_digest == digest_lane_1
+
+
+def test_pio_config_and_cursor_clone_restore_and_digest(db: DatabaseManager):
+    """Verifies pio_config_json and exact_wave_cursor persist, clone, restore, canonicalize, and alter digest."""
+    pio_cfg_str = '{"auto_mode": "exact_queue", "order_arrival_interval_s": 45.0}'
+    reformatted_cfg_str = '{\n  "order_arrival_interval_s": 45.0,\n  "auto_mode": "exact_queue"\n}'
+
+    with db.unit_of_work() as uow:
+        profile = SimulationProfile(profile_name="prof_pio_cfg", config_yaml="", config_hash="h_pio")
+        uow.profiles.save(profile)
+        state = SimulationState(
+            profile_id=profile.id,
+            state_name="state_pio_cfg",
+            pio_config_json=pio_cfg_str,
+            exact_wave_cursor=2,
+        )
+        uow.states.save(state)
+
+        digest_before = uow.states.compute_state_digest(state.id)
+
+        # MANUAL checkpoint snapshot preserves pio_config_json, exact_wave_cursor, and digest
+        cp = uow.states.create_checkpoint(state.id, "cp_pio_cfg", CheckpointType.MANUAL)
+        assert cp.state_digest == digest_before
+
+        snapshot_state = uow.states.get_by_id(cp.snapshot_state_id)
+        assert snapshot_state is not None
+        assert snapshot_state.pio_config_json == pio_cfg_str
+        assert snapshot_state.exact_wave_cursor == 2
+        assert uow.states.compute_state_digest(snapshot_state.id) == digest_before
+
+        # Equivalent JSON with different key ordering and whitespace produces identical digest
+        reformatted_state = uow.states.clone_state_as_checkpoint(
+            state.id,
+            "state_pio_reformatted",
+            is_checkpoint_snapshot=False,
+        )
+        reformatted_state.pio_config_json = reformatted_cfg_str
+        uow.states.save(reformatted_state)
+        assert uow.states.compute_state_digest(reformatted_state.id) == digest_before
+
+        # Mutate exact_wave_cursor and assert digest changes
+        state.exact_wave_cursor = 3
+        uow.states.save(state)
+        digest_cursor_mutated = uow.states.compute_state_digest(state.id)
+        assert digest_cursor_mutated != digest_before
+
+        # Mutate pio_config_json and assert digest changes again
+        state.pio_config_json = '{"auto_mode": "statistical", "order_arrival_interval_s": 45.0}'
+        uow.states.save(state)
+        digest_cfg_mutated = uow.states.compute_state_digest(state.id)
+        assert digest_cfg_mutated != digest_cursor_mutated
+        assert digest_cfg_mutated != digest_before
+
+        # Restore checkpoint and verify cursor, config, and digest all revert cleanly
+        uow.states.restore_checkpoint_into_active(state.id, cp.id)
+        restored_state = uow.states.get_by_id(state.id)
+        assert restored_state is not None
+        assert restored_state.exact_wave_cursor == 2
+        assert restored_state.pio_config_json == pio_cfg_str
+        assert uow.states.compute_state_digest(state.id) == digest_before
+
+
+def test_sqlite_legacy_simulationstate_alter_table_migration(tmp_path):
+    """Verifies DatabaseManager.create_db_and_tables idempotently migrates legacy simulationstate tables."""
+    db_path = tmp_path / "legacy_simulationstate.db"
+    profile_id = uuid.uuid4()
+    state_id = uuid.uuid4()
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    conn = sqlite3.connect(db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE simulationprofile (
+                id CHAR(32) PRIMARY KEY,
+                profile_name VARCHAR NOT NULL UNIQUE,
+                config_yaml VARCHAR NOT NULL,
+                config_hash VARCHAR NOT NULL,
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE simulationstate (
+                id CHAR(32) PRIMARY KEY,
+                profile_id CHAR(32) NOT NULL REFERENCES simulationprofile(id),
+                genesis_checkpoint_id CHAR(32),
+                state_name VARCHAR NOT NULL,
+                is_checkpoint_snapshot BOOLEAN NOT NULL,
+                sim_time FLOAT NOT NULL,
+                speed_multiplier FLOAT NOT NULL,
+                status VARCHAR NOT NULL,
+                hours_of_supply FLOAT NOT NULL,
+                master_seed INTEGER NOT NULL,
+                rng_state_json VARCHAR NOT NULL,
+                next_entity_seq INTEGER NOT NULL,
+                next_event_seq INTEGER NOT NULL,
+                state_digest VARCHAR NOT NULL,
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL
+            )
+            """
+        )
+        cur.execute(
+            "INSERT INTO simulationprofile (id, profile_name, config_yaml, config_hash, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (profile_id.hex, "legacy_prof", "", "legacy_hash", now_iso, now_iso),
+        )
+        cur.execute(
+            "INSERT INTO simulationstate ("
+            "id, profile_id, genesis_checkpoint_id, state_name, is_checkpoint_snapshot, "
+            "sim_time, speed_multiplier, status, hours_of_supply, master_seed, rng_state_json, "
+            "next_entity_seq, next_event_seq, state_digest, created_at, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                state_id.hex,
+                profile_id.hex,
+                None,
+                "legacy_active",
+                0,
+                12.5,
+                1.0,
+                SimulationRunStatus.INITIALIZED.value,
+                4.0,
+                42,
+                "{}",
+                1,
+                1,
+                "",
+                now_iso,
+                now_iso,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    manager = DatabaseManager(f"sqlite:///{db_path}")
+    manager.create_db_and_tables()
+    manager.create_db_and_tables()
+
+    with manager.engine.connect() as sa_conn:
+        cols = [row[1] for row in sa_conn.exec_driver_sql("PRAGMA table_info(simulationstate)").fetchall()]
+    assert "pio_config_json" in cols
+    assert "exact_wave_cursor" in cols
+
+    with manager.unit_of_work() as uow:
+        migrated_state = uow.states.get_by_id(state_id)
+        assert migrated_state is not None
+        assert migrated_state.pio_config_json == "{}"
+        assert migrated_state.exact_wave_cursor == 0
+        assert migrated_state.sim_time == 12.5
