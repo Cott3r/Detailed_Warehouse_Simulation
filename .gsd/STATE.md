@@ -1,21 +1,17 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-19 18:25
+> **Last Updated**: 2026-11-19 19:00
 > **Milestone**: `v5.0` — Modifiable & Exact Picking Order (PIO) Generation (`warehouse_sim`)
 
 ## Current Position
 - **Milestone**: `v5.0` — Modifiable & Exact Picking Order (PIO) Generation (`warehouse_sim`)
-- **Phase**: `2` — `SimulationManager` Service & FastAPI Backend API
-- **Task**: Planning complete (`1-PLAN.md`..`4-PLAN.md` across 3 waves)
-- **Status**: Ready for execution
+- **Phase**: `2` (completed)
+- **Task**: All tasks complete (`4/4` plans, `11/11` tasks, `11/11` must-haves verified)
+- **Status**: Verified
 
 ## Last Session Summary
-- Researched and planned Phase 2 (`SimulationManager` Service & FastAPI Backend API):
-  - `1-PLAN.md` (wave 1): Add `SimulationManager` PIO config DTOs, lifecycle `_config` sync, `get_pio_config`, `update_pio_config`, and extended `trigger_pio_batch`.
-  - `2-PLAN.md` (wave 2): Add `SimulationManager` integration tests for PIO config updates, exact/statistical batches, queue exhaustion, and rewind/resume parity.
-  - `3-PLAN.md` (wave 2): Add backend Pydantic schemas, `ProfileRunner` WS broadcasts on order/config updates, and `GET`/`PUT`/`POST` FastAPI routes with 422 mapping.
-  - `4-PLAN.md` (wave 3): Add backend schema tests, FastAPI TestClient/SQLite REST & paused WS broadcast integration tests, and regression suites.
-- Phase 1 (`Core Modifiable & Exact PIO Generation Engine`) completed and verified (`12/12` must-haves).
+- Phase 2 (`SimulationManager` Service & FastAPI Backend API) executed successfully across 3 waves (`1-PLAN.md`..`4-PLAN.md`, 4 plans, 11 tasks completed) and verified by `gsd-verifier` (`11/11` must-haves verified in `.gsd/phases/2/VERIFICATION.md`).
+- Implemented `SimulationManager.get_pio_config()`, `update_pio_config()`, extended `trigger_pio_batch()`, lifecycle `_config` sync, `ProfileRunner` WS broadcasts on order/config updates, Pydantic schemas, and `GET`/`PUT /simulation/{profile_id}/orders/config` + extended `POST /simulation/{profile_id}/orders/generate` with full `DomainError` 422 mapping.
 
 ## In-Progress Work
 - None
@@ -24,4 +20,4 @@
 - None
 
 ## Next Steps
-1. Run `/execute 2` to execute Phase 2 plans (`SimulationManager` Service & FastAPI Backend API).
+1. Proceed to Phase 3: `/plan 3` (React Frontend UI — `OrderGeneratorModal` & Auto-Generation Controls).

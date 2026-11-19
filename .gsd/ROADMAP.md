@@ -22,7 +22,7 @@
 **Objective**: Extend `PIOGeneratorConfig`, `PickingOrderGenerator` / strategy registry, `SCPEngine`, and checkpoint/rewind persistence in `warehouse_sim/src/` to support exact SKU/case order specs, explicit wave batch sizes, repeating vs. queued exact auto-waves, and live modification of auto-generation state and `order_arrival_interval_s`.
 
 ### Phase 2: `SimulationManager` Service & FastAPI Backend API
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 **Objective**: Expose live PIO configuration inspection/update and exact/statistical batch generation in `SimulationManager`, `ProfileRunner`, Pydantic schemas, and FastAPI REST endpoints, backed by comprehensive `pytest` integration tests.
 
 ### Phase 3: React Frontend UI (`OrderGeneratorModal` & Auto-Generation Controls)
