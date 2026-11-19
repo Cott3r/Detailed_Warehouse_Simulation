@@ -393,7 +393,7 @@ export const AutoWaveConfigPanel: React.FC<AutoWaveConfigPanelProps> = ({
   );
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-4">
+    <form onSubmit={handleSubmit} noValidate className="space-y-4">
       {/* Live Backend Status Summary */}
       <div
         data-testid="auto-config-live-status"
@@ -517,7 +517,7 @@ export const AutoWaveConfigPanel: React.FC<AutoWaveConfigPanelProps> = ({
               id="auto-wave-interval-input"
               type="number"
               min={1}
-              step={1}
+              step="any"
               aria-label="Wave Interval (seconds)"
               value={
                 Number.isFinite(draft.orderArrivalIntervalS)
@@ -696,7 +696,7 @@ export const AutoWaveConfigPanel: React.FC<AutoWaveConfigPanelProps> = ({
                 id="auto-avg-skus-input"
                 type="number"
                 min={0.1}
-                step={0.5}
+                step="any"
                 aria-label="Avg SKUs per Order"
                 value={
                   Number.isFinite(draft.avgItemsNeededPerOrder)
@@ -752,7 +752,7 @@ export const AutoWaveConfigPanel: React.FC<AutoWaveConfigPanelProps> = ({
                 id="auto-avg-cases-input"
                 type="number"
                 min={0.1}
-                step={0.5}
+                step="any"
                 aria-label="Avg Cases per SKU"
                 value={
                   Number.isFinite(draft.avgCasesPerItem) ? draft.avgCasesPerItem : ''
@@ -835,7 +835,7 @@ export const AutoWaveConfigPanel: React.FC<AutoWaveConfigPanelProps> = ({
                 id="auto-lead-time-input"
                 type="number"
                 min={0}
-                step={30}
+                step="any"
                 aria-label="Planned Start Lead Time (s)"
                 value={
                   Number.isFinite(draft.plannedStartLeadTimeS)
@@ -864,7 +864,7 @@ export const AutoWaveConfigPanel: React.FC<AutoWaveConfigPanelProps> = ({
                 id="auto-slack-time-input"
                 type="number"
                 min={1}
-                step={60}
+                step="any"
                 aria-label="Staging Slack Time (s)"
                 value={
                   Number.isFinite(draft.stagingSlackTimeS)
