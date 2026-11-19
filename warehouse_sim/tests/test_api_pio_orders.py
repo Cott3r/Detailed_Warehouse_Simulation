@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 from uuid import uuid4
 
@@ -690,3 +691,223 @@ def test_ws_receives_snapshot_while_initialized_on_config_update_and_generate(
             assert put_ws.mode == "LIVE"
             assert put_ws.run_status.value == "INITIALIZED"
             assert put_ws.scp_reserve_zone.hours_of_supply == pytest.approx(put_hos)
+
+
+def test_yaml_profiles_exact_repeat_exact_queue_and_legacy_disable_e2e(
+    tmp_path: Path,
+) -> None:
+    """Loads disk YAML profiles (exact_repeat, exact_queue fallback, legacy disabled) via FastAPI E2E."""
+    default_yaml_path = (
+        Path(__file__).resolve().parents[1] / "config" / "default_warehouse.yaml"
+    )
+    base_cfg = yaml.safe_load(default_yaml_path.read_text(encoding="utf-8"))
+    assert isinstance(base_cfg, dict)
+
+    tmp_cfg_dir = tmp_path / "yaml_profiles"
+    tmp_cfg_dir.mkdir(parents=True, exist_ok=True)
+
+    def _write_profile(
+        profile_name: str,
+        pio_updates: dict,
+        *,
+        strip_auto_flag: bool = False,
+    ) -> None:
+        payload = copy.deepcopy(base_cfg)
+        payload["profile_name"] = profile_name
+        payload["pio_generator"].update(pio_updates)
+        if strip_auto_flag:
+            payload["pio_generator"].pop("auto_generate_pios", None)
+        (tmp_cfg_dir / f"{profile_name}.yaml").write_text(
+            yaml.safe_dump(payload, sort_keys=False),
+            encoding="utf-8",
+        )
+
+    _write_profile(
+        "yaml_exact_repeat",
+        {
+            "auto_mode": "exact_repeat",
+            "order_arrival_interval_s": 25.0,
+            "exact_orders": [
+                {
+                    "lines": [
+                        {"item_number": "SKU-1001", "cases_needed": 3},
+                        {"item_number": "SKU-3002", "cases_needed": 2},
+                    ],
+                    "planned_start_lead_time_s": 45.0,
+                    "staging_slack_time_s": 240.0,
+                }
+            ],
+        },
+    )
+    _write_profile(
+        "yaml_exact_queue_fallback",
+        {
+            "auto_mode": "exact_queue",
+            "order_arrival_interval_s": 20.0,
+            "queue_exhausted_behavior": "fallback_statistical",
+            "auto_wave_batch_size": 2,
+            "exact_wave_queue": [
+                [
+                    {
+                        "lines": [
+                            {"item_number": "SKU-1001", "cases_needed": 2},
+                            {"item_number": "SKU-3002", "cases_needed": 1},
+                        ]
+                    }
+                ],
+                [
+                    {"lines": [{"item_number": "SKU-2001", "cases_needed": 4}]},
+                    {"lines": [{"item_number": "SKU-1002", "cases_needed": 5}]},
+                ],
+            ],
+        },
+    )
+    _write_profile(
+        "yaml_legacy_disabled",
+        {"custom_options": {"auto_generate_pios": False}},
+        strip_auto_flag=True,
+    )
+
+    db_file = tmp_path / "yaml_e2e.db"
+    app = create_app(db_url=f"sqlite:///{db_file}", config_dir=tmp_cfg_dir)
+
+    with TestClient(app) as yaml_client:
+        profiles_resp = yaml_client.get("/api/profiles")
+        assert profiles_resp.status_code == 200, profiles_resp.text
+        discovered_names = {p["profile_name"] for p in profiles_resp.json()}
+        assert discovered_names == {
+            "yaml_exact_repeat",
+            "yaml_exact_queue_fallback",
+            "yaml_legacy_disabled",
+        }
+
+        # 1. yaml_exact_repeat profile
+        load_repeat = yaml_client.post(
+            "/api/profiles/load", json={"profile_name": "yaml_exact_repeat"}
+        )
+        assert load_repeat.status_code == 200, load_repeat.text
+        cfg_repeat = yaml_client.get(
+            "/api/simulation/yaml_exact_repeat/orders/config"
+        ).json()
+        assert cfg_repeat["auto_generate_pios"] is True
+        assert cfg_repeat["auto_mode"] == "exact_repeat"
+        assert cfg_repeat["order_arrival_interval_s"] == 25.0
+        assert cfg_repeat["next_wave_sim_time"] == 0.0
+        assert len(cfg_repeat["exact_orders"]) == 1
+
+        _step(yaml_client, 1.0, profile_id="yaml_exact_repeat")
+        tl_r1 = yaml_client.get(
+            "/api/simulation/yaml_exact_repeat/orders/timeline"
+        ).json()
+        assert tl_r1["total_orders"] == 1
+        pio_r1 = tl_r1["orders"][0]["pio_number"]
+        detail_r1 = yaml_client.get(
+            f"/api/simulation/yaml_exact_repeat/entities/{pio_r1}"
+        ).json()
+        assert {
+            item["item_number"]: item["cases_required"] for item in detail_r1["items"]
+        } == {"SKU-1001": 3, "SKU-3002": 2}
+        assert detail_r1["general_info"]["planned_start_time"] == pytest.approx(45.0)
+        assert (
+            detail_r1["general_info"]["latest_finish_time"]
+            - detail_r1["general_info"]["planned_finish_time"]
+        ) == pytest.approx(240.0)
+
+        _step(yaml_client, 25.0, profile_id="yaml_exact_repeat")
+        tl_r2 = yaml_client.get(
+            "/api/simulation/yaml_exact_repeat/orders/timeline"
+        ).json()
+        assert tl_r2["total_orders"] == 2
+        pio_r2 = next(
+            o["pio_number"] for o in tl_r2["orders"] if o["pio_number"] != pio_r1
+        )
+        detail_r2 = yaml_client.get(
+            f"/api/simulation/yaml_exact_repeat/entities/{pio_r2}"
+        ).json()
+        assert {
+            item["item_number"]: item["cases_required"] for item in detail_r2["items"]
+        } == {"SKU-1001": 3, "SKU-3002": 2}
+        assert detail_r2["general_info"]["planned_start_time"] == pytest.approx(70.0)
+
+        # 2. yaml_exact_queue_fallback profile
+        load_queue = yaml_client.post(
+            "/api/profiles/load", json={"profile_name": "yaml_exact_queue_fallback"}
+        )
+        assert load_queue.status_code == 200, load_queue.text
+        cfg_q0 = yaml_client.get(
+            "/api/simulation/yaml_exact_queue_fallback/orders/config"
+        ).json()
+        assert cfg_q0["auto_generate_pios"] is True
+        assert cfg_q0["auto_mode"] == "exact_queue"
+        assert cfg_q0["queue_exhausted_behavior"] == "fallback_statistical"
+        assert cfg_q0["auto_wave_batch_size"] == 2
+        assert cfg_q0["exact_wave_cursor"] == 0
+        assert cfg_q0["remaining_exact_waves"] == 2
+        assert cfg_q0["next_wave_sim_time"] == 0.0
+
+        # Wave 1 at t=0.0
+        _step(yaml_client, 1.0, profile_id="yaml_exact_queue_fallback")
+        cfg_q1 = yaml_client.get(
+            "/api/simulation/yaml_exact_queue_fallback/orders/config"
+        ).json()
+        assert cfg_q1["exact_wave_cursor"] == 1
+        assert cfg_q1["remaining_exact_waves"] == 1
+        assert cfg_q1["auto_generate_pios"] is True
+        assert cfg_q1["next_wave_sim_time"] == pytest.approx(20.0)
+        tl_q1 = yaml_client.get(
+            "/api/simulation/yaml_exact_queue_fallback/orders/timeline"
+        ).json()
+        assert tl_q1["total_orders"] == 1
+        detail_q1 = yaml_client.get(
+            f"/api/simulation/yaml_exact_queue_fallback/entities/{tl_q1['orders'][0]['pio_number']}"
+        ).json()
+        assert {
+            item["item_number"]: item["cases_required"] for item in detail_q1["items"]
+        } == {"SKU-1001": 2, "SKU-3002": 1}
+
+        # Wave 2 at t=20.0 (exhausts queue, stays enabled due to fallback_statistical)
+        _step(yaml_client, 20.0, profile_id="yaml_exact_queue_fallback")
+        cfg_q2 = yaml_client.get(
+            "/api/simulation/yaml_exact_queue_fallback/orders/config"
+        ).json()
+        assert cfg_q2["exact_wave_cursor"] == 2
+        assert cfg_q2["remaining_exact_waves"] == 0
+        assert cfg_q2["auto_generate_pios"] is True
+        assert cfg_q2["next_wave_sim_time"] == pytest.approx(40.0)
+        tl_q2 = yaml_client.get(
+            "/api/simulation/yaml_exact_queue_fallback/orders/timeline"
+        ).json()
+        assert tl_q2["total_orders"] == 3
+
+        # Wave 3 at t=40.0 (fallback statistical wave with auto_wave_batch_size=2)
+        _step(yaml_client, 20.0, profile_id="yaml_exact_queue_fallback")
+        cfg_q3 = yaml_client.get(
+            "/api/simulation/yaml_exact_queue_fallback/orders/config"
+        ).json()
+        assert cfg_q3["exact_wave_cursor"] == 2
+        assert cfg_q3["remaining_exact_waves"] == 0
+        assert cfg_q3["auto_generate_pios"] is True
+        assert cfg_q3["next_wave_sim_time"] == pytest.approx(60.0)
+        tl_q3 = yaml_client.get(
+            "/api/simulation/yaml_exact_queue_fallback/orders/timeline"
+        ).json()
+        assert tl_q3["total_orders"] == 5
+
+        # 3. yaml_legacy_disabled profile
+        load_legacy = yaml_client.post(
+            "/api/profiles/load", json={"profile_name": "yaml_legacy_disabled"}
+        )
+        assert load_legacy.status_code == 200, load_legacy.text
+        cfg_legacy = yaml_client.get(
+            "/api/simulation/yaml_legacy_disabled/orders/config"
+        ).json()
+        assert cfg_legacy["auto_generate_pios"] is False
+        assert cfg_legacy["custom_options"] == {"auto_generate_pios": False}
+        assert cfg_legacy["next_wave_sim_time"] is None
+
+        _step(yaml_client, 240.0, profile_id="yaml_legacy_disabled")
+        tl_legacy = yaml_client.get(
+            "/api/simulation/yaml_legacy_disabled/orders/timeline"
+        ).json()
+        assert tl_legacy["total_orders"] == 0
+
