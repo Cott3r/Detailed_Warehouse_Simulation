@@ -17,6 +17,9 @@ dev = [
     "pytest>=8.0",
 ]
 
+[project.scripts]
+simplified-warehouse-sim = "simplified_warehouse_sim.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

@@ -3,6 +3,14 @@
 from __future__ import annotations
 
 from simplified_warehouse_sim.baseline_solver import DeterministicBaselineSolverAdapter
+from simplified_warehouse_sim.cli import (
+    EXIT_CONFIG_OR_USAGE_ERROR,
+    EXIT_PREFLIGHT_ERROR,
+    EXIT_SOLVER_ERROR,
+    EXIT_SUCCESS,
+    EXIT_VERIFICATION_ERROR,
+)
+from simplified_warehouse_sim.cli import main as cli_main
 from simplified_warehouse_sim.orchestrator import (
     RollingHorizonOrchestrator,
     RollingHorizonRunResult,
@@ -13,6 +21,16 @@ from simplified_warehouse_sim.preprocessing import (
     enrich_inbound_payload,
     enrich_outbound_payload,
     precompute_item_demand_and_net_stock,
+)
+from simplified_warehouse_sim.scenarios import (
+    ALLOWED_YAML_EXTENSIONS,
+    RollingHorizonScenarioConfig,
+    ScenarioConfig,
+    ScenarioConfigError,
+    ScenarioSolverConfig,
+    load_scenario_dict,
+    load_scenario_file,
+    load_scenario_yaml,
 )
 from simplified_warehouse_sim.schedule_verifier import (
     CONSTRAINT_FLOAT_TOL,
@@ -123,4 +141,20 @@ __all__ = [
     "SingleShotRunResult",
     "RollingHorizonRunResult",
     "RollingHorizonOrchestrator",
+    # YAML Scenario Configuration & Loaders (ADR-V4-14)
+    "ALLOWED_YAML_EXTENSIONS",
+    "ScenarioConfigError",
+    "ScenarioSolverConfig",
+    "RollingHorizonScenarioConfig",
+    "ScenarioConfig",
+    "load_scenario_dict",
+    "load_scenario_yaml",
+    "load_scenario_file",
+    # CLI Runner & Exit Codes (ADR-V4-13, ADR-V4-15)
+    "EXIT_SUCCESS",
+    "EXIT_CONFIG_OR_USAGE_ERROR",
+    "EXIT_PREFLIGHT_ERROR",
+    "EXIT_VERIFICATION_ERROR",
+    "EXIT_SOLVER_ERROR",
+    "cli_main",
 ]
