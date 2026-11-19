@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from sqlmodel import select
 
 from warehouse_sim.src.config_schema import (
@@ -14,12 +15,10 @@ from warehouse_sim.src.config_schema import (
     ExactOrderSpec,
 )
 from warehouse_sim.src.models import (
+    IncompatibleCubatureError,
     Item,
-    LoadingUnitCubature,
-    OrderStatus,
     PickingOrder,
     PickingOrderLine,
-    SimulationEventRecord,
     UnknownPIOStrategyError,
 )
 from warehouse_sim.src.services.sim_service import (
@@ -369,3 +368,392 @@ class TestPIOConfigGetAndUpdate:
         assert intact.pio_config.auto_mode == "exact_queue"
         assert intact.exact_wave_cursor == 0
         assert intact.remaining_exact_waves == 2
+
+
+class TestExtendedTriggerPIOBatch:
+    """Tests for SimulationManager.trigger_pio_batch() statistical overrides, exact mode, and PRNG isolation."""
+
+    def test_trigger_pio_batch_backward_compat_and_statistical_overrides(
+        self, loaded_manager: SimulationManager
+    ):
+        # Legacy positional invocation: (count, avg_items_needed, simultaneous_items_picked, avg_cases_per_item)
+        positional_orders = loaded_manager.trigger_pio_batch(2, 2.0, 2, 1.0)
+        assert len(positional_orders) == 2
+        for order in positional_orders:
+            assert isinstance(order, PickingOrder)
+            assert order.pio_number.startswith("PIO-")
+
+        # New statistical overrides (keyword arguments)
+        override_orders = loaded_manager.trigger_pio_batch(
+            count=3,
+            avg_items_needed=2.0,
+            simultaneous_items_picked=3,
+            avg_cases_per_item=4.0,
+            mode="statistical",
+            strategy_name="abc_velocity_weighted",
+            sku_count_distribution="FIXED",
+            cases_per_item_distribution="FIXED",
+            planned_start_lead_time_s=120.0,
+            staging_slack_time_s=400.0,
+        )
+        assert len(override_orders) == 3
+
+        all_persisted = _fetch_pios_with_lines(loaded_manager)
+        override_numbers = {o.pio_number for o in override_orders}
+        matched = [(o, lines) for o, lines in all_persisted if o.pio_number in override_numbers]
+        assert len(matched) == 3
+        for order, lines in matched:
+            assert len(lines) == 2
+            assert all(cases == 4 for _, cases in lines)
+            assert order.planned_start_time == pytest.approx(120.0)
+            assert order.latest_finish_time == pytest.approx(
+                order.planned_finish_time + 400.0
+            )
+
+        # Live configuration must remain untouched by one-off batch overrides
+        live_cfg = loaded_manager.get_pio_config().pio_config
+        assert live_cfg.strategy_name == "statistical_multi_sku"
+        assert live_cfg.avg_items_needed_per_order == pytest.approx(4.0)
+        assert live_cfg.sku_count_distribution == "POISSON"
+        assert live_cfg.avg_cases_per_item == pytest.approx(3.0)
+        assert live_cfg.cases_per_item_distribution == "POISSON"
+        assert live_cfg.simultaneous_items_picked == 2
+        assert live_cfg.planned_start_lead_time_s == pytest.approx(600.0)
+        assert live_cfg.staging_slack_time_s == pytest.approx(1800.0)
+
+    def test_trigger_pio_batch_statistical_fallback_when_live_strategy_is_exact(
+        self, loaded_manager: SimulationManager
+    ):
+        loaded_manager.update_pio_config(strategy_name="exact_orders")
+        assert loaded_manager.get_pio_config().pio_config.strategy_name == "exact_orders"
+
+        orders = loaded_manager.trigger_pio_batch(
+            count=2,
+            mode="statistical",
+            avg_items_needed=2.0,
+            sku_count_distribution="FIXED",
+            avg_cases_per_item=3.0,
+            cases_per_item_distribution="FIXED",
+        )
+        assert len(orders) == 2
+
+        persisted = _fetch_pios_with_lines(loaded_manager)
+        assert len(persisted) == 2
+        for _, lines in persisted:
+            assert len(lines) == 2
+            assert all(cases == 3 for _, cases in lines)
+
+        assert loaded_manager.get_pio_config().pio_config.strategy_name == "exact_orders"
+
+    def test_trigger_pio_batch_exact_mode_cubature_split_and_prng_invariance(
+        self, tmp_path: Path
+    ):
+        mgr_test = SimulationManager(db_url=tmp_path / "prng_test.db")
+        mgr_ctrl = SimulationManager(db_url=tmp_path / "prng_ctrl.db")
+        try:
+            mgr_test.load_config(CONFIG_PATH)
+            mgr_ctrl.load_config(CONFIG_PATH)
+            mgr_test.create_state("default_warehouse", "test_state", master_seed=42)
+            mgr_ctrl.create_state("default_warehouse", "ctrl_state", master_seed=42)
+
+            mgr_test.step(15.0)
+            mgr_ctrl.step(15.0)
+
+            with mgr_test.db.unit_of_work() as uow:
+                st_before = uow.states.get_by_id(mgr_test._active_state_id)
+                assert st_before is not None
+                rng_before = st_before.rng_state_json
+
+            # Exact order: duplicate SKU-3002 lines aggregate (2 + 1 = 3), pack-pattern sorts SKU-1001 before SKU-3002
+            exact_orders = mgr_test.trigger_pio_batch(
+                mode="exact",
+                exact_orders=[
+                    ExactOrderSpec(
+                        lines=[
+                            ExactOrderLineSpec(item_number="SKU-3002", cases_needed=2),
+                            ExactOrderLineSpec(item_number="SKU-1001", cases_needed=3),
+                            ExactOrderLineSpec(item_number="SKU-3002", cases_needed=1),
+                        ]
+                    )
+                ],
+                planned_start_lead_time_s=90.0,
+                staging_slack_time_s=250.0,
+            )
+            assert len(exact_orders) == 1
+
+            persisted_after_exact = _fetch_pios_with_lines(mgr_test)
+            exact_order, exact_lines = persisted_after_exact[-1]
+            assert exact_order.pio_number == exact_orders[0].pio_number
+            assert exact_lines == [("SKU-1001", 3), ("SKU-3002", 3)]
+            assert exact_order.planned_start_time == pytest.approx(15.0 + 90.0)
+            assert exact_order.latest_finish_time == pytest.approx(
+                exact_order.planned_finish_time + 250.0
+            )
+
+            # Cubature split: SKU-1003 is 20.5 kg/case -> 48 cases = 984 kg <= 1000 kg; 55 cases splits into 48 + 7
+            split_orders = mgr_test.trigger_pio_batch(
+                mode="exact",
+                exact_orders=[
+                    {"lines": [{"item_number": "SKU-1003", "cases_needed": 55}]}
+                ],
+            )
+            assert len(split_orders) == 2
+            persisted_after_split = _fetch_pios_with_lines(mgr_test)
+            split_slice = persisted_after_split[-2:]
+            assert split_slice[0][1] == [("SKU-1003", 48)]
+            assert split_slice[1][1] == [("SKU-1003", 7)]
+
+            with mgr_test.db.unit_of_work() as uow:
+                st_after_exact = uow.states.get_by_id(mgr_test._active_state_id)
+                assert st_after_exact is not None
+                assert st_after_exact.rng_state_json == rng_before
+
+            # Statistical PRNG stream must remain identical to untouched control manager
+            stat_test = mgr_test.trigger_pio_batch(count=3, mode="statistical")
+            stat_ctrl = mgr_ctrl.trigger_pio_batch(count=3, mode="statistical")
+
+            test_tail = _fetch_pios_with_lines(mgr_test)[-3:]
+            ctrl_tail = _fetch_pios_with_lines(mgr_ctrl)[-3:]
+            assert [o.pio_number for o in stat_test] == [o.pio_number for o, _ in test_tail]
+            assert [o.pio_number for o in stat_ctrl] == [o.pio_number for o, _ in ctrl_tail]
+            assert [lines for _, lines in test_tail] == [lines for _, lines in ctrl_tail]
+
+            with (
+                mgr_test.db.unit_of_work() as uow_t,
+                mgr_ctrl.db.unit_of_work() as uow_c,
+            ):
+                rng_t = uow_t.states.get_by_id(mgr_test._active_state_id).rng_state_json
+                rng_c = uow_c.states.get_by_id(mgr_ctrl._active_state_id).rng_state_json
+                assert rng_t == rng_c
+        finally:
+            if mgr_test.is_running:
+                mgr_test.pause()
+            if mgr_ctrl.is_running:
+                mgr_ctrl.pause()
+
+    def test_trigger_pio_batch_error_paths(
+        self, loaded_manager: SimulationManager, tmp_path: Path
+    ):
+        with pytest.raises(ValueError, match="exact_orders"):
+            loaded_manager.trigger_pio_batch(mode="exact", exact_orders=[])
+
+        with pytest.raises(ValueError, match="exact_orders"):
+            loaded_manager.trigger_pio_batch(mode="exact")
+
+        with pytest.raises(ValueError, match="exact_orders"):
+            loaded_manager.trigger_pio_batch(
+                mode="statistical",
+                exact_orders=[{"lines": [{"item_number": "SKU-1001", "cases_needed": 1}]}],
+            )
+
+        with pytest.raises(UnknownPIOStrategyError):
+            loaded_manager.trigger_pio_batch(
+                mode="statistical",
+                strategy_name="unknown_strategy_name",
+            )
+
+        # Build a valid YAML config whose target_outbound_cubature cannot hold even 1 case of SKU-1003 (20.5 kg)
+        raw_cfg = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
+        raw_cfg["cubatures"].append(
+            {
+                "name": "CUB-TIGHT-OUTBOUND",
+                "loading_aid_code": "PALLET-EURO",
+                "max_base_area_m2": 0.96,
+                "max_height_m": 1.8,
+                "max_total_volume_m3": 1.8,
+                "max_load_volume_m3": 1.75,
+                "max_weight_kg": 10.0,
+            }
+        )
+        raw_cfg["pio_generator"]["target_outbound_cubature"] = "CUB-TIGHT-OUTBOUND"
+        tight_yaml = tmp_path / "tight_cubature.yaml"
+        tight_yaml.write_text(yaml.safe_dump(raw_cfg), encoding="utf-8")
+
+        tight_mgr = SimulationManager(db_url=tmp_path / "tight_cubature.db")
+        try:
+            tight_mgr.load_config(tight_yaml)
+            tight_mgr.create_state("default_warehouse", "tight_state")
+            with pytest.raises(IncompatibleCubatureError):
+                tight_mgr.trigger_pio_batch(
+                    mode="exact",
+                    exact_orders=[
+                        {"lines": [{"item_number": "SKU-1003", "cases_needed": 1}]}
+                    ],
+                )
+        finally:
+            if tight_mgr.is_running:
+                tight_mgr.pause()
+
+
+class TestLifecycleConfigSync:
+    """Tests ensuring SimulationManager._config and get_pio_config() remain synced across lifecycle transitions."""
+
+    def test_exact_queue_exhaustion_syncs_config_and_disables_auto_generation(
+        self, loaded_manager: SimulationManager
+    ):
+        loaded_manager.update_pio_config(
+            auto_mode="exact_queue",
+            order_arrival_interval_s=30.0,
+            exact_wave_queue=[
+                [{"lines": [{"item_number": "SKU-1001", "cases_needed": 2}]}],
+                [{"lines": [{"item_number": "SKU-1002", "cases_needed": 3}]}],
+            ],
+            queue_exhausted_behavior="stop",
+        )
+
+        # Wave 0 fires at t=0.0, Wave 1 (final) fires at t=30.0
+        loaded_manager.step(1.0)
+        mid_cfg = loaded_manager.get_pio_config()
+        assert mid_cfg.exact_wave_cursor == 1
+        assert mid_cfg.remaining_exact_waves == 1
+        assert mid_cfg.pio_config.auto_generate_pios is True
+
+        loaded_manager.step(30.0)
+        assert loaded_manager._config.pio_generator.auto_generate_pios is False
+
+        exhausted_cfg = loaded_manager.get_pio_config()
+        assert exhausted_cfg.pio_config.auto_generate_pios is False
+        assert exhausted_cfg.exact_wave_cursor == 2
+        assert exhausted_cfg.remaining_exact_waves == 0
+        assert exhausted_cfg.next_wave_sim_time is None
+
+        count_at_exhaustion = len(_fetch_pios_with_lines(loaded_manager))
+        assert count_at_exhaustion == 2
+        loaded_manager.step(120.0)
+        assert len(_fetch_pios_with_lines(loaded_manager)) == count_at_exhaustion
+
+    def test_save_and_resume_state_preserves_modified_pio_config(self, temp_db_path: Path):
+        mgr1 = SimulationManager(db_url=temp_db_path)
+        try:
+            mgr1.load_config(CONFIG_PATH)
+            st = mgr1.create_state("default_warehouse", "persisted_pio_cfg")
+            mgr1.step(1.0)
+
+            mgr1.update_pio_config(
+                auto_mode="exact_queue",
+                order_arrival_interval_s=77.0,
+                avg_items_needed_per_order=2.0,
+                exact_wave_queue=[
+                    [{"lines": [{"item_number": "SKU-1001", "cases_needed": 2}]}],
+                    [{"lines": [{"item_number": "SKU-2002", "cases_needed": 4}]}],
+                ],
+                queue_exhausted_behavior="fallback_statistical",
+            )
+            # Advance past wave 0 at t=78.0 so exact_wave_cursor == 1
+            mgr1.step(78.0)
+            mgr1.save_state("before_resume")
+            state_id = st.state_id
+        finally:
+            if mgr1.is_running:
+                mgr1.pause()
+
+        # Brand new SimulationManager pointing to the same SQLite DB
+        mgr2 = SimulationManager(db_url=temp_db_path)
+        try:
+            mgr2.resume_state(state_id)
+            resumed_snap = mgr2.get_pio_config()
+
+            for pio_cfg in (
+                resumed_snap.pio_config,
+                mgr2._config.pio_generator,
+            ):
+                assert pio_cfg.order_arrival_interval_s == pytest.approx(77.0)
+                assert pio_cfg.auto_mode == "exact_queue"
+                assert pio_cfg.avg_items_needed_per_order == pytest.approx(2.0)
+                assert pio_cfg.queue_exhausted_behavior == "fallback_statistical"
+                assert len(pio_cfg.exact_wave_queue) == 2
+                assert pio_cfg.exact_wave_queue[0][0].lines[0].item_number == "SKU-1001"
+                assert pio_cfg.exact_wave_queue[1][0].lines[0].item_number == "SKU-2002"
+
+            assert resumed_snap.exact_wave_cursor == 1
+            assert resumed_snap.remaining_exact_waves == 1
+
+            # Stepping past next wave executes wave 1 from the resumed exact queue
+            before_count = len(_fetch_pios_with_lines(mgr2))
+            mgr2.step(77.0)
+            after_orders = _fetch_pios_with_lines(mgr2)
+            assert len(after_orders) == before_count + 1
+            assert after_orders[-1][1] == [("SKU-2002", 4)]
+        finally:
+            if mgr2.is_running:
+                mgr2.pause()
+
+    def test_revert_rewind_and_restart_restore_historical_pio_config(
+        self, loaded_manager: SimulationManager
+    ):
+        # Capture baseline config at t=0.0 and save checkpoint before config change at t=20s
+        loaded_manager.step(20.0)
+        loaded_manager.save_state("ckpt_20s")
+
+        # Advance to t=50s and apply live PIO config modification
+        loaded_manager.step(30.0)
+        assert loaded_manager.get_pio_config().sim_time == pytest.approx(50.0)
+        loaded_manager.update_pio_config(
+            auto_mode="exact_repeat",
+            order_arrival_interval_s=55.0,
+            avg_items_needed_per_order=2.0,
+            exact_orders=[{"lines": [{"item_number": "SKU-2003", "cases_needed": 3}]}],
+        )
+
+        # Advance to t=70s, save checkpoint, then advance to t=200s and mutate config again
+        loaded_manager.step(20.0)
+        ckpt_70 = loaded_manager.save_state("ckpt_70s")
+        loaded_manager.step(130.0)
+        assert loaded_manager.get_pio_config().sim_time == pytest.approx(200.0)
+        loaded_manager.update_pio_config(
+            auto_generate_pios=False,
+            order_arrival_interval_s=99.0,
+        )
+
+        # 1. revert_to_checkpoint(ckpt_70) restores the t=70s config
+        loaded_manager.revert_to_checkpoint(
+            ckpt_70.checkpoint_id, prune_future_checkpoints=False
+        )
+        reverted_snap = loaded_manager.get_pio_config()
+        assert reverted_snap.sim_time == pytest.approx(70.0)
+        for pio_cfg in (
+            reverted_snap.pio_config,
+            loaded_manager._config.pio_generator,
+        ):
+            assert pio_cfg.auto_generate_pios is True
+            assert pio_cfg.auto_mode == "exact_repeat"
+            assert pio_cfg.order_arrival_interval_s == pytest.approx(55.0)
+            assert pio_cfg.avg_items_needed_per_order == pytest.approx(2.0)
+            assert len(pio_cfg.exact_orders) == 1
+            assert pio_cfg.exact_orders[0].lines[0].item_number == "SKU-2003"
+
+        # 2. rewind_to_time(25.0) rewinds before the t=50s config change
+        loaded_manager.rewind_to_time(25.0)
+        rewound_snap = loaded_manager.get_pio_config()
+        assert rewound_snap.sim_time == pytest.approx(25.0)
+        for pio_cfg in (
+            rewound_snap.pio_config,
+            loaded_manager._config.pio_generator,
+        ):
+            assert pio_cfg.auto_generate_pios is True
+            assert pio_cfg.auto_mode == "statistical"
+            assert pio_cfg.order_arrival_interval_s == pytest.approx(180.0)
+            assert pio_cfg.avg_items_needed_per_order == pytest.approx(4.0)
+            assert pio_cfg.exact_orders == []
+
+        # 3. Modify config, step forward, then restart_state() -> restores t=0s genesis config
+        loaded_manager.update_pio_config(
+            auto_generate_pios=False,
+            order_arrival_interval_s=120.0,
+        )
+        loaded_manager.step(15.0)
+        loaded_manager.restart_state()
+
+        restarted_snap = loaded_manager.get_pio_config()
+        assert restarted_snap.sim_time == pytest.approx(0.0)
+        assert restarted_snap.next_wave_sim_time == pytest.approx(0.0)
+        for pio_cfg in (
+            restarted_snap.pio_config,
+            loaded_manager._config.pio_generator,
+        ):
+            assert pio_cfg.auto_generate_pios is True
+            assert pio_cfg.auto_mode == "statistical"
+            assert pio_cfg.order_arrival_interval_s == pytest.approx(180.0)
+            assert pio_cfg.avg_items_needed_per_order == pytest.approx(4.0)
+            assert pio_cfg.exact_orders == []
+
