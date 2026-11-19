@@ -1,10 +1,15 @@
 """Unit tests for configuration schema and cross-field validators."""
 
+import copy
+from pathlib import Path
+
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from warehouse_sim.src.config_schema import (
     ClockConfig,
+    ConfigValidationError,
     CubatureConfig,
     ExactOrderLineSpec,
     ExactOrderSpec,
@@ -485,4 +490,232 @@ def test_warehouse_config_exact_orders_cross_field_validation():
     ]
     with pytest.raises(ValidationError, match="single-case volume.*exceeds target outbound cubature"):
         WarehouseConfig.model_validate(vol_case_dict)
+
+
+def _load_default_yaml_dict() -> dict:
+    """Load the baseline default_warehouse.yaml into a fresh dictionary."""
+    default_yaml_path = (
+        Path(__file__).resolve().parents[1] / "config" / "default_warehouse.yaml"
+    )
+    with default_yaml_path.open("r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle)
+    assert isinstance(data, dict)
+    return data
+
+
+def _write_yaml_profile(
+    base_data: dict,
+    out_path: Path,
+    *,
+    pio_updates: dict | None = None,
+    mutator=None,
+) -> Path:
+    """Write a modified copy of base_data as a YAML profile on disk."""
+    payload = copy.deepcopy(base_data)
+    if pio_updates:
+        payload["pio_generator"].update(pio_updates)
+    if mutator is not None:
+        mutator(payload)
+    out_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    return out_path
+
+
+def test_load_yaml_exact_repeat_and_exact_queue_profiles(tmp_path: Path):
+    base_data = _load_default_yaml_dict()
+
+    repeat_yaml = _write_yaml_profile(
+        base_data,
+        tmp_path / "exact_repeat.yaml",
+        pio_updates={
+            "auto_mode": "exact_repeat",
+            "auto_wave_batch_size": 2,
+            "exact_orders": [
+                {
+                    "lines": [
+                        {"item_number": "SKU-1001", "cases_needed": 3},
+                        {"item_number": "SKU-3002", "cases_needed": 2},
+                    ],
+                    "simultaneous_items_picked": 1,
+                    "planned_start_lead_time_s": 45.0,
+                    "staging_slack_time_s": 240.0,
+                }
+            ],
+        },
+    )
+    cfg_repeat = load_warehouse_config(repeat_yaml)
+    assert cfg_repeat.pio_generator.auto_generate_pios is True
+    assert cfg_repeat.pio_generator.effective_auto_generate_pios() is True
+    assert cfg_repeat.pio_generator.auto_mode == "exact_repeat"
+    assert cfg_repeat.pio_generator.auto_wave_batch_size == 2
+    assert len(cfg_repeat.pio_generator.exact_orders) == 1
+    repeat_order = cfg_repeat.pio_generator.exact_orders[0]
+    assert [(line.item_number, line.cases_needed) for line in repeat_order.lines] == [
+        ("SKU-1001", 3),
+        ("SKU-3002", 2),
+    ]
+    assert repeat_order.simultaneous_items_picked == 1
+    assert repeat_order.planned_start_lead_time_s == 45.0
+    assert repeat_order.staging_slack_time_s == 240.0
+
+    queue_yaml = _write_yaml_profile(
+        base_data,
+        tmp_path / "exact_queue.yaml",
+        pio_updates={
+            "auto_mode": "exact_queue",
+            "queue_exhausted_behavior": "fallback_statistical",
+            "auto_wave_batch_size": 2,
+            "exact_wave_queue": [
+                [
+                    {
+                        "lines": [
+                            {"item_number": "SKU-1001", "cases_needed": 2},
+                            {"item_number": "SKU-3002", "cases_needed": 1},
+                        ]
+                    }
+                ],
+                [
+                    {"lines": [{"item_number": "SKU-2001", "cases_needed": 4}]},
+                    {
+                        "lines": [{"item_number": "SKU-1002", "cases_needed": 5}],
+                        "simultaneous_items_picked": 1,
+                    },
+                ],
+            ],
+        },
+    )
+    cfg_queue = load_warehouse_config(queue_yaml)
+    assert cfg_queue.pio_generator.auto_generate_pios is True
+    assert cfg_queue.pio_generator.effective_auto_generate_pios() is True
+    assert cfg_queue.pio_generator.auto_mode == "exact_queue"
+    assert cfg_queue.pio_generator.queue_exhausted_behavior == "fallback_statistical"
+    assert cfg_queue.pio_generator.auto_wave_batch_size == 2
+    assert len(cfg_queue.pio_generator.exact_wave_queue) == 2
+    wave_1, wave_2 = cfg_queue.pio_generator.exact_wave_queue
+    assert len(wave_1) == 1
+    assert [(line.item_number, line.cases_needed) for line in wave_1[0].lines] == [
+        ("SKU-1001", 2),
+        ("SKU-3002", 1),
+    ]
+    assert len(wave_2) == 2
+    assert [(line.item_number, line.cases_needed) for line in wave_2[0].lines] == [
+        ("SKU-2001", 4),
+    ]
+    assert [(line.item_number, line.cases_needed) for line in wave_2[1].lines] == [
+        ("SKU-1002", 5),
+    ]
+    assert wave_2[1].simultaneous_items_picked == 1
+
+    def _clear_top_level_auto(payload: dict) -> None:
+        payload["pio_generator"].pop("auto_generate_pios", None)
+
+    legacy_yaml = _write_yaml_profile(
+        base_data,
+        tmp_path / "legacy_disabled.yaml",
+        pio_updates={"custom_options": {"auto_generate_pios": False}},
+        mutator=_clear_top_level_auto,
+    )
+    cfg_legacy = load_warehouse_config(legacy_yaml)
+    assert cfg_legacy.pio_generator.auto_generate_pios is False
+    assert cfg_legacy.pio_generator.custom_options == {"auto_generate_pios": False}
+    assert cfg_legacy.pio_generator.effective_auto_generate_pios() is False
+
+
+def test_load_yaml_rejects_invalid_exact_configs(tmp_path: Path):
+    base_data = _load_default_yaml_dict()
+
+    def _shrink_pallet_weight(payload: dict) -> None:
+        payload["cubatures"][0]["max_weight_kg"] = 5.0  # SKU-1001 is 12.5 kg/case
+
+    def _use_tiny_outbound_cubature(payload: dict) -> None:
+        payload["cubatures"].append(
+            {
+                "name": "CUB-SMALL-OUTBOUND",
+                "loading_aid_code": "TRAY-STD",
+                "max_base_area_m2": 0.24,
+                "max_height_m": 0.35,
+                "max_total_volume_m3": 0.05,
+                "max_load_volume_m3": 0.005,  # SKU-1001 case is 0.027664 m3
+                "max_weight_kg": 35.0,
+            }
+        )
+        payload["pio_generator"]["target_outbound_cubature"] = "CUB-SMALL-OUTBOUND"
+
+    invalid_cases = [
+        (
+            "unknown_sku.yaml",
+            {
+                "auto_mode": "exact_repeat",
+                "exact_orders": [
+                    {"lines": [{"item_number": "SKU-DOES-NOT-EXIST", "cases_needed": 1}]}
+                ],
+            },
+            None,
+            "unknown SKU 'SKU-DOES-NOT-EXIST'",
+        ),
+        (
+            "empty_inner_wave.yaml",
+            {
+                "auto_mode": "exact_queue",
+                "exact_wave_queue": [
+                    [{"lines": [{"item_number": "SKU-1001", "cases_needed": 1}]}],
+                    [],
+                ],
+            },
+            None,
+            "empty waves",
+        ),
+        (
+            "weight_overflow.yaml",
+            {
+                "auto_mode": "exact_repeat",
+                "exact_orders": [
+                    {"lines": [{"item_number": "SKU-1001", "cases_needed": 1}]}
+                ],
+            },
+            _shrink_pallet_weight,
+            "single-case weight.*exceeds target outbound cubature",
+        ),
+        (
+            "volume_overflow.yaml",
+            {
+                "auto_mode": "exact_queue",
+                "exact_wave_queue": [
+                    [{"lines": [{"item_number": "SKU-1001", "cases_needed": 1}]}]
+                ],
+            },
+            _use_tiny_outbound_cubature,
+            "single-case volume.*exceeds target outbound cubature",
+        ),
+        (
+            "empty_exact_repeat.yaml",
+            {
+                "auto_generate_pios": True,
+                "auto_mode": "exact_repeat",
+                "exact_orders": [],
+            },
+            None,
+            "exact_orders",
+        ),
+        (
+            "empty_exact_queue.yaml",
+            {
+                "auto_generate_pios": True,
+                "auto_mode": "exact_queue",
+                "exact_wave_queue": [],
+            },
+            None,
+            "exact_wave_queue",
+        ),
+    ]
+
+    for filename, pio_updates, mutator, error_pattern in invalid_cases:
+        bad_yaml = _write_yaml_profile(
+            base_data,
+            tmp_path / filename,
+            pio_updates=pio_updates,
+            mutator=mutator,
+        )
+        with pytest.raises((ValidationError, ConfigValidationError), match=error_pattern):
+            load_warehouse_config(bad_yaml)
+
 
