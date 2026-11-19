@@ -18,13 +18,22 @@ from warehouse_sim.backend.schemas import (
     GenerateOrdersResponse,
     LoadProfileRequest,
     OrderTimelineResponse,
+    PIOConfigResponse,
     ProfileWithStatesDTO,
     SimulationControlRequest,
     TimelineResponse,
+    UpdatePIOConfigRequest,
     WarehouseSnapshotPayload,
     ZoneDetailResponse,
 )
-from warehouse_sim.src.models import InvalidRewindTargetError
+from warehouse_sim.src.config_schema import ConfigValidationError
+from warehouse_sim.src.models import (
+    CubatureOverflowError,
+    DomainError,
+    IncompatibleCubatureError,
+    InvalidRewindTargetError,
+    UnknownPIOStrategyError,
+)
 from warehouse_sim.src.services.sim_service import (
     CheckpointNotFoundError,
     ProfileNotFoundError,
@@ -147,6 +156,77 @@ async def control_simulation(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 
 
+@api_router.get(
+    "/simulation/{profile_id}/orders/config",
+    response_model=PIOConfigResponse,
+)
+async def get_orders_config(
+    profile_id: str,
+    registry: RunnerRegistry = Depends(get_registry),
+) -> PIOConfigResponse:
+    """Returns the live PIO generation configuration, wave queue state, and SKU catalog."""
+    runner = registry.get_runner(profile_id)
+    if runner is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Profile runner '{profile_id}' not found.",
+        )
+
+    try:
+        dto = await runner.get_pio_config()
+        return PIOConfigResponse.from_dto(profile_id=runner.profile_name, dto=dto)
+    except (StateNotFoundError, ProfileNotFoundError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+
+
+@api_router.put(
+    "/simulation/{profile_id}/orders/config",
+    response_model=PIOConfigResponse,
+)
+async def update_orders_config(
+    profile_id: str,
+    payload: UpdatePIOConfigRequest,
+    registry: RunnerRegistry = Depends(get_registry),
+) -> PIOConfigResponse:
+    """Updates live PIO generator settings, exact templates/queues, and broadcasts snapshot."""
+    runner = registry.get_runner(profile_id)
+    if runner is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Profile runner '{profile_id}' not found.",
+        )
+
+    updates = payload.model_dump(exclude_unset=True)
+    reset_cursor = updates.pop("reset_exact_wave_cursor", None)
+    reschedule_pending = updates.pop("reschedule_pending_wave", True)
+
+    try:
+        dto, snapshot = await runner.update_pio_config(
+            updates=updates,
+            reset_exact_wave_cursor=reset_cursor,
+            reschedule_pending_wave=reschedule_pending,
+        )
+        return PIOConfigResponse.from_dto(
+            profile_id=runner.profile_name,
+            dto=dto,
+            snapshot=snapshot,
+        )
+    except (StateNotFoundError, ProfileNotFoundError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except (
+        UnknownPIOStrategyError,
+        IncompatibleCubatureError,
+        CubatureOverflowError,
+        ConfigValidationError,
+        ValueError,
+        DomainError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        )
+
+
 @api_router.post(
     "/simulation/{profile_id}/orders/generate",
     response_model=GenerateOrdersResponse,
@@ -164,22 +244,45 @@ async def generate_orders(
             detail=f"Profile runner '{profile_id}' not found.",
         )
 
+    exact_orders_specs = (
+        [spec.to_core_spec() for spec in payload.exact_orders]
+        if payload.exact_orders is not None
+        else None
+    )
+
     try:
         pio_numbers, snapshot = await runner.trigger_pio_batch(
             count=payload.count,
             avg_items_needed=payload.avg_items_needed,
             simultaneous_items_picked=payload.simultaneous_items_picked,
             avg_cases_per_item=payload.avg_cases_per_item,
+            mode=payload.mode,
+            strategy_name=payload.strategy_name,
+            sku_count_distribution=payload.sku_count_distribution,
+            cases_per_item_distribution=payload.cases_per_item_distribution,
+            planned_start_lead_time_s=payload.planned_start_lead_time_s,
+            staging_slack_time_s=payload.staging_slack_time_s,
+            exact_orders=exact_orders_specs,
         )
         return GenerateOrdersResponse(
             generated_count=len(pio_numbers),
             pio_numbers=pio_numbers,
             snapshot=snapshot,
         )
-    except StateNotFoundError as exc:
+    except (StateNotFoundError, ProfileNotFoundError) as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    except (
+        UnknownPIOStrategyError,
+        IncompatibleCubatureError,
+        CubatureOverflowError,
+        ConfigValidationError,
+        ValueError,
+        DomainError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        )
 
 
 @api_router.get(
