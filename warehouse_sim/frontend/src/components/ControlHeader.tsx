@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { NavLink } from 'react-router-dom';
 import {
   Boxes,
@@ -10,10 +10,12 @@ import {
   X,
   LayoutGrid,
   GanttChart,
+  Repeat,
 } from 'lucide-react';
 import { useSimStore } from '../store/useSimStore';
 import { ZONE_ROUTES, ORDER_TIMELINE_PATH } from '../constants/routes';
-import type { SimulationRunStatus } from '../types/warehouse';
+import { formatTimelineTime } from '../utils/orderTimeline';
+import type { PIOConfigResponse, SimulationRunStatus } from '../types/warehouse';
 
 const navLinkClass = ({ isActive }: { isActive: boolean }) =>
   `inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-xs transition whitespace-nowrap ${
@@ -30,6 +32,18 @@ const SPEED_OPTIONS = [
   { label: '10,000x', value: 10000 },
 ];
 
+function getAutoModeLabel(config: PIOConfigResponse): string {
+  switch (config.auto_mode) {
+    case 'exact_repeat':
+      return 'Repeat';
+    case 'exact_queue':
+      return `Queue ${config.remaining_exact_waves} left`;
+    case 'statistical':
+    default:
+      return 'Stat';
+  }
+}
+
 export const ControlHeader: React.FC = () => {
   const {
     profiles,
@@ -41,19 +55,67 @@ export const ControlHeader: React.FC = () => {
     reconnectAttempt,
     lastError,
     speedMultiplier,
+    ordersConfig,
+    isUpdatingOrdersConfig,
     loadProfile,
     play,
     pause,
     step,
     setSpeed,
     setOrderModalOpen,
+    fetchOrdersConfig,
+    updateOrdersConfig,
   } = useSimStore();
 
   const [dismissedError, setDismissedError] = useState<string | null>(null);
+  const lastRefreshedWaveTimeRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    lastRefreshedWaveTimeRef.current = null;
+  }, [activeProfileId, activeStateId, ordersConfig?.next_wave_sim_time]);
+
+  useEffect(() => {
+    if (
+      !activeProfileId ||
+      ordersConfig == null ||
+      !ordersConfig.auto_generate_pios ||
+      ordersConfig.next_wave_sim_time === null ||
+      !snapshot ||
+      snapshot.mode !== 'LIVE' ||
+      snapshot.sim_time < ordersConfig.next_wave_sim_time
+    ) {
+      return;
+    }
+
+    if (lastRefreshedWaveTimeRef.current !== ordersConfig.next_wave_sim_time) {
+      lastRefreshedWaveTimeRef.current = ordersConfig.next_wave_sim_time;
+      void Promise.resolve(fetchOrdersConfig?.()).catch(() => undefined);
+    }
+  }, [activeProfileId, activeStateId, ordersConfig, snapshot, fetchOrdersConfig]);
 
   const effectiveSpeed = snapshot?.speed_multiplier ?? speedMultiplier;
   const currentStatus: SimulationRunStatus = snapshot?.run_status ?? 'INITIALIZED';
   const isRunning = currentStatus === 'RUNNING';
+
+  const handleAutoToggleClick = () => {
+    if (!ordersConfig) return;
+    const nextEnabled = !ordersConfig.auto_generate_pios;
+    const requiresExactConfiguration =
+      nextEnabled &&
+      ((ordersConfig.auto_mode === 'exact_repeat' &&
+        (ordersConfig.exact_orders?.length ?? 0) === 0) ||
+        (ordersConfig.auto_mode === 'exact_queue' &&
+          (ordersConfig.exact_wave_queue?.length ?? 0) === 0));
+
+    if (requiresExactConfiguration) {
+      setOrderModalOpen(true, 'auto');
+      return;
+    }
+
+    void Promise.resolve(
+      updateOrdersConfig?.({ auto_generate_pios: nextEnabled })
+    ).catch(() => undefined);
+  };
 
   const handleProfileChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
     const value = e.target.value;
@@ -250,7 +312,56 @@ export const ControlHeader: React.FC = () => {
         </div>
 
         {/* Right: Actions & Telemetry Metrics */}
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          {ordersConfig != null && (
+            <div className="flex items-center gap-1.5 bg-slate-950/80 border border-slate-800 rounded px-1.5 py-1">
+              <button
+                type="button"
+                data-testid="auto-wave-toggle-btn"
+                aria-label="Toggle automatic order generation"
+                title={
+                  ordersConfig.auto_generate_pios
+                    ? 'Disable automatic order waves'
+                    : 'Enable automatic order waves'
+                }
+                disabled={Boolean(isUpdatingOrdersConfig)}
+                onClick={handleAutoToggleClick}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-mono font-bold tracking-wide transition ${
+                  ordersConfig.auto_generate_pios
+                    ? 'bg-emerald-950/70 border-emerald-600/60 text-emerald-300 hover:bg-emerald-900/70'
+                    : 'bg-amber-950/50 border-amber-600/50 text-amber-300 hover:bg-amber-900/50'
+                } ${isUpdatingOrdersConfig ? 'opacity-50 cursor-wait' : ''}`}
+              >
+                <Repeat className="w-3 h-3" />
+                <span>{ordersConfig.auto_generate_pios ? 'AUTO ON' : 'AUTO OFF'}</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="auto-wave-status-pill"
+                aria-label="Configure automatic order waves"
+                title="Open automatic wave configuration"
+                onClick={() => setOrderModalOpen(true, 'auto')}
+                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-mono text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
+              >
+                <span className="font-semibold text-sky-300">
+                  {getAutoModeLabel(ordersConfig)}
+                </span>
+                <span className="text-slate-500">·</span>
+                <span>{ordersConfig.order_arrival_interval_s}s</span>
+                {ordersConfig.auto_generate_pios &&
+                  ordersConfig.next_wave_sim_time !== null && (
+                    <>
+                      <span className="text-slate-500">·</span>
+                      <span className="text-emerald-300">
+                        Next {formatTimelineTime(ordersConfig.next_wave_sim_time)}
+                      </span>
+                    </>
+                  )}
+              </button>
+            </div>
+          )}
+
           {/* Order Generator Modal Trigger */}
           <button
             onClick={() => setOrderModalOpen(true)}
