@@ -9,16 +9,25 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional, Sequence
 from uuid import UUID
 
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlmodel import distinct, func, select
 
-from warehouse_sim.src.config_schema import WarehouseConfig, load_warehouse_config
+from warehouse_sim.src.config_schema import (
+    ConfigValidationError,
+    ExactOrderSpec,
+    PIOGeneratorConfig,
+    WarehouseConfig,
+    load_warehouse_config,
+)
 from warehouse_sim.src.database import DatabaseManager, UnitOfWork
-from warehouse_sim.src.generators.pio_generator import PickingOrderGenerator
+from warehouse_sim.src.generators.pio_generator import (
+    PickingOrderGenerator,
+    PIOStrategyRegistry,
+)
 from warehouse_sim.src.models import (
     CheckpointType,
     DomainError,
@@ -44,6 +53,7 @@ from warehouse_sim.src.models import (
     TransportOrder,
 )
 from warehouse_sim.src.simulation.bootstrap import StateBootstrapper
+from warehouse_sim.src.simulation.clock import EventType
 from warehouse_sim.src.simulation.engine import SCPEngine
 from warehouse_sim.src.simulation.recorder import (
     CorridorId,
@@ -161,6 +171,36 @@ class WarehouseMetricsSnapshot(BaseModel):
     pio_counts: OrderCountsTelemetry
     tpo_counts: OrderCountsTelemetry
     sla_on_time_pct: float
+
+
+class TargetCubatureSummaryDTO(BaseModel):
+    name: str
+    loading_aid_code: str
+    max_load_volume_m3: float
+    max_weight_kg: float
+
+
+class AvailableCatalogItemDTO(BaseModel):
+    item_number: str
+    name: str
+    abc_class: Literal["A", "B", "C"]
+    weight_kg_per_case: float
+    default_pkv_code: str
+    cases_per_layer: int
+    layers_per_pallet: int
+    case_volume_m3: float
+
+
+class PIOConfigSnapshot(BaseModel):
+    state_id: UUID
+    profile_name: str
+    sim_time: float
+    pio_config: PIOGeneratorConfig
+    exact_wave_cursor: int
+    remaining_exact_waves: int
+    next_wave_sim_time: Optional[float] = None
+    target_cubature: TargetCubatureSummaryDTO
+    available_items: list[AvailableCatalogItemDTO] = Field(default_factory=list)
 
 
 # =============================================================================
@@ -285,6 +325,11 @@ class SimulationManager:
     def is_running(self) -> bool:
         """Returns True if the daemon background thread is currently active."""
         return self._bg_thread is not None and self._bg_thread.is_alive()
+
+    def _sync_config_from_engine(self) -> None:
+        """Synchronizes cached WarehouseConfig with the active SCPEngine's live config."""
+        if self._engine is not None:
+            self._config = self._engine.config
 
     # -------------------------------------------------------------------------
     # Snapshot Builder (Internal)
@@ -485,16 +530,16 @@ class SimulationManager:
 
             self._active_state_id = active_sid
             self._active_profile_name = profile_name
-            self._config = config
 
             self._engine = SCPEngine(active_sid, config, self.db)
+            self._sync_config_from_engine()
             self._engine.clock.set_speed(speed_multiplier)
             self._engine.clock.status = status
 
             with self.db.unit_of_work() as uow:
                 st = uow.states.get_by_id(active_sid)
                 self._cached_metrics = self._build_metrics_snapshot_in_uow(
-                    uow, st, config, self._engine.clock.status, self._engine.clock.speed_multiplier
+                    uow, st, self._config, self._engine.clock.status, self._engine.clock.speed_multiplier
                 )
                 self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
                     uow, st.id, st.sim_time, mode="LIVE"
@@ -547,16 +592,16 @@ class SimulationManager:
 
             self._active_state_id = state_id
             self._active_profile_name = profile_name
-            self._config = config
 
             self._engine = SCPEngine(state_id, config, self.db)
+            self._sync_config_from_engine()
             self._engine.clock.set_speed(speed_multiplier)
             self._engine.clock.status = status
 
             with self.db.unit_of_work() as uow:
                 st = uow.states.get_by_id(state_id)
                 self._cached_metrics = self._build_metrics_snapshot_in_uow(
-                    uow, st, config, self._engine.clock.status, self._engine.clock.speed_multiplier
+                    uow, st, self._config, self._engine.clock.status, self._engine.clock.speed_multiplier
                 )
                 self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
                     uow, st.id, st.sim_time, mode="LIVE"
@@ -622,6 +667,7 @@ class SimulationManager:
                     )
 
             restored = self._engine.revert_to_checkpoint(checkpoint_id, prune_future_checkpoints=prune_future_checkpoints)
+            self._sync_config_from_engine()
             self._engine.clock.set_speed(restored.speed_multiplier)
             self._engine.clock.status = restored.status
 
@@ -647,6 +693,7 @@ class SimulationManager:
                 raise StateNotFoundError("No active state initialized.")
 
             restored = self._engine.rewind_to_time(target_sim_time, prune_future_checkpoints=prune_future_checkpoints)
+            self._sync_config_from_engine()
             self._engine.clock.set_speed(restored.speed_multiplier)
             self._engine.clock.status = restored.status
 
@@ -673,6 +720,7 @@ class SimulationManager:
                 raise StateNotFoundError("No active state initialized.")
 
             restored = self._engine.restart_from_genesis()
+            self._sync_config_from_engine()
             self._engine.clock.set_speed(restored.speed_multiplier)
             self._engine.clock.status = restored.status
 
@@ -765,6 +813,7 @@ class SimulationManager:
 
         with self._lock:
             self._engine.clock.pause()
+            self._sync_config_from_engine()
 
             with self.db.unit_of_work() as uow:
                 st = uow.states.get_by_id(self._active_state_id)
@@ -799,6 +848,7 @@ class SimulationManager:
 
             target_sim_time = self._engine.clock.sim_time + delta_sim_seconds
             self._engine.run_slice(target_sim_time)
+            self._sync_config_from_engine()
 
             with self.db.unit_of_work() as uow:
                 st = uow.states.get_by_id(self._active_state_id)
@@ -815,6 +865,110 @@ class SimulationManager:
                 )
 
             return self._cached_metrics
+
+    def get_pio_config(self) -> PIOConfigSnapshot:
+        """Returns the live PIOGeneratorConfig, queue/wave status, target cubature, and catalog SKUs."""
+        with self._lock:
+            if self._active_state_id is None or self._engine is None:
+                raise StateNotFoundError("No active state initialized.")
+            self._sync_config_from_engine()
+
+            with self.db.unit_of_work() as uow:
+                st = uow.states.get_by_id(self._active_state_id)
+                if st is None:
+                    raise StateNotFoundError(f"State {self._active_state_id} not found.")
+
+                engine_auto = bool(self._engine.auto_generate_pios)
+                effective_pio = self._engine.config.pio_generator
+                if effective_pio.auto_generate_pios != engine_auto or (
+                    "auto_generate_pios" in effective_pio.custom_options
+                    and effective_pio.custom_options["auto_generate_pios"] != engine_auto
+                ):
+                    pio_patch: dict[str, Any] = {"auto_generate_pios": engine_auto}
+                    if "auto_generate_pios" in effective_pio.custom_options:
+                        pio_patch["custom_options"] = {
+                            **effective_pio.custom_options,
+                            "auto_generate_pios": engine_auto,
+                        }
+                    effective_pio = effective_pio.model_copy(update=pio_patch)
+
+                remaining_exact_waves = (
+                    max(0, len(effective_pio.exact_wave_queue) - st.exact_wave_cursor)
+                    if effective_pio.auto_mode == "exact_queue"
+                    else 0
+                )
+                next_wave_sim_time = (
+                    min(
+                        (
+                            ev.sim_time
+                            for ev in self._engine.events
+                            if ev.event_type == EventType.PIO_WAVE_ARRIVAL
+                        ),
+                        default=None,
+                    )
+                    if engine_auto
+                    else None
+                )
+
+                cubature_cfg = next(
+                    (
+                        c
+                        for c in self._config.cubatures
+                        if c.name == effective_pio.target_outbound_cubature
+                    ),
+                    None,
+                )
+                if cubature_cfg is None:
+                    raise ConfigValidationError(
+                        f"Target outbound cubature '{effective_pio.target_outbound_cubature}' not found in configuration."
+                    )
+                target_cubature = TargetCubatureSummaryDTO(
+                    name=cubature_cfg.name,
+                    loading_aid_code=cubature_cfg.loading_aid_code,
+                    max_load_volume_m3=cubature_cfg.max_load_volume_m3,
+                    max_weight_kg=cubature_cfg.max_weight_kg,
+                )
+
+                available_items: list[AvailableCatalogItemDTO] = []
+                for item in sorted(self._config.items, key=lambda it: it.item_number):
+                    pkv = next(
+                        (
+                            p
+                            for p in item.packaging_versions
+                            if p.version_code == item.default_pkv_code
+                        ),
+                        item.packaging_versions[0],
+                    )
+                    available_items.append(
+                        AvailableCatalogItemDTO(
+                            item_number=item.item_number,
+                            name=item.name,
+                            abc_class=item.abc_class,
+                            weight_kg_per_case=item.weight_kg_per_case,
+                            default_pkv_code=pkv.version_code,
+                            cases_per_layer=pkv.cases_per_layer,
+                            layers_per_pallet=pkv.layers_per_pallet,
+                            case_volume_m3=pkv.case_volume_m3,
+                        )
+                    )
+
+                profile_name = self._active_profile_name or (
+                    prof.profile_name
+                    if (prof := uow.profiles.get_by_id(st.profile_id)) is not None
+                    else ""
+                )
+
+                return PIOConfigSnapshot(
+                    state_id=st.id,
+                    profile_name=profile_name,
+                    sim_time=round(st.sim_time, 6),
+                    pio_config=effective_pio,
+                    exact_wave_cursor=st.exact_wave_cursor,
+                    remaining_exact_waves=remaining_exact_waves,
+                    next_wave_sim_time=next_wave_sim_time,
+                    target_cubature=target_cubature,
+                    available_items=available_items,
+                )
 
     def trigger_pio_batch(
         self,
@@ -1879,6 +2033,7 @@ class SimulationManager:
 
                 try:
                     self._engine.run_slice(target_sim_time)
+                    self._sync_config_from_engine()
                     with self.db.unit_of_work() as uow:
                         st = uow.states.get_by_id(self._active_state_id)
                         if st is not None:
@@ -1898,6 +2053,7 @@ class SimulationManager:
                     logger.error("Simulation run_loop encountered exception: %s", exc, exc_info=True)
                     try:
                         self._engine.clock.pause()
+                        self._sync_config_from_engine()
                         with self.db.unit_of_work() as uow:
                             st = uow.states.get_by_id(self._active_state_id)
                             if st is not None:
