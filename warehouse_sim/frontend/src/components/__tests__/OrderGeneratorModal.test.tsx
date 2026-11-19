@@ -2,14 +2,85 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { OrderGeneratorModal } from '../OrderGeneratorModal';
 import { useSimStore } from '../../store/useSimStore';
-import type { WarehouseSnapshotPayload } from '../../types/warehouse';
+import type {
+  PIOConfigResponse,
+  WarehouseSnapshotPayload,
+} from '../../types/warehouse';
+
+function createMockOrdersConfig(
+  overrides: Partial<PIOConfigResponse> = {},
+): PIOConfigResponse {
+  return {
+    profile_id: 'default_warehouse',
+    state_id: 'state_01',
+    sim_time: 120,
+    auto_generate_pios: true,
+    auto_mode: 'statistical',
+    auto_wave_batch_size: 8,
+    order_arrival_interval_s: 120,
+    strategy_name: 'abc_velocity_weighted',
+    avg_items_needed_per_order: 6.5,
+    sku_count_distribution: 'NORMAL',
+    avg_cases_per_item: 5.5,
+    cases_per_item_distribution: 'FIXED',
+    simultaneous_items_picked: 4,
+    planned_start_lead_time_s: 450,
+    staging_slack_time_s: 1200,
+    target_outbound_cubature: 'CUB-EURO-PALLET-STD',
+    random_seed: 42,
+    custom_options: {},
+    exact_orders: [],
+    exact_wave_queue: [],
+    queue_exhausted_behavior: 'stop',
+    exact_wave_cursor: 0,
+    remaining_exact_waves: 0,
+    next_wave_sim_time: 240,
+    target_cubature: {
+      name: 'CUB-EURO-PALLET-STD',
+      loading_aid_code: 'PALLET',
+      max_load_volume_m3: 1.5,
+      max_weight_kg: 1000,
+    },
+    available_items: [
+      {
+        item_number: 'SKU-1001',
+        name: 'Sparkling Water',
+        abc_class: 'A',
+        weight_kg_per_case: 10,
+        default_pkv_code: 'PKV-1',
+        cases_per_layer: 8,
+        layers_per_pallet: 5,
+        case_volume_m3: 0.025,
+      },
+      {
+        item_number: 'SKU-2002',
+        name: 'Whole Milk',
+        abc_class: 'B',
+        weight_kg_per_case: 12,
+        default_pkv_code: 'PKV-2',
+        cases_per_layer: 6,
+        layers_per_pallet: 4,
+        case_volume_m3: 0.03,
+      },
+    ],
+    snapshot: null,
+    ...overrides,
+  };
+}
 
 describe('OrderGeneratorModal Component', () => {
   beforeEach(() => {
     useSimStore.setState({
       isOrderModalOpen: false,
+      orderModalTab: 'manual',
+      activeProfileId: null,
+      ordersConfig: null,
+      isLoadingOrdersConfig: false,
+      isUpdatingOrdersConfig: false,
       setOrderModalOpen: vi.fn(),
       generateOrders: vi.fn(),
+      fetchOrdersConfig: vi.fn().mockResolvedValue(null),
+      updateOrdersConfig: vi.fn(),
       lastError: null,
     });
   });
@@ -245,5 +316,348 @@ describe('OrderGeneratorModal Component', () => {
     expect(setOrderModalOpenSpy).toHaveBeenCalledWith(false);
 
     unmount();
+  });
+
+  it('test_fetch_orders_config_on_open_with_active_profile: calls fetchOrdersConfig only when activeProfileId is set', () => {
+    const fetchOrdersConfigSpy = vi.fn().mockResolvedValue(null);
+
+    useSimStore.setState({
+      isOrderModalOpen: true,
+      activeProfileId: null,
+      fetchOrdersConfig: fetchOrdersConfigSpy,
+    });
+
+    const { unmount } = render(<OrderGeneratorModal />);
+    expect(fetchOrdersConfigSpy).not.toHaveBeenCalled();
+    unmount();
+
+    useSimStore.setState({
+      isOrderModalOpen: true,
+      activeProfileId: 'default_warehouse',
+      fetchOrdersConfig: fetchOrdersConfigSpy,
+    });
+
+    render(<OrderGeneratorModal />);
+    expect(fetchOrdersConfigSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('test_manual_statistical_fallback_when_active_strategy_is_exact: passes mode statistical without advanced overrides', async () => {
+    const mockGenerateOrders = vi.fn().mockResolvedValue({
+      generated_count: 5,
+      pio_numbers: ['PIO-0101'],
+      snapshot: {} as WarehouseSnapshotPayload,
+    });
+
+    useSimStore.setState({
+      isOrderModalOpen: true,
+      ordersConfig: createMockOrdersConfig({ strategy_name: 'exact_orders' }),
+      generateOrders: mockGenerateOrders,
+    });
+
+    render(<OrderGeneratorModal />);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /generate wave/i }));
+    });
+
+    expect(mockGenerateOrders).toHaveBeenCalledWith({
+      count: 5,
+      avg_items_needed: 4,
+      simultaneous_items_picked: 2,
+      avg_cases_per_item: 3,
+      mode: 'statistical',
+    });
+  });
+
+  it('test_manual_advanced_statistical_overrides_and_load_defaults: submits advanced statistical fields and loads active config defaults', async () => {
+    const mockGenerateOrders = vi.fn().mockResolvedValue({
+      generated_count: 5,
+      pio_numbers: ['PIO-0201', 'PIO-0202'],
+      snapshot: {} as WarehouseSnapshotPayload,
+    });
+    const mockConfig = createMockOrdersConfig();
+
+    useSimStore.setState({
+      isOrderModalOpen: true,
+      ordersConfig: mockConfig,
+      generateOrders: mockGenerateOrders,
+    });
+
+    render(<OrderGeneratorModal />);
+
+    // Expand Advanced Strategy & Timing
+    const advancedToggle = screen.getByTestId('toggle-advanced-statistical');
+    expect(advancedToggle).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(advancedToggle);
+    expect(advancedToggle).toHaveAttribute('aria-expanded', 'true');
+
+    fireEvent.change(screen.getByLabelText('Strategy'), {
+      target: { value: 'abc_velocity_weighted' },
+    });
+    fireEvent.change(screen.getByLabelText('SKU Count Distribution'), {
+      target: { value: 'FIXED' },
+    });
+    fireEvent.change(screen.getByLabelText('Cases per SKU Distribution'), {
+      target: { value: 'UNIFORM' },
+    });
+    fireEvent.change(screen.getByLabelText('Planned Start Lead Time (s)'), {
+      target: { value: '300' },
+    });
+    fireEvent.change(screen.getByLabelText('Staging Slack Time (s)'), {
+      target: { value: '900' },
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /generate wave/i }));
+    });
+
+    expect(mockGenerateOrders).toHaveBeenCalledWith({
+      count: 5,
+      avg_items_needed: 4,
+      simultaneous_items_picked: 2,
+      avg_cases_per_item: 3,
+      mode: 'statistical',
+      strategy_name: 'abc_velocity_weighted',
+      sku_count_distribution: 'FIXED',
+      cases_per_item_distribution: 'UNIFORM',
+      planned_start_lead_time_s: 300,
+      staging_slack_time_s: 900,
+    });
+
+    // Return to form via Generate More and test Load Active Config Defaults
+    fireEvent.click(screen.getByRole('button', { name: /generate more/i }));
+    fireEvent.click(screen.getByTestId('load-active-config-defaults-btn'));
+
+    expect((screen.getByLabelText('Order Count (PIOs)') as HTMLInputElement).value).toBe('8');
+    expect((screen.getByLabelText('Avg SKUs per Order') as HTMLInputElement).value).toBe('6.5');
+    expect(
+      (screen.getByLabelText('Simultaneous Items Picked') as HTMLInputElement).value,
+    ).toBe('4');
+    expect((screen.getByLabelText('Avg Cases per SKU') as HTMLInputElement).value).toBe('5.5');
+    expect((screen.getByLabelText('Strategy') as HTMLSelectElement).value).toBe(
+      'abc_velocity_weighted',
+    );
+    expect(
+      (screen.getByLabelText('SKU Count Distribution') as HTMLSelectElement).value,
+    ).toBe('NORMAL');
+    expect(
+      (screen.getByLabelText('Cases per SKU Distribution') as HTMLSelectElement).value,
+    ).toBe('FIXED');
+    expect(
+      (screen.getByLabelText('Planned Start Lead Time (s)') as HTMLInputElement).value,
+    ).toBe('450');
+    expect(
+      (screen.getByLabelText('Staging Slack Time (s)') as HTMLInputElement).value,
+    ).toBe('1200');
+
+    // Reset to Defaults restores original 5, 4, 2, 3 and collapses overrides
+    fireEvent.click(screen.getByRole('button', { name: /reset to defaults/i }));
+    expect((screen.getByLabelText('Order Count (PIOs)') as HTMLInputElement).value).toBe('5');
+    expect((screen.getByLabelText('Avg SKUs per Order') as HTMLInputElement).value).toBe('4');
+    expect(
+      (screen.getByLabelText('Simultaneous Items Picked') as HTMLInputElement).value,
+    ).toBe('2');
+    expect((screen.getByLabelText('Avg Cases per SKU') as HTMLInputElement).value).toBe('3');
+    expect(screen.queryByTestId('advanced-statistical-panel')).not.toBeInTheDocument();
+  });
+
+  it('test_manual_exact_orders_submission_and_badges: switches to Exact Orders, builds multi-line/multi-order wave, and renders PIO badges', async () => {
+    const mockGenerateOrders = vi.fn().mockResolvedValue({
+      generated_count: 2,
+      pio_numbers: ['PIO-9001', 'PIO-9002'],
+      snapshot: {} as WarehouseSnapshotPayload,
+    });
+
+    useSimStore.setState({
+      isOrderModalOpen: true,
+      ordersConfig: createMockOrdersConfig(),
+      generateOrders: mockGenerateOrders,
+    });
+
+    render(<OrderGeneratorModal />);
+
+    fireEvent.click(screen.getByTestId('manual-mode-exact'));
+
+    // Order #1 Line #1 auto-fills first catalog SKU ('SKU-1001')
+    expect((screen.getByLabelText('Order 1 Line 1 SKU') as HTMLSelectElement).value).toBe(
+      'SKU-1001',
+    );
+    fireEvent.change(screen.getByLabelText('Order 1 Line 1 Cases'), {
+      target: { value: '4' },
+    });
+
+    // Add 2nd SKU line to Order #1
+    fireEvent.click(screen.getByRole('button', { name: /add sku line/i }));
+    fireEvent.change(screen.getByLabelText('Order 1 Line 2 SKU'), {
+      target: { value: 'SKU-2002' },
+    });
+    fireEvent.change(screen.getByLabelText('Order 1 Line 2 Cases'), {
+      target: { value: '6' },
+    });
+
+    // Add Order #2
+    fireEvent.click(screen.getByTestId('manual-exact-add-order'));
+    fireEvent.change(screen.getByLabelText('Order 2 Line 1 SKU'), {
+      target: { value: 'SKU-2002' },
+    });
+    fireEvent.change(screen.getByLabelText('Order 2 Line 1 Cases'), {
+      target: { value: '3' },
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /generate wave/i }));
+    });
+
+    expect(mockGenerateOrders).toHaveBeenCalledTimes(1);
+    const submittedPayload = mockGenerateOrders.mock.calls[0][0];
+    expect(submittedPayload).toEqual({
+      mode: 'exact',
+      exact_orders: [
+        {
+          lines: [
+            { item_number: 'SKU-1001', cases_needed: 4 },
+            { item_number: 'SKU-2002', cases_needed: 6 },
+          ],
+        },
+        {
+          lines: [{ item_number: 'SKU-2002', cases_needed: 3 }],
+        },
+      ],
+    });
+    expect(submittedPayload).not.toHaveProperty('count');
+
+    expect(
+      screen.getByText(/successfully generated 2 picking orders/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText('PIO-9001')).toBeInTheDocument();
+    expect(screen.getByText('PIO-9002')).toBeInTheDocument();
+    expect(screen.getAllByTestId('pio-badge')).toHaveLength(2);
+  });
+
+  it('test_manual_exact_orders_validation_and_server_error: blocks invalid drafts client-side and keeps form mounted on server error', async () => {
+    const mockGenerateOrders = vi
+      .fn()
+      .mockRejectedValue(new Error('Cubature overflow rejected by server'));
+
+    // 1. Blank SKU without catalog blocks client-side without calling generateOrders
+    useSimStore.setState({
+      isOrderModalOpen: true,
+      ordersConfig: null,
+      generateOrders: mockGenerateOrders,
+    });
+
+    const { unmount } = render(<OrderGeneratorModal />);
+    fireEvent.click(screen.getByTestId('manual-mode-exact'));
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /generate wave/i }));
+    });
+
+    expect(mockGenerateOrders).not.toHaveBeenCalled();
+    expect(screen.getByTestId('modal-error-banner')).toHaveTextContent(
+      /SKU item number is required/i,
+    );
+    unmount();
+
+    // 2. Valid draft that fails on server displays error banner and preserves editor state
+    useSimStore.setState({
+      isOrderModalOpen: true,
+      ordersConfig: createMockOrdersConfig(),
+      generateOrders: mockGenerateOrders,
+    });
+
+    render(<OrderGeneratorModal />);
+    fireEvent.click(screen.getByTestId('manual-mode-exact'));
+
+    // Invalid zero cases blocks client-side even when SKU catalog is loaded
+    fireEvent.change(screen.getByLabelText('Order 1 Line 1 Cases'), {
+      target: { value: '0' },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /generate wave/i }));
+    });
+    expect(mockGenerateOrders).not.toHaveBeenCalled();
+    expect(screen.getByTestId('modal-error-banner')).toHaveTextContent(
+      /Cases needed must be an integer >= 1/i,
+    );
+
+    fireEvent.change(screen.getByLabelText('Order 1 Line 1 Cases'), {
+      target: { value: '5' },
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /generate wave/i }));
+    });
+
+    expect(mockGenerateOrders).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('modal-error-banner')).toHaveTextContent(
+      /Cubature overflow rejected by server/i,
+    );
+    expect(screen.getByLabelText('Order 1 Line 1 SKU')).toBeInTheDocument();
+  });
+
+  it('test_automatic_waves_tab_integration: switches to Automatic Waves, saves live config, and supports direct auto tab opening', async () => {
+    const updatedConfig = createMockOrdersConfig({
+      auto_generate_pios: false,
+      order_arrival_interval_s: 90,
+    });
+    const updateOrdersConfigSpy = vi.fn().mockResolvedValue(updatedConfig);
+
+    useSimStore.setState({
+      isOrderModalOpen: true,
+      orderModalTab: 'manual',
+      activeProfileId: 'default_warehouse',
+      ordersConfig: createMockOrdersConfig({
+        auto_generate_pios: true,
+        order_arrival_interval_s: 120,
+      }),
+      updateOrdersConfig: updateOrdersConfigSpy,
+    });
+
+    const { unmount } = render(<OrderGeneratorModal />);
+
+    // Status dot shows emerald when auto_generate_pios is true
+    expect(screen.getByTestId('auto-waves-status-dot').className).toContain(
+      'bg-emerald-400',
+    );
+
+    // Switch to Automatic Waves tab
+    fireEvent.click(screen.getByTestId('tab-automatic-waves'));
+    expect(screen.getByTestId('auto-config-live-status')).toBeInTheDocument();
+
+    // Toggle auto_generate_pios off and change interval to 90s
+    fireEvent.click(screen.getByTestId('auto-config-toggle'));
+    fireEvent.change(screen.getByLabelText('Wave Interval (seconds)'), {
+      target: { value: '90' },
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /save auto-wave config/i }));
+    });
+
+    expect(updateOrdersConfigSpy).toHaveBeenCalledTimes(1);
+    expect(updateOrdersConfigSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        auto_generate_pios: false,
+        order_arrival_interval_s: 90,
+      }),
+    );
+    expect(screen.getByTestId('auto-config-success-banner')).toHaveTextContent(
+      /Automatic wave configuration saved/i,
+    );
+    unmount();
+
+    // Opening directly with orderModalTab: 'auto' lands straight on Automatic Waves tab
+    useSimStore.setState({
+      isOrderModalOpen: true,
+      orderModalTab: 'auto',
+      ordersConfig: createMockOrdersConfig({ auto_generate_pios: false }),
+    });
+
+    render(<OrderGeneratorModal />);
+    expect(screen.getByTestId('auto-waves-status-dot').className).toContain(
+      'bg-amber-400',
+    );
+    expect(screen.getByTestId('auto-config-live-status')).toBeInTheDocument();
   });
 });
