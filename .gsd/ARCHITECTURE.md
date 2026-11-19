@@ -1,63 +1,60 @@
 # Architecture
 
-> Refreshed on 2026-11-18 after Milestone `v3.0` completion
+> Refreshed on 2026-11-19 after Milestone `v4.0` completion
 
 ## Overview
 
-`warehouse_sim/` implements a full-stack discrete-event automated case picking warehouse Digital Twin:
-1. **Simulation Core & Persistence (`warehouse_sim/src/`)** — Deterministic discrete-event engine with parallel capacity-constrained corridor lanes (Corridors B & C), `PCG64` PIO generator, `MovementRecorder`, and SQLite (`WAL`) multi-state ORM.
-2. **FastAPI REST & WebSocket Backend (`warehouse_sim/backend/`)** — Profile/runtime management, REST control/zone/order-timeline/inspection endpoints, and 20–30 Hz throttled WebSocket streaming.
-3. **React Digital Twin Frontend (`warehouse_sim/frontend/`)** — Multi-route dark industrial HMI (`react-router-dom`) featuring a simplified warehouse overview with multi-lane transit corridors, 5 dedicated zone detail routes, a continuous `sim_time` PIO order timeline, and slide-over `EntityInspector`.
+This repository houses two complementary warehouse simulators sharing YAML scenario conventions and external optimizer integration boundaries:
+
+1. **`warehouse_sim/` (`v1.0`–`v3.0`) — Full-Stack Continuous-Time Digital Twin:**
+   - **Simulation Core & Persistence (`warehouse_sim/src/`):** Deterministic discrete-event engine (`SCPEngine`, `SimulationClock`, `SCPScheduler`), parallel capacity-constrained corridor lanes (Corridors B & C), `PCG64` PIO generator, `MovementRecorder`, and SQLite (`WAL`) multi-state ORM.
+   - **FastAPI REST & WebSocket Backend (`warehouse_sim/backend/`):** Profile/runtime management (`RunnerRegistry`), REST control/zone/order-timeline/inspection endpoints, and 20–30 Hz throttled WebSocket streaming.
+   - **React Digital Twin Frontend (`warehouse_sim/frontend/`):** Multi-route dark industrial HMI (`react-router-dom`) featuring a simplified warehouse overview with multi-lane transit corridors, 5 dedicated zone detail routes, a continuous `sim_time` PIO order timeline, and slide-over `EntityInspector`.
+   - **Runner (`warehouse_sim/run.sh`, `warehouse_sim/main.py`):** Launches full-stack UI (`uvicorn` + Vite), standalone backend/frontend, headless CLI, demo, and backend/frontend test suites.
+
+2. **`simplified_warehouse_sim/` (`v4.0`) — Discrete Time-Bucket Optimization & Verification Simulator:**
+   - **Contracts, Pre-Computation & Validation (`schemas.py`, `preprocessing.py`, `validation.py`):** Strict Pydantic v2 Section 5.1/5.2 JSON schemas (`1..T_max` string bucket keys), Section 2.5 pre-computations ($CO_{i,t}, NS_{i,t}^{pre}$), and single-pass Section 4 pre-flight validation with structured error codes and `LPP_i == 1` partial-pallet zero-fixing metadata.
+   - **Schedule Verification & Simulation (`schedule_verifier.py`, `simulator.py`):** Full Section 3 outbound constraint verification, unnormalized Objective $J$ evaluation, and `DiscreteWarehouseSimulator` supporting single-shot ($1..T_{max}$) and rolling-horizon ($M \le T_{max}$ buckets/step) execution with integer $I_{i,0}$ and backlog carry-over.
+   - **Solver Adapters & Orchestration (`solver_adapters.py`, `baseline_solver.py`, `orchestrator.py`):** `CLISolverAdapter` (`stdin`/`stdout` JSON pipe), `StaticScheduleSolverAdapter`, `CallableSolverAdapter`, `DeterministicBaselineSolverAdapter`, and `RollingHorizonOrchestrator`.
+   - **YAML Scenarios & CLI (`scenarios.py`, `cli.py`, `__main__.py`, `scenarios/*.yaml`, `run.sh`):** YAML-only scenario loader, 3 canonical scenarios (`section_5_example.yaml`, `rolling_horizon_example.yaml`, `strict_deadline_example.yaml`), and 5 CLI subcommands (`validate-inbound`, `verify-schedule`, `run-single-shot`, `run-rolling-horizon`, `baseline-optimizer`) with exit codes `0`–`4`.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
-│             React 18+ TypeScript SPA (warehouse_sim/frontend/)          │
-│  ControlHeader · App Routes (/, /zones/*, /orders) · EntityInspector    │
-│   ├─ Overview (/): WarehouseMap · ZoneCard (summary) · TransitCorridor  │
-│   ├─ Zone Details (/zones/*): ZoneDetailPage · ZoneDetailShared/Specific│
-│   └─ Order Timeline (/orders): OrderTimelinePage · OrderTimelineChart   │
-│  Zustand (useSimStore) ──▶ REST (services/api.ts) + WS (websocket.ts)   │
-└──────────────────────────────────┬──────────────────────────────────────┘
-                                   │ HTTP + WS (20–30 Hz)
-                                   ▼
+│             Detailed Digital Twin (warehouse_sim/)                      │
+│  React 18 SPA (frontend/) ◀─HTTP/WS─▶ FastAPI (backend/)                │
+│                                            │                            │
+│                                            ▼                            │
+│  SimulationManager ─▶ SCPEngine / Clock / Scheduler / Recorder ─▶ SQLite│
+└─────────────────────────────────────────────────────────────────────────┘
+
 ┌─────────────────────────────────────────────────────────────────────────┐
-│               FastAPI Backend (warehouse_sim/backend/)                  │
-│  main.py · routes.py · websocket.py · runtime.py (RunnerRegistry)       │
-│  schemas.py (WarehouseSnapshotPayload, ZoneDetail, OrderTimeline, etc.) │
-└──────────────────────────────────┬──────────────────────────────────────┘
-                                   │
-                                   ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│             Simulation Core & Persistence (warehouse_sim/src/)          │
-│  SimulationManager (services/sim_service.py)                            │
-│   ├─ StateBootstrapper (simulation/bootstrap.py)                        │
-│   ├─ SCPEngine, SimulationClock, SCPScheduler (simulation/)             │
-│   │   └─ Parallel Corridor B (n) & C (m) lanes + FIFO transit queues    │
-│   ├─ MovementRecorder (simulation/recorder.py)                          │
-│   ├─ PickingOrderGenerator (generators/pio_generator.py)                │
-│   └─ SQLModel/SQLAlchemy 2.0 (models.py, database.py -> SQLite WAL)     │
+│          Discrete-Bucket Simulator (simplified_warehouse_sim/)          │
+│  YAML Scenario (scenarios.py) / CLI (cli.py, run.sh)                    │
+│        │                                                                │
+│        ▼                                                                │
+│  RollingHorizonOrchestrator                                             │
+│   ├─ schemas.py + preprocessing.py (CO_{i,t}, NS_{i,t}^{pre})           │
+│   ├─ validation.py (5 Section 4 pre-flight checks)                      │
+│   ├─ solver_adapters.py ◀──stdin/stdout JSON──▶ External CLI Optimizer  │
+│   │   (CLISolverAdapter / Static / Callable / DeterministicBaseline)    │
+│   ├─ schedule_verifier.py (Section 3 constraints + Objective J)         │
+│   └─ simulator.py (DiscreteWarehouseSimulator: single-shot / rolling)   │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
 ## Components
 
-### 1. Core Simulation & Persistence (`warehouse_sim/src/`)
-- **`config_schema.py` & `warehouse_sim/config/`:** Pydantic v2 YAML validation (`default_warehouse.yaml`, `high_throughput_warehouse.yaml`). `TransportConfig.corridor_c_paths` configures Corridor C parallel lanes (defaulting to `picking_robot.count`), and `ClockConfig.enable_auto_checkpoints` defaults to `False`.
-- **`models.py` & `database.py`:** SQLite (`WAL`, `PRAGMA foreign_keys=ON`) ORM partitioned by `state_id`. Includes `MovementLog` (`lane_index`, interval tracking) and `TelemetrySample` (excluded from `compute_state_digest()`).
-- **`simulation/engine.py`, `clock.py`, `scheduler.py`, `bootstrap.py`:** `(sim_time, priority, sequence_id)` discrete event loop, `1x`–`10,000x` speed scaling, parallel lane occupancy (`1` LU per lane) and deterministic FIFO `WAITING_FOR_TRANSPORT` queuing for Corridors B (`n = repacking_robot.count + repacking_worker.count`) and C (`m = corridor_c_paths`), and `SimulationManager` (`services/sim_service.py`).
-- **`simulation/recorder.py` (`MovementRecorder`):** Records storage, lane-indexed corridor transit, and station intervals + `SCHEDULER_TICK` telemetry samples, prunes on rewind (`prune_after_rewind`), enforces the `<= 50` corridor LU cap, and suppresses heavy sample payloads when `high_speed_aggregation` is active.
+### `warehouse_sim/`
+- **`warehouse_sim/src/`:** `config_schema.py`, `models.py`, `database.py`, `generators/pio_generator.py`, `simulation/` (`engine.py`, `clock.py`, `scheduler.py`, `bootstrap.py`, `recorder.py`), `services/sim_service.py`.
+- **`warehouse_sim/backend/`:** `main.py`, `routes.py`, `runtime.py`, `schemas.py`, `websocket.py`.
+- **`warehouse_sim/frontend/src/`:** `App.tsx`, `constants/routes.ts`, `pages/` (`ZoneDetailPage.tsx`, `OrderTimelinePage.tsx`), `components/` (`WarehouseMap.tsx`, `ZoneCard.tsx`, `TransitCorridor.tsx`, `EntityInspector.tsx`, `ControlHeader.tsx`, `OrderGeneratorModal.tsx`, `ReplayTimeline.tsx`), `store/useSimStore.ts`.
+- **`warehouse_sim/run.sh`:** Unified launcher for full-stack UI (`uvicorn` + Vite), backend/frontend alone, headless `main.py` CLI/demo, and `pytest`/`vitest` suites.
 
-### 2. FastAPI Backend (`warehouse_sim/backend/`)
-- **`runtime.py` (`RunnerRegistry`, `ProfileRunner`):** Manages per-profile `SimulationManager` instances, ~30 Hz WebSocket fan-out with slow-consumer frame coalescing, and live/replay entity inspection.
-- **`routes.py` & `websocket.py`:** Exposes `/api/health`, `/api/profiles`, `/api/profiles/load`, `/api/simulation/{profile_id}/control`, `/api/simulation/{profile_id}/orders/generate`, `/api/simulation/{profile_id}/state`, `/api/simulation/{profile_id}/timeline`, `/api/simulation/{profile_id}/entities/{entity_id}`, `/api/simulation/{profile_id}/zones/{zone_id}`, `/api/simulation/{profile_id}/orders/timeline`, and `/ws/simulation/{profile_id}`.
-
-### 3. React Digital Twin Frontend (`warehouse_sim/frontend/src/`)
-- **`App.tsx`, `constants/routes.ts`, `ControlHeader.tsx`:** Client-side `react-router-dom` navigation across `/` (Overview), `/zones/high-bay`, `/zones/repacking`, `/zones/picking-reserve`, `/zones/picking`, `/zones/shipping-buffer`, and `/orders` (Order Timeline), plus simulation controls and `OrderGeneratorModal`.
-- **`WarehouseMap.tsx`, `ZoneCard.tsx`, `TransitCorridor.tsx`:** Simplified overview showing operational summary metrics per zone card and `n`/`m` parallel lanes + queue badges on Corridors B and C inside an `overflow-auto` SVG viewport.
-- **`pages/ZoneDetailPage.tsx` & `components/zone-detail/` (`ZoneDetailShared.tsx`, `ZoneSpecificViews.tsx`):** Dedicated per-zone live/replay inventory, station, worker, robot, pallet, tray, and SKU tables with `useSimAutoRefresh` polling and `EntityInspector` drill-down.
-- **`pages/OrderTimelinePage.tsx`, `components/orders/OrderTimelineChart.tsx`, `utils/orderTimeline.ts`:** Continuous `sim_time` horizontal stage-span chart (`Planned → Repacking/Stock Prep → Picking → Shipped/Blocked`) across all PIOs.
-- **`components/EntityInspector.tsx` & `store/useSimStore.ts`:** Slide-over inspection drawer (`LU`, `STATION`, `RPO`, `PIO`, `TPO`, `ZONE`) with lineage/corridor-lane display and automatic stale-selection cleanup on `loadProfile` and `rewindToTime`.
+### `simplified_warehouse_sim/`
+- **`simplified_warehouse_sim/src/simplified_warehouse_sim/`:** `schemas.py`, `preprocessing.py`, `validation.py`, `schedule_verifier.py`, `simulator.py`, `solver_adapters.py`, `baseline_solver.py`, `orchestrator.py`, `scenarios.py`, `cli.py`, `__main__.py`, `__init__.py`.
+- **`simplified_warehouse_sim/scenarios/`:** `section_5_example.yaml`, `rolling_horizon_example.yaml`, `strict_deadline_example.yaml`.
+- **`simplified_warehouse_sim/run.sh`:** Unified runner for rolling-horizon CLI pipe demo, single-shot, validation, verification, direct CLI subcommands, and `pytest`.
 
 ---
 
-*Last updated: 2026-11-18 (Milestone v3.0)*
+*Last updated: 2026-11-19 (Milestone v4.0)*
