@@ -7,14 +7,18 @@ import pytest
 from pydantic import ValidationError
 
 from warehouse_sim.backend.schemas import (
+    AvailableCatalogItemSchema,
     CheckpointSummaryDTO,
     CorridorTelemetry,
     EntityInspectorDetail,
+    ExactOrderLineSchema,
+    ExactOrderSpecSchema,
     GenerateOrdersRequest,
     GenerateOrdersResponse,
     HighBayZoneState,
     InTransitLU,
     LoadProfileRequest,
+    PIOConfigResponse,
     ProfileWithStatesDTO,
     QueuedLU,
     SavedStateItem,
@@ -25,9 +29,11 @@ from warehouse_sim.backend.schemas import (
     SKUBreakdownItem,
     StationaryLUSummary,
     StationCardState,
+    TargetCubatureSummarySchema,
     TimelineEventMarker,
     TimelinePoint,
     TimelineResponse,
+    UpdatePIOConfigRequest,
     WarehouseMetricsSnapshot,
     WarehouseSnapshotPayload,
     WSClientCommand,
@@ -39,7 +45,17 @@ from warehouse_sim.backend.schemas import (
     OrderTimelineItem,
     OrderTimelineResponse,
 )
+from warehouse_sim.src.config_schema import (
+    ExactOrderLineSpec,
+    ExactOrderSpec,
+    PIOGeneratorConfig,
+)
 from warehouse_sim.src.models import OrderStatus
+from warehouse_sim.src.services.sim_service import (
+    AvailableCatalogItemDTO,
+    PIOConfigSnapshot,
+    TargetCubatureSummaryDTO,
+)
 
 
 def _make_dummy_snapshot() -> WarehouseSnapshotPayload:
@@ -601,3 +617,309 @@ class TestOrderTimelineSchemas:
         assert resp.counts_by_stage["REPACKING"] == 1
         json_data = resp.model_dump_json()
         assert "default_warehouse" in json_data
+
+
+class TestExactOrderSchemas:
+    def test_exact_order_line_trims_whitespace_and_rejects_invalid(self):
+        line = ExactOrderLineSchema(item_number="  SKU-1001 \t ", cases_needed=3)
+        assert line.item_number == "SKU-1001"
+        assert line.cases_needed == 3
+
+        with pytest.raises(ValidationError):
+            ExactOrderLineSchema(item_number="", cases_needed=1)
+
+        with pytest.raises(ValidationError):
+            ExactOrderLineSchema(item_number="   \n\t  ", cases_needed=2)
+
+        with pytest.raises(ValidationError):
+            ExactOrderLineSchema(item_number="SKU-1001", cases_needed=0)
+
+        with pytest.raises(ValidationError):
+            ExactOrderLineSchema(item_number="SKU-1001", cases_needed=-4)
+
+    def test_exact_order_spec_validation_and_round_trip(self):
+        with pytest.raises(ValidationError):
+            ExactOrderSpecSchema(lines=[])
+
+        with pytest.raises(ValidationError):
+            ExactOrderSpecSchema(
+                lines=[ExactOrderLineSchema(item_number="SKU-1001", cases_needed=1)],
+                simultaneous_items_picked=0,
+            )
+
+        with pytest.raises(ValidationError):
+            ExactOrderSpecSchema(
+                lines=[ExactOrderLineSchema(item_number="SKU-1001", cases_needed=1)],
+                planned_start_lead_time_s=-0.1,
+            )
+
+        with pytest.raises(ValidationError):
+            ExactOrderSpecSchema(
+                lines=[ExactOrderLineSchema(item_number="SKU-1001", cases_needed=1)],
+                staging_slack_time_s=0.0,
+            )
+
+        schema = ExactOrderSpecSchema(
+            lines=[
+                ExactOrderLineSchema(item_number=" SKU-1001 ", cases_needed=3),
+                ExactOrderLineSchema(item_number="SKU-3002", cases_needed=2),
+            ],
+            simultaneous_items_picked=2,
+            planned_start_lead_time_s=0.0,
+            staging_slack_time_s=0.5,
+        )
+        core_spec = schema.to_core_spec()
+        assert isinstance(core_spec, ExactOrderSpec)
+        assert isinstance(core_spec.lines[0], ExactOrderLineSpec)
+        assert core_spec.lines[0].item_number == "SKU-1001"
+        assert core_spec.lines[1].cases_needed == 2
+        assert core_spec.simultaneous_items_picked == 2
+        assert core_spec.planned_start_lead_time_s == 0.0
+        assert core_spec.staging_slack_time_s == 0.5
+
+        round_tripped = ExactOrderSpecSchema.from_core_spec(core_spec)
+        assert round_tripped == schema
+
+        minimal_core = ExactOrderSpec(
+            lines=[ExactOrderLineSpec(item_number="SKU-2001", cases_needed=4)]
+        )
+        minimal_schema = ExactOrderSpecSchema.from_core_spec(minimal_core)
+        assert minimal_schema.simultaneous_items_picked is None
+        assert minimal_schema.planned_start_lead_time_s is None
+        assert minimal_schema.staging_slack_time_s is None
+        assert minimal_schema.to_core_spec() == minimal_core
+
+
+class TestPIOConfigSchemas:
+    def test_update_pio_config_partial_and_exclude_unset(self):
+        partial = UpdatePIOConfigRequest.model_validate({"auto_generate_pios": False})
+        dumped_partial = partial.model_dump(exclude_unset=True)
+        assert dumped_partial == {"auto_generate_pios": False}
+        assert "auto_wave_batch_size" not in dumped_partial
+
+        explicit_null_batch = UpdatePIOConfigRequest.model_validate(
+            {"auto_wave_batch_size": None, "reset_exact_wave_cursor": None}
+        )
+        dumped_null = explicit_null_batch.model_dump(exclude_unset=True)
+        assert dumped_null == {
+            "auto_wave_batch_size": None,
+            "reset_exact_wave_cursor": None,
+        }
+
+    @pytest.mark.parametrize(
+        "bad_payload",
+        [
+            {"order_arrival_interval_s": None},
+            {"auto_generate_pios": None},
+            {"auto_mode": None},
+            {"strategy_name": None},
+            {"exact_orders": None},
+            {"exact_wave_queue": None},
+            {"reschedule_pending_wave": None},
+            {"exact_wave_queue": [[]]},
+            {
+                "exact_wave_queue": [
+                    [{"lines": [{"item_number": "SKU-1001", "cases_needed": 1}]}],
+                    [],
+                ]
+            },
+            {"order_arrival_interval_s": 0.0},
+            {"order_arrival_interval_s": -15.0},
+            {"staging_slack_time_s": 0.0},
+            {"staging_slack_time_s": -5.0},
+            {"auto_wave_batch_size": 0},
+            {"avg_items_needed_per_order": 0.0},
+            {"avg_cases_per_item": -1.0},
+            {"simultaneous_items_picked": 0},
+            {"planned_start_lead_time_s": -1.0},
+        ],
+    )
+    def test_update_pio_config_rejects_invalid_values(self, bad_payload):
+        with pytest.raises(ValidationError):
+            UpdatePIOConfigRequest.model_validate(bad_payload)
+
+    def test_update_pio_config_empty_wave_queue_allowed_and_bounds_accepted(self):
+        req = UpdatePIOConfigRequest.model_validate(
+            {
+                "exact_wave_queue": [],
+                "planned_start_lead_time_s": 0.0,
+                "order_arrival_interval_s": 0.5,
+                "staging_slack_time_s": 1.0,
+                "auto_wave_batch_size": 1,
+            }
+        )
+        assert req.exact_wave_queue == []
+        assert req.planned_start_lead_time_s == 0.0
+        assert req.auto_wave_batch_size == 1
+
+    def test_pio_config_response_json_round_trip_and_from_dto(self):
+        snapshot = _make_dummy_snapshot()
+        core_order_1 = ExactOrderSpec(
+            lines=[
+                ExactOrderLineSpec(item_number="SKU-1001", cases_needed=3),
+                ExactOrderLineSpec(item_number="SKU-3002", cases_needed=2),
+            ],
+            simultaneous_items_picked=2,
+            planned_start_lead_time_s=90.0,
+            staging_slack_time_s=300.0,
+        )
+        core_order_2 = ExactOrderSpec(
+            lines=[ExactOrderLineSpec(item_number="SKU-1002", cases_needed=5)],
+        )
+        dto = PIOConfigSnapshot(
+            state_id=snapshot.state_id,
+            profile_name="default_warehouse",
+            sim_time=45.0,
+            pio_config=PIOGeneratorConfig(
+                auto_generate_pios=True,
+                auto_mode="exact_queue",
+                auto_wave_batch_size=3,
+                order_arrival_interval_s=120.0,
+                strategy_name="statistical_multi_sku",
+                avg_items_needed_per_order=4.0,
+                sku_count_distribution="POISSON",
+                avg_cases_per_item=3.0,
+                cases_per_item_distribution="POISSON",
+                simultaneous_items_picked=2,
+                planned_start_lead_time_s=600.0,
+                staging_slack_time_s=1800.0,
+                target_outbound_cubature="CUB-EURO-PALLET-STD",
+                random_seed=42,
+                custom_options={"note": "v5"},
+                exact_orders=[core_order_1],
+                exact_wave_queue=[[core_order_1], [core_order_2]],
+                queue_exhausted_behavior="stop",
+            ),
+            exact_wave_cursor=1,
+            remaining_exact_waves=1,
+            next_wave_sim_time=165.0,
+            target_cubature=TargetCubatureSummaryDTO(
+                name="CUB-EURO-PALLET-STD",
+                loading_aid_code="PALLET-EURO",
+                max_load_volume_m3=1.75,
+                max_weight_kg=1000.0,
+            ),
+            available_items=[
+                AvailableCatalogItemDTO(
+                    item_number="SKU-1001",
+                    name="Premium Olive Oil 1L (12pk)",
+                    abc_class="A",
+                    weight_kg_per_case=12.5,
+                    default_pkv_code="PKV-1001-A",
+                    cases_per_layer=8,
+                    layers_per_pallet=5,
+                    case_volume_m3=0.027664,
+                )
+            ],
+        )
+
+        resp = PIOConfigResponse.from_dto(
+            profile_id="default_warehouse",
+            dto=dto,
+            snapshot=snapshot,
+        )
+        assert isinstance(resp.target_cubature, TargetCubatureSummarySchema)
+        assert isinstance(resp.available_items[0], AvailableCatalogItemSchema)
+        assert resp.exact_wave_cursor == 1
+        assert resp.remaining_exact_waves == 1
+        assert resp.next_wave_sim_time == 165.0
+        assert resp.exact_orders[0].simultaneous_items_picked == 2
+        assert len(resp.exact_wave_queue) == 2
+        assert resp.snapshot is not None
+
+        json_str = resp.model_dump_json()
+        loaded = PIOConfigResponse.model_validate_json(json_str)
+        assert loaded == resp
+
+        resp_without_snapshot = PIOConfigResponse.from_dto(
+            profile_id="default_warehouse",
+            dto=dto,
+        )
+        assert resp_without_snapshot.snapshot is None
+        loaded_no_snap = PIOConfigResponse.model_validate_json(
+            resp_without_snapshot.model_dump_json()
+        )
+        assert loaded_no_snap == resp_without_snapshot
+
+
+class TestExtendedGenerateOrdersRequest:
+    def test_empty_dict_and_legacy_payload_backward_compatible(self):
+        empty_req = GenerateOrdersRequest.model_validate({})
+        assert empty_req.count == 5
+        assert empty_req.mode is None
+        assert empty_req.exact_orders is None
+
+        legacy_req = GenerateOrdersRequest.model_validate(
+            {
+                "count": 3,
+                "avg_items_needed": 2.5,
+                "simultaneous_items_picked": 1,
+                "avg_cases_per_item": 4.0,
+            }
+        )
+        assert legacy_req.count == 3
+        assert legacy_req.avg_items_needed == 2.5
+        assert legacy_req.simultaneous_items_picked == 1
+        assert legacy_req.avg_cases_per_item == 4.0
+
+    def test_valid_statistical_overrides(self):
+        req = GenerateOrdersRequest(
+            count=2,
+            mode="statistical",
+            strategy_name="abc_velocity_weighted",
+            sku_count_distribution="FIXED",
+            cases_per_item_distribution="FIXED",
+            planned_start_lead_time_s=0.0,
+            staging_slack_time_s=300.0,
+        )
+        assert req.mode == "statistical"
+        assert req.strategy_name == "abc_velocity_weighted"
+        assert req.sku_count_distribution == "FIXED"
+        assert req.cases_per_item_distribution == "FIXED"
+        assert req.planned_start_lead_time_s == 0.0
+        assert req.staging_slack_time_s == 300.0
+
+    def test_valid_exact_mode_with_exact_orders(self):
+        req = GenerateOrdersRequest.model_validate(
+            {
+                "mode": "exact",
+                "exact_orders": [
+                    {
+                        "lines": [
+                            {"item_number": "SKU-1001", "cases_needed": 3},
+                            {"item_number": "SKU-3002", "cases_needed": 2},
+                        ],
+                        "simultaneous_items_picked": 2,
+                        "planned_start_lead_time_s": 100.0,
+                        "staging_slack_time_s": 500.0,
+                    }
+                ],
+            }
+        )
+        assert req.mode == "exact"
+        assert req.exact_orders is not None
+        assert len(req.exact_orders) == 1
+        assert req.exact_orders[0].simultaneous_items_picked == 2
+
+    @pytest.mark.parametrize(
+        "invalid_payload",
+        [
+            {"mode": "exact"},
+            {"mode": "exact", "exact_orders": None},
+            {"mode": "exact", "exact_orders": []},
+            {"exact_orders": []},
+            {
+                "mode": "statistical",
+                "exact_orders": [
+                    {"lines": [{"item_number": "SKU-1001", "cases_needed": 1}]}
+                ],
+            },
+            {"planned_start_lead_time_s": -0.1},
+            {"staging_slack_time_s": 0.0},
+            {"sku_count_distribution": "UNIFORM"},
+            {"cases_per_item_distribution": "INVALID"},
+        ],
+    )
+    def test_invalid_mode_or_exact_orders_rejected(self, invalid_payload):
+        with pytest.raises(ValidationError):
+            GenerateOrdersRequest.model_validate(invalid_payload)
