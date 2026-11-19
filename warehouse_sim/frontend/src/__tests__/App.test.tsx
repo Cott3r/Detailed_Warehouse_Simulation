@@ -141,6 +141,10 @@ describe('App Application Shell', () => {
       speedMultiplier: 1.0,
       isSavingState: false,
       isOrderModalOpen: false,
+      orderModalTab: 'manual',
+      ordersConfig: null,
+      isLoadingOrdersConfig: false,
+      isUpdatingOrdersConfig: false,
       selectedEntityId: null,
       selectedEntityType: null,
       selectedEntityDetail: null,
@@ -154,6 +158,8 @@ describe('App Application Shell', () => {
       fetchTimeline: vi.fn().mockResolvedValue(undefined),
       fetchZoneDetail: vi.fn().mockResolvedValue(undefined),
       fetchOrderTimeline: vi.fn().mockResolvedValue(undefined),
+      fetchOrdersConfig: vi.fn().mockResolvedValue(null),
+      updateOrdersConfig: vi.fn().mockResolvedValue(null),
     });
   });
 
