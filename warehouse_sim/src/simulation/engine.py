@@ -9,9 +9,9 @@ import time
 from typing import Any, Optional
 from uuid import UUID
 
-from warehouse_sim.src.config_schema import WarehouseConfig
+from warehouse_sim.src.config_schema import PIOGeneratorConfig, WarehouseConfig
 from warehouse_sim.src.database import DatabaseManager, UnitOfWork
-from warehouse_sim.src.generators.pio_generator import PickingOrderGenerator
+from warehouse_sim.src.generators.pio_generator import PickingOrderGenerator, PIOStrategyRegistry
 from warehouse_sim.src.models import (
     CheckpointType,
     CorridorId,
@@ -81,12 +81,9 @@ class SCPEngine:
         self._cases_picked_in_slice: int = 0
         self._pallets_depalletized_in_slice: int = 0
 
-        if auto_generate_pios is None:
-            self.auto_generate_pios = bool(
-                config.pio_generator.custom_options.get("auto_generate_pios", True)
-            )
-        else:
-            self.auto_generate_pios = bool(auto_generate_pios)
+        self._explicit_auto_generate_override: Optional[bool] = (
+            bool(auto_generate_pios) if auto_generate_pios is not None else None
+        )
 
         with self.db.unit_of_work() as uow:
             state = uow.states.get_by_id(state_id)
@@ -295,17 +292,46 @@ class SCPEngine:
         state.sim_time = event.sim_time
         uow.states.save(state)
 
+        if not self.auto_generate_pios:
+            return
+
         if state.rng_state_json and state.rng_state_json != "{}":
             self.generator.restore_rng_state(state.rng_state_json)
 
-        self.generator.generate_and_persist(uow, self.state_id, self.config)
+        _, should_continue = self.generator.generate_wave(uow, self.state_id, self.config)
 
         # Refresh state and sync engine PRNG
         state = uow.states.get_by_id(self.state_id)
-        if state and state.rng_state_json:
+        if state is None:
+            raise ValueError(f"State {self.state_id} not found")
+        if state.rng_state_json and state.rng_state_json != "{}":
             self.rng = uow.states.create_seeded_rng(state.master_seed, state.rng_state_json)
+        self.generator = PickingOrderGenerator(self.config.pio_generator, self.rng)
 
-        if self.auto_generate_pios:
+        if not should_continue:
+            self.auto_generate_pios = False
+            self._explicit_auto_generate_override = None
+            cur_pio = self.config.pio_generator
+            pio_updates: dict[str, Any] = {"auto_generate_pios": False}
+            if "auto_generate_pios" in cur_pio.custom_options:
+                pio_updates["custom_options"] = {
+                    **cur_pio.custom_options,
+                    "auto_generate_pios": False,
+                }
+            updated_pio_cfg = cur_pio.model_copy(update=pio_updates)
+            self.config = self.config.model_copy(update={"pio_generator": updated_pio_cfg})
+            self.generator = PickingOrderGenerator(updated_pio_cfg, self.rng)
+            state.pio_config_json = json.dumps(
+                updated_pio_cfg.model_dump(mode="json"), sort_keys=True
+            )
+            uow.states.save(state)
+
+            if any(ev.event_type == EventType.PIO_WAVE_ARRIVAL for ev in self.events):
+                self.events = [
+                    ev for ev in self.events if ev.event_type != EventType.PIO_WAVE_ARRIVAL
+                ]
+                heapq.heapify(self.events)
+        elif self.auto_generate_pios:
             next_sim_time = round(
                 event.sim_time + self.config.pio_generator.order_arrival_interval_s, 6
             )
@@ -1116,6 +1142,100 @@ class SCPEngine:
         )
 
     # =========================================================================
+    # Live PIO Configuration Updates
+    # =========================================================================
+
+    def update_pio_config(
+        self,
+        new_pio_config: PIOGeneratorConfig,
+        reset_queue_cursor: Optional[bool] = None,
+        reschedule_pending_wave: bool = True,
+    ) -> SimulationState:
+        """Validates, persists, and applies a live PIOGeneratorConfig update."""
+        dumped = new_pio_config.model_dump(mode="python")
+        effective_auto = new_pio_config.effective_auto_generate_pios()
+        if effective_auto != new_pio_config.auto_generate_pios:
+            dumped["auto_generate_pios"] = effective_auto
+        validated_pio = PIOGeneratorConfig.model_validate(dumped)
+        PIOStrategyRegistry.get(validated_pio.strategy_name)
+        candidate_cfg = self.config.model_copy(update={"pio_generator": validated_pio})
+        candidate_cfg.validate_cross_field_rules()
+
+        with self.db.unit_of_work() as uow:
+            state = uow.states.get_by_id(self.state_id)
+            if state is None:
+                raise ValueError(f"SimulationState {self.state_id} not found")
+
+            old_pio = self.config.pio_generator
+            if reset_queue_cursor is True or (
+                reset_queue_cursor is None
+                and validated_pio.exact_wave_queue != old_pio.exact_wave_queue
+            ):
+                state.exact_wave_cursor = 0
+
+            self._explicit_auto_generate_override = None
+            self.config = candidate_cfg
+            self.auto_generate_pios = bool(validated_pio.auto_generate_pios)
+            self.generator = PickingOrderGenerator(validated_pio, self.rng)
+
+            state.pio_config_json = json.dumps(
+                validated_pio.model_dump(mode="json"), sort_keys=True
+            )
+
+            pending_waves = [
+                ev for ev in self.events if ev.event_type == EventType.PIO_WAVE_ARRIVAL
+            ]
+            self.events = [
+                ev for ev in self.events if ev.event_type != EventType.PIO_WAVE_ARRIVAL
+            ]
+
+            if self.auto_generate_pios:
+                now = round(self.clock.sim_time, 6)
+                if pending_waves:
+                    chosen = min(
+                        pending_waves,
+                        key=lambda ev: (ev.sim_time, ev.priority, ev.sequence_id),
+                    )
+                    if (
+                        reschedule_pending_wave
+                        and abs(
+                            validated_pio.order_arrival_interval_s
+                            - old_pio.order_arrival_interval_s
+                        )
+                        > 1e-9
+                        and chosen.sim_time > now
+                    ):
+                        chosen = SimEvent(
+                            sim_time=round(now + validated_pio.order_arrival_interval_s, 6),
+                            priority=chosen.priority,
+                            sequence_id=chosen.sequence_id,
+                            event_type=chosen.event_type,
+                            entity_id=chosen.entity_id,
+                            payload=dict(chosen.payload),
+                        )
+                    self.events.append(chosen)
+                else:
+                    seq = uow.states.next_event_sequence_id(state)
+                    self.events.append(
+                        SimEvent(
+                            sim_time=round(now + validated_pio.order_arrival_interval_s, 6),
+                            priority=10,
+                            sequence_id=seq,
+                            event_type=EventType.PIO_WAVE_ARRIVAL,
+                        )
+                    )
+
+            heapq.heapify(self.events)
+
+            state.sim_time = round(self.clock.sim_time, 6)
+            state.hours_of_supply = self.scheduler.calculate_hours_of_supply(
+                uow, self.state_id, self.config, state.sim_time
+            )
+            uow.states.save(state)
+            self._sync_heap_to_db(uow)
+            return state
+
+    # =========================================================================
     # Checkpointing, Rewind & Genesis Restart
     # =========================================================================
 
@@ -1124,6 +1244,19 @@ class SCPEngine:
         self.clock.sim_time = round(state.sim_time, 6)
         self.clock.status = state.status
         self.rng = uow.states.create_seeded_rng(state.master_seed, state.rng_state_json)
+
+        if state.pio_config_json and state.pio_config_json.strip() not in ("", "{}"):
+            loaded_pio_cfg = PIOGeneratorConfig.model_validate_json(state.pio_config_json)
+            self.config = self.config.model_copy(update={"pio_generator": loaded_pio_cfg})
+            effective_auto = loaded_pio_cfg.auto_generate_pios
+        else:
+            effective_auto = self.config.pio_generator.effective_auto_generate_pios()
+
+        self.auto_generate_pios = (
+            self._explicit_auto_generate_override
+            if self._explicit_auto_generate_override is not None
+            else bool(effective_auto)
+        )
         self.generator = PickingOrderGenerator(self.config.pio_generator, self.rng)
 
         records = uow.states.get_events(self.state_id)
