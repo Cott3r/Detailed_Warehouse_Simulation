@@ -1139,11 +1139,103 @@ class SimulationManager:
         avg_items_needed: Optional[float] = None,
         simultaneous_items_picked: Optional[int] = None,
         avg_cases_per_item: Optional[float] = None,
+        mode: Optional[Literal["statistical", "exact"]] = None,
+        strategy_name: Optional[str] = None,
+        sku_count_distribution: Optional[Literal["POISSON", "NORMAL", "FIXED"]] = None,
+        cases_per_item_distribution: Optional[
+            Literal["POISSON", "NORMAL", "UNIFORM", "FIXED"]
+        ] = None,
+        planned_start_lead_time_s: Optional[float] = None,
+        staging_slack_time_s: Optional[float] = None,
+        exact_orders: Optional[Sequence[ExactOrderSpec | dict[str, Any]]] = None,
     ) -> list[PickingOrder]:
-        """Immediately generates a batch of PIOs using the active profile's strategy with optional runtime overrides."""
+        """Immediately generates a batch of PIOs (statistical or exact) with optional runtime overrides."""
         with self._lock:
-            if self._active_state_id is None or self._engine is None or self._config is None:
+            if self._active_state_id is None or self._engine is None:
                 raise StateNotFoundError("No active state initialized.")
+            self._sync_config_from_engine()
+            if self._config is None:
+                raise StateNotFoundError("No active state initialized.")
+
+            if mode not in (None, "statistical", "exact"):
+                raise ValueError(
+                    f"Unsupported generation mode '{mode}'. Must be 'statistical' or 'exact'."
+                )
+            if mode == "statistical" and exact_orders is not None:
+                raise ValueError("exact_orders cannot be provided when mode='statistical'")
+
+            is_exact = (mode == "exact") or (mode is None and exact_orders is not None)
+            validated_specs: list[ExactOrderSpec] = []
+
+            if is_exact:
+                if not exact_orders:
+                    raise ValueError(
+                        "exact_orders must contain at least one ExactOrderSpec when mode='exact'"
+                    )
+                validated_specs = [_coerce_exact_order_spec(spec) for spec in exact_orders]
+
+                pio_updates: dict[str, Any] = {}
+                if simultaneous_items_picked is not None:
+                    pio_updates["simultaneous_items_picked"] = simultaneous_items_picked
+                if planned_start_lead_time_s is not None:
+                    pio_updates["planned_start_lead_time_s"] = planned_start_lead_time_s
+                if staging_slack_time_s is not None:
+                    pio_updates["staging_slack_time_s"] = staging_slack_time_s
+
+                if pio_updates:
+                    effective_pio_cfg = PIOGeneratorConfig.model_validate(
+                        {
+                            **self._config.pio_generator.model_dump(mode="python"),
+                            **pio_updates,
+                        }
+                    )
+                    effective_cfg = self._config.model_copy(
+                        update={"pio_generator": effective_pio_cfg}
+                    )
+                else:
+                    effective_pio_cfg = self._config.pio_generator
+                    effective_cfg = self._config
+            else:
+                pio_updates = {}
+                if avg_items_needed is not None:
+                    pio_updates["avg_items_needed_per_order"] = avg_items_needed
+                if simultaneous_items_picked is not None:
+                    pio_updates["simultaneous_items_picked"] = simultaneous_items_picked
+                if avg_cases_per_item is not None:
+                    pio_updates["avg_cases_per_item"] = avg_cases_per_item
+                if strategy_name is not None:
+                    pio_updates["strategy_name"] = strategy_name
+                elif (
+                    mode == "statistical"
+                    and self._config.pio_generator.strategy_name.lower().strip()
+                    in ("exact", "exact_orders")
+                ):
+                    pio_updates["strategy_name"] = "statistical_multi_sku"
+                if sku_count_distribution is not None:
+                    pio_updates["sku_count_distribution"] = sku_count_distribution
+                if cases_per_item_distribution is not None:
+                    pio_updates["cases_per_item_distribution"] = cases_per_item_distribution
+                if planned_start_lead_time_s is not None:
+                    pio_updates["planned_start_lead_time_s"] = planned_start_lead_time_s
+                if staging_slack_time_s is not None:
+                    pio_updates["staging_slack_time_s"] = staging_slack_time_s
+
+                if pio_updates:
+                    effective_pio_cfg = PIOGeneratorConfig.model_validate(
+                        {
+                            **self._config.pio_generator.model_dump(mode="python"),
+                            **pio_updates,
+                        }
+                    )
+                else:
+                    effective_pio_cfg = self._config.pio_generator
+
+                PIOStrategyRegistry.get(effective_pio_cfg.strategy_name)
+                effective_cfg = (
+                    self._config.model_copy(update={"pio_generator": effective_pio_cfg})
+                    if pio_updates
+                    else self._config
+                )
 
             with self.db.unit_of_work() as uow:
                 st = uow.states.get_by_id(self._active_state_id)
@@ -1153,27 +1245,26 @@ class SimulationManager:
                 st.sim_time = self._engine.clock.sim_time
                 uow.states.save(st)
 
-                pio_updates: dict[str, Any] = {}
-                if avg_items_needed is not None:
-                    pio_updates["avg_items_needed_per_order"] = avg_items_needed
-                if simultaneous_items_picked is not None:
-                    pio_updates["simultaneous_items_picked"] = simultaneous_items_picked
-                if avg_cases_per_item is not None:
-                    pio_updates["avg_cases_per_item"] = avg_cases_per_item
-
-                if pio_updates:
-                    effective_pio_cfg = self._config.pio_generator.model_copy(update=pio_updates)
-                    effective_cfg = self._config.model_copy(update={"pio_generator": effective_pio_cfg})
+                generator = PickingOrderGenerator(effective_pio_cfg, self._engine.rng)
+                if is_exact:
+                    orders = generator.generate_exact_orders(
+                        uow, self._active_state_id, effective_cfg, validated_specs
+                    )
                 else:
-                    effective_pio_cfg = self._config.pio_generator
-                    effective_cfg = self._config
+                    orders = generator.generate_and_persist(
+                        uow, self._active_state_id, effective_cfg, batch_size=count
+                    )
 
-                generator = PickingOrderGenerator(effective_pio_cfg)
-                orders = generator.generate_and_persist(uow, self._active_state_id, effective_cfg, batch_size=count)
-
-                # Keep engine PRNG and generator in sync
-                self._engine.rng = uow.states.create_seeded_rng(st.master_seed, st.rng_state_json)
-                self._engine.generator = PickingOrderGenerator(self._config.pio_generator, self._engine.rng)
+                # Refresh state and keep engine PRNG and generator in sync
+                st = uow.states.get_by_id(self._active_state_id)
+                if st is None:
+                    raise StateNotFoundError(f"State {self._active_state_id} not found.")
+                self._engine.rng = uow.states.create_seeded_rng(
+                    st.master_seed, st.rng_state_json
+                )
+                self._engine.generator = PickingOrderGenerator(
+                    self._config.pio_generator, self._engine.rng
+                )
 
                 # Immediately recompute hours of supply
                 st.hours_of_supply = self._engine.scheduler.calculate_hours_of_supply(
@@ -1183,7 +1274,11 @@ class SimulationManager:
                 self.recorder.record_telemetry_sample(uow, st, st.sim_time)
 
                 self._cached_metrics = self._build_metrics_snapshot_in_uow(
-                    uow, st, self._config, self._engine.clock.status, self._engine.clock.speed_multiplier
+                    uow,
+                    st,
+                    self._config,
+                    self._engine.clock.status,
+                    self._engine.clock.speed_multiplier,
                 )
                 self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
                     uow, st.id, st.sim_time, mode="LIVE"
