@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from simplified_warehouse_sim.baseline_solver import DeterministicBaselineSolverAdapter
+from simplified_warehouse_sim.orchestrator import (
+    RollingHorizonOrchestrator,
+    RollingHorizonRunResult,
+    SingleShotRunResult,
+    StepPayloadPair,
+)
 from simplified_warehouse_sim.preprocessing import (
     enrich_inbound_payload,
     enrich_outbound_payload,
@@ -39,6 +46,16 @@ from simplified_warehouse_sim.simulator import (
     ScheduleVerificationError,
     SimulatorState,
     SingleShotResult,
+)
+from simplified_warehouse_sim.solver_adapters import (
+    DEFAULT_ACCEPTED_STATUSES,
+    DEFAULT_TIMEOUT_GRACE_SECONDS,
+    CallableSolverAdapter,
+    CLISolverAdapter,
+    PreFlightValidationError,
+    SolverAdapter,
+    SolverExecutionError,
+    StaticScheduleSolverAdapter,
 )
 from simplified_warehouse_sim.validation import (
     PartialPalletFixingRule,
@@ -91,4 +108,19 @@ __all__ = [
     "SingleShotResult",
     "RollingStepResult",
     "DiscreteWarehouseSimulator",
+    # External Solver Adapters & Baseline Solver (ADR-V4-10/11/12)
+    "DEFAULT_TIMEOUT_GRACE_SECONDS",
+    "DEFAULT_ACCEPTED_STATUSES",
+    "PreFlightValidationError",
+    "SolverExecutionError",
+    "SolverAdapter",
+    "CLISolverAdapter",
+    "StaticScheduleSolverAdapter",
+    "CallableSolverAdapter",
+    "DeterministicBaselineSolverAdapter",
+    # Rolling-Horizon Orchestrator
+    "StepPayloadPair",
+    "SingleShotRunResult",
+    "RollingHorizonRunResult",
+    "RollingHorizonOrchestrator",
 ]
