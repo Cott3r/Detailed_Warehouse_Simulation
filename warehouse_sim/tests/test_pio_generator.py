@@ -1,16 +1,23 @@
 """Unit tests for the PIO generator subsystem."""
 
 import json
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import numpy as np
 import pytest
 
-from warehouse_sim.src.config_schema import PIOGeneratorConfig, WarehouseConfig, load_warehouse_config
+from warehouse_sim.src.config_schema import (
+    ExactOrderLineSpec,
+    ExactOrderSpec,
+    PIOGeneratorConfig,
+    WarehouseConfig,
+    load_warehouse_config,
+)
 from warehouse_sim.src.database import DatabaseManager, UnitOfWork
 from warehouse_sim.src.generators.pio_generator import (
     ABCVelocityWeightedStrategy,
     BasePIOGenerationStrategy,
+    ExactOrderStrategy,
     PIOGenerationContext,
     PIOStrategyRegistry,
     PickingOrderGenerator,
@@ -934,3 +941,540 @@ def test_cross_run_determinism_and_state_restore():
 
     # 5. Assert 100% bit-for-bit identical
     assert orig_data == restored_data
+
+
+def test_exact_strategy_registry_lookup():
+    """Verify ExactOrderStrategy registration under 'exact_orders' and 'exact'."""
+    assert PIOStrategyRegistry.get("exact_orders") is ExactOrderStrategy
+    assert PIOStrategyRegistry.get("exact") is ExactOrderStrategy
+    assert PIOStrategyRegistry.get("EXACT_ORDERS") is ExactOrderStrategy
+    assert PIOStrategyRegistry.get("  Exact  ") is ExactOrderStrategy
+
+    cfg = PIOGeneratorConfig(
+        strategy_name="exact_orders",
+        avg_items_needed_per_order=2.0,
+        exact_orders=[
+            ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-001", cases_needed=2)])
+        ],
+    )
+    inst = PIOStrategyRegistry.create(cfg)
+    assert isinstance(inst, ExactOrderStrategy)
+
+
+@pytest.mark.parametrize("strategy_name", ["statistical_multi_sku", "abc_velocity_weighted"])
+def test_auto_wave_batch_size_and_legacy_fallback(strategy_name: str):
+    """Verify auto_wave_batch_size overrides implicit wave sizing while None preserves legacy formula."""
+    cfg_legacy = PIOGeneratorConfig(
+        strategy_name=strategy_name,
+        random_seed=42,
+        avg_items_needed_per_order=2.0,
+        sku_count_distribution="FIXED",
+        avg_cases_per_item=1.0,
+        cases_per_item_distribution="FIXED",
+        simultaneous_items_picked=6,  # legacy: round(6 / 2.0) == 3
+        auto_wave_batch_size=None,
+    )
+    ctx_legacy = _create_test_context(config=cfg_legacy)
+    strat_legacy = PIOStrategyRegistry.create(cfg_legacy)
+    orders_legacy = strat_legacy.generate_orders(ctx_legacy, batch_size=None)
+    assert len(orders_legacy) == 3
+
+    cfg_override = cfg_legacy.model_copy(update={"auto_wave_batch_size": 4})
+    ctx_override = _create_test_context(
+        state_id=ctx_legacy.state_id,
+        items=ctx_legacy.available_items,
+        pkvs_by_item_id=ctx_legacy.pkvs_by_item_id,
+        target_cubature=ctx_legacy.target_cubature,
+        config=cfg_override,
+    )
+    strat_override = PIOStrategyRegistry.create(cfg_override)
+    orders_override = strat_override.generate_orders(ctx_override, batch_size=None)
+    assert len(orders_override) == 4
+
+    # Explicit batch_size argument still takes precedence over auto_wave_batch_size
+    orders_explicit = strat_override.generate_orders(ctx_override, batch_size=2)
+    assert len(orders_explicit) == 2
+
+
+def test_exact_order_strategy_specs_aggregation_sorting_and_timing():
+    """Verify ExactOrderStrategy SKU/case matching, duplicate aggregation, pack-pattern order, timing, and zero PRNG touch."""
+    st_id = uuid4()
+    items_data = [
+        ("SKU-LOW", 5.0, 0.02, 4),      # density 250
+        ("SKU-MED", 10.0, 0.01, 6),     # density 1000
+        ("SKU-HIGH", 20.0, 0.01, 10),   # density 2000
+    ]
+    items: list[Item] = []
+    pkvs_by_id: dict[UUID, list[PackagingVersion]] = {}
+    for code, wt, vol, c_per_layer in items_data:
+        it_id = uuid4()
+        it = Item(
+            id=it_id,
+            state_id=st_id,
+            item_number=code,
+            name=f"Item {code}",
+            weight_kg_per_case=wt,
+        )
+        pkv = PackagingVersion(
+            id=uuid4(),
+            state_id=st_id,
+            item_id=it_id,
+            version_code="PKV-01",
+            layers_per_pallet=4,
+            cases_per_layer=c_per_layer,
+            cases_per_pallet=c_per_layer * 4,
+            case_length_m=0.2,
+            case_width_m=0.2,
+            case_height_m=round(vol / 0.04, 6),
+            case_volume_m3=vol,
+        )
+        it.default_pkv_id = pkv.id
+        items.append(it)
+        pkvs_by_id[it_id] = [pkv]
+
+    cfg = PIOGeneratorConfig(
+        strategy_name="exact_orders",
+        avg_items_needed_per_order=1.0,
+        planned_start_lead_time_s=600.0,
+        staging_slack_time_s=1800.0,
+    )
+    ctx = _create_test_context(
+        state_id=st_id,
+        items=items,
+        pkvs_by_item_id=pkvs_by_id,
+        config=cfg,
+    )
+
+    rng = np.random.Generator(np.random.PCG64(1234))
+    rng_before = json.dumps(rng.bit_generator.state)
+    strat = ExactOrderStrategy(cfg, rng)
+
+    assert strat.generate_from_specs(ctx, []) == []
+
+    specs = [
+        ExactOrderSpec(
+            lines=[
+                ExactOrderLineSpec(item_number="SKU-LOW", cases_needed=2),
+                ExactOrderLineSpec(item_number="SKU-HIGH", cases_needed=3),
+                ExactOrderLineSpec(item_number="SKU-LOW", cases_needed=4),
+                ExactOrderLineSpec(item_number="SKU-MED", cases_needed=5),
+            ],
+            planned_start_lead_time_s=0.0,
+            staging_slack_time_s=900.0,
+        ),
+        ExactOrderSpec(
+            lines=[ExactOrderLineSpec(item_number="SKU-MED", cases_needed=3)],
+        ),
+    ]
+
+    generated = strat.generate_from_specs(ctx, specs)
+    rng_after = json.dumps(rng.bit_generator.state)
+    assert rng_before == rng_after
+
+    assert len(generated) == 2
+    item_by_id = {it.id: it for it in items}
+
+    ord1, lines1 = generated[0]
+    assert ord1.total_cases_required == 14  # 3 + 5 + (2 + 4)
+    ordered_skus_1 = [item_by_id[l.item_id].item_number for l in lines1]
+    assert ordered_skus_1 == ["SKU-HIGH", "SKU-MED", "SKU-LOW"]
+    assert [l.cases_required for l in lines1] == [3, 5, 6]
+    assert [l.sequence_index for l in lines1] == [0, 1, 2]
+
+    # Explicit 0.0 lead time and 900.0 slack override applied
+    expected_start_1 = round(ctx.current_sim_time + 0.0, 6)
+    expected_dur_1 = round(14 * 12.0 + 15.0, 6)
+    assert ord1.planned_start_time == expected_start_1
+    assert ord1.estimated_duration == expected_dur_1
+    assert ord1.planned_finish_time == round(expected_start_1 + expected_dur_1, 6)
+    assert ord1.latest_finish_time == round(expected_start_1 + expected_dur_1 + 900.0, 6)
+
+    # Order 2 falls back to config defaults
+    ord2, lines2 = generated[1]
+    assert len(lines2) == 1
+    assert ord2.total_cases_required == 3
+    expected_start_2 = round(ctx.current_sim_time + 600.0, 6)
+    expected_dur_2 = round(3 * 12.0 + 15.0, 6)
+    assert ord2.planned_start_time == expected_start_2
+    assert ord2.latest_finish_time == round(expected_start_2 + expected_dur_2 + 1800.0, 6)
+
+    # ExactOrderStrategy.generate_orders respects batch_size slicing
+    cfg_with_specs = cfg.model_copy(update={"exact_orders": specs})
+    strat_slice = ExactOrderStrategy(cfg_with_specs, rng)
+    assert len(strat_slice.generate_orders(ctx, batch_size=1)) == 1
+    assert len(strat_slice.generate_orders(ctx, batch_size=None)) == 2
+
+
+def test_exact_order_strategy_cubature_split_cap_and_validation_errors():
+    """Verify split/cap cubature partitioning, unknown SKU ValueError, and single-case IncompatibleCubatureError."""
+    st_id = uuid4()
+    aid_id = uuid4()
+    cubature = LoadingUnitCubature(
+        id=uuid4(),
+        state_id=st_id,
+        loading_aid_id=aid_id,
+        name="CUB-SMALL",
+        max_base_area_m2=0.5,
+        max_height_m=0.5,
+        max_total_volume_m3=0.06,
+        max_load_volume_m3=0.05,
+        max_weight_kg=100.0,
+    )
+
+    it_ok = Item(
+        id=uuid4(),
+        state_id=st_id,
+        item_number="SKU-FIT",
+        name="Fit Item",
+        weight_kg_per_case=5.0,
+    )
+    pkv_ok = PackagingVersion(
+        id=uuid4(),
+        state_id=st_id,
+        item_id=it_ok.id,
+        version_code="PKV-01",
+        layers_per_pallet=1,
+        cases_per_layer=1,
+        cases_per_pallet=1,
+        case_length_m=0.2,
+        case_width_m=0.2,
+        case_height_m=0.25,
+        case_volume_m3=0.01,
+    )
+    it_ok.default_pkv_id = pkv_ok.id
+
+    it_heavy = Item(
+        id=uuid4(),
+        state_id=st_id,
+        item_number="SKU-OVERWEIGHT",
+        name="Heavy Item",
+        weight_kg_per_case=120.0,  # > 100 kg
+    )
+    pkv_heavy = PackagingVersion(
+        id=uuid4(),
+        state_id=st_id,
+        item_id=it_heavy.id,
+        version_code="PKV-01",
+        layers_per_pallet=1,
+        cases_per_layer=1,
+        cases_per_pallet=1,
+        case_length_m=0.2,
+        case_width_m=0.2,
+        case_height_m=0.25,
+        case_volume_m3=0.01,
+    )
+    it_heavy.default_pkv_id = pkv_heavy.id
+
+    it_huge_vol = Item(
+        id=uuid4(),
+        state_id=st_id,
+        item_number="SKU-OVERVOL",
+        name="Huge Vol Item",
+        weight_kg_per_case=5.0,
+    )
+    pkv_huge_vol = PackagingVersion(
+        id=uuid4(),
+        state_id=st_id,
+        item_id=it_huge_vol.id,
+        version_code="PKV-01",
+        layers_per_pallet=1,
+        cases_per_layer=1,
+        cases_per_pallet=1,
+        case_length_m=0.5,
+        case_width_m=0.5,
+        case_height_m=0.4,
+        case_volume_m3=0.10,  # > 0.05 m3
+    )
+    it_huge_vol.default_pkv_id = pkv_huge_vol.id
+
+    items = [it_ok, it_heavy, it_huge_vol]
+    pkvs = {it_ok.id: [pkv_ok], it_heavy.id: [pkv_heavy], it_huge_vol.id: [pkv_huge_vol]}
+    spec_12 = [ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-FIT", cases_needed=12)])]
+
+    # Split mode: 12 cases * 0.01 m3 vs 0.05 m3 max -> [5, 5, 2]
+    cfg_split = PIOGeneratorConfig(
+        strategy_name="exact_orders",
+        avg_items_needed_per_order=1.0,
+        custom_options={"cubature_overflow_mode": "split"},
+    )
+    ctx_split = _create_test_context(
+        state_id=st_id, items=items, pkvs_by_item_id=pkvs, target_cubature=cubature, config=cfg_split
+    )
+    split_orders = ExactOrderStrategy(cfg_split, np.random.Generator(np.random.PCG64(1))).generate_from_specs(
+        ctx_split, spec_12
+    )
+    assert [o.total_cases_required for o, _ in split_orders] == [5, 5, 2]
+
+    # Cap mode: caps to 5 cases on single pallet
+    cfg_cap = cfg_split.model_copy(update={"custom_options": {"cubature_overflow_mode": "cap"}})
+    ctx_cap = _create_test_context(
+        state_id=st_id, items=items, pkvs_by_item_id=pkvs, target_cubature=cubature, config=cfg_cap
+    )
+    cap_orders = ExactOrderStrategy(cfg_cap, np.random.Generator(np.random.PCG64(1))).generate_from_specs(
+        ctx_cap, spec_12
+    )
+    assert [o.total_cases_required for o, _ in cap_orders] == [5]
+
+    # Unknown SKU raises ValueError
+    strat = ExactOrderStrategy(cfg_split, np.random.Generator(np.random.PCG64(1)))
+    with pytest.raises(ValueError, match="Unknown SKU item_number 'SKU-MISSING'"):
+        strat.generate_from_specs(
+            ctx_split,
+            [ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-MISSING", cases_needed=1)])],
+        )
+
+    # Oversized single case weight or volume raises IncompatibleCubatureError
+    with pytest.raises(IncompatibleCubatureError, match="case weight"):
+        strat.generate_from_specs(
+            ctx_split,
+            [ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-OVERWEIGHT", cases_needed=1)])],
+        )
+
+    with pytest.raises(IncompatibleCubatureError, match="case volume"):
+        strat.generate_from_specs(
+            ctx_split,
+            [ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-OVERVOL", cases_needed=1)])],
+        )
+
+
+def test_generate_exact_orders_persistence_and_prng_invariance():
+    """Verify generate_exact_orders() persists uuid5 IDs, PIO-000001 numbering, events, and zero PRNG drift."""
+    config = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    db = DatabaseManager("sqlite:///:memory:")
+    db.create_db_and_tables()
+
+    exact_specs = [
+        ExactOrderSpec(
+            lines=[
+                ExactOrderLineSpec(item_number="SKU-1001", cases_needed=3),
+                ExactOrderLineSpec(item_number="SKU-2001", cases_needed=2),
+            ]
+        )
+    ]
+
+    with db.unit_of_work() as uow:
+        cfg_control = config.model_copy(update={"profile_name": "profile_control"})
+        cfg_exact = config.model_copy(update={"profile_name": "profile_exact_then_stat"})
+        state_control = _populate_state_from_config(uow, cfg_control, state_name="control", master_seed=42)
+        state_exact = _populate_state_from_config(uow, cfg_exact, state_name="exact_then_stat", master_seed=42)
+
+        gen_control = PickingOrderGenerator(cfg_control.pio_generator)
+        gen_exact = PickingOrderGenerator(cfg_exact.pio_generator)
+
+        # Empty specs guard
+        with pytest.raises(ValueError, match="at least one ExactOrderSpec"):
+            gen_exact.generate_exact_orders(uow, state_exact.id, cfg_exact, [])
+
+        # Before exact generation: rng_state_json must remain untouched bit-for-bit
+        rng_before_initial = state_exact.rng_state_json
+        persisted_exact = gen_exact.generate_exact_orders(uow, state_exact.id, cfg_exact, exact_specs)
+        assert state_exact.rng_state_json == rng_before_initial
+
+        assert len(persisted_exact) == 1
+        pio = persisted_exact[0]
+        assert pio.pio_number == "PIO-000001"
+        assert pio.id == uuid5(state_exact.id, "PIO:1")
+        assert pio.total_cases_required == 5
+        assert [l.id for l in pio.lines] == [
+            uuid5(state_exact.id, "POL:2"),
+            uuid5(state_exact.id, "POL:3"),
+        ]
+
+        events = uow.states.get_events(state_exact.id)
+        pio_events = [e for e in events if e.event_type == "PIO_BATCH_GENERATED"]
+        assert len(pio_events) == 1
+        payload = json.loads(pio_events[0].payload_json)
+        assert payload["orders_generated"] == 1
+        assert payload["order_numbers"] == ["PIO-000001"]
+        assert payload["mode"] == "exact"
+
+        # Subsequent statistical wave matches control run identically (item_number, pkv version, cases_required, PRNG state)
+        control_stat = gen_control.generate_and_persist(uow, state_control.id, cfg_control, batch_size=3)
+        exact_then_stat = gen_exact.generate_and_persist(uow, state_exact.id, cfg_exact, batch_size=3)
+
+        control_items = {it.id: it.item_number for it in uow.inventory.get_items(state_control.id)}
+        exact_items = {it.id: it.item_number for it in uow.inventory.get_items(state_exact.id)}
+
+        assert [
+            [(control_items[l.item_id], l.cases_required) for l in o.lines]
+            for o in control_stat
+        ] == [
+            [(exact_items[l.item_id], l.cases_required) for l in o.lines]
+            for o in exact_then_stat
+        ]
+        assert state_control.rng_state_json == state_exact.rng_state_json
+
+        # Also verify exact generation AFTER statistical generation keeps populated rng_state_json identical
+        rng_populated = state_exact.rng_state_json
+        assert rng_populated != "{}"
+        gen_exact.generate_exact_orders(uow, state_exact.id, cfg_exact, exact_specs)
+        assert state_exact.rng_state_json == rng_populated
+
+
+def test_generate_wave_exact_repeat_and_exact_queue_modes():
+    """Verify generate_wave() across exact_repeat, exact_queue(stop), and exact_queue(fallback_statistical)."""
+    base_config = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    db = DatabaseManager("sqlite:///:memory:")
+    db.create_db_and_tables()
+
+    repeat_specs = [
+        ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-1001", cases_needed=4)]),
+        ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-1002", cases_needed=2)]),
+    ]
+    queue_waves = [
+        [ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-1001", cases_needed=3)])],
+        [ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-2001", cases_needed=5)])],
+    ]
+
+    with db.unit_of_work() as uow:
+        # 1. exact_repeat mode
+        cfg_repeat = base_config.model_copy(
+            update={
+                "profile_name": "profile_repeat",
+                "pio_generator": base_config.pio_generator.model_copy(
+                    update={"auto_mode": "exact_repeat", "exact_orders": repeat_specs}
+                ),
+            }
+        )
+        st_repeat = _populate_state_from_config(uow, cfg_repeat, state_name="repeat_state")
+        gen_repeat = PickingOrderGenerator(cfg_repeat.pio_generator)
+        rng_init_repeat = st_repeat.rng_state_json
+
+        w1_orders, w1_cont = gen_repeat.generate_wave(uow, st_repeat.id, cfg_repeat)
+        w2_orders, w2_cont = gen_repeat.generate_wave(uow, st_repeat.id, cfg_repeat)
+        assert w1_cont is True
+        assert w2_cont is True
+        assert st_repeat.exact_wave_cursor == 0
+        assert st_repeat.rng_state_json == rng_init_repeat
+        assert [o.total_cases_required for o in w1_orders] == [4, 2]
+        assert [o.total_cases_required for o in w2_orders] == [4, 2]
+        # Each order consumes 1 PIO seq + 1 POL seq -> PIO-000001, PIO-000003, PIO-000005, PIO-000007
+        assert [o.pio_number for o in w1_orders] == ["PIO-000001", "PIO-000003"]
+        assert [o.pio_number for o in w2_orders] == ["PIO-000005", "PIO-000007"]
+
+        repeat_events = [
+            json.loads(e.payload_json)
+            for e in uow.states.get_events(st_repeat.id)
+            if e.event_type == "PIO_BATCH_GENERATED"
+        ]
+        assert [p["mode"] for p in repeat_events] == ["exact_repeat", "exact_repeat"]
+
+        # 2. exact_queue + queue_exhausted_behavior="stop"
+        cfg_queue_stop = base_config.model_copy(
+            update={
+                "profile_name": "profile_queue_stop",
+                "pio_generator": base_config.pio_generator.model_copy(
+                    update={
+                        "auto_mode": "exact_queue",
+                        "exact_wave_queue": queue_waves,
+                        "queue_exhausted_behavior": "stop",
+                    }
+                ),
+            }
+        )
+        st_stop = _populate_state_from_config(uow, cfg_queue_stop, state_name="queue_stop")
+        gen_stop = PickingOrderGenerator(cfg_queue_stop.pio_generator)
+        rng_init_stop = st_stop.rng_state_json
+
+        q1_orders, q1_cont = gen_stop.generate_wave(uow, st_stop.id, cfg_queue_stop)
+        assert st_stop.exact_wave_cursor == 1
+        assert q1_cont is True
+        assert [o.total_cases_required for o in q1_orders] == [3]
+
+        q2_orders, q2_cont = gen_stop.generate_wave(uow, st_stop.id, cfg_queue_stop)
+        assert st_stop.exact_wave_cursor == 2
+        assert q2_cont is False
+        assert [o.total_cases_required for o in q2_orders] == [5]
+        assert st_stop.rng_state_json == rng_init_stop
+
+        # Subsequent wave after exhaustion returns empty and False without advancing cursor
+        q3_orders, q3_cont = gen_stop.generate_wave(uow, st_stop.id, cfg_queue_stop)
+        assert q3_orders == []
+        assert q3_cont is False
+        assert st_stop.exact_wave_cursor == 2
+
+        stop_events = [
+            json.loads(e.payload_json)
+            for e in uow.states.get_events(st_stop.id)
+            if e.event_type == "PIO_BATCH_GENERATED"
+        ]
+        assert stop_events == [
+            {"orders_generated": 1, "order_numbers": ["PIO-000001"], "mode": "exact_queue", "wave_index": 0},
+            {"orders_generated": 1, "order_numbers": ["PIO-000003"], "mode": "exact_queue", "wave_index": 1},
+        ]
+
+        # 3. exact_queue + queue_exhausted_behavior="fallback_statistical"
+        cfg_queue_fb = base_config.model_copy(
+            update={
+                "profile_name": "profile_queue_fb",
+                "pio_generator": base_config.pio_generator.model_copy(
+                    update={
+                        "auto_mode": "exact_queue",
+                        "exact_wave_queue": queue_waves,
+                        "queue_exhausted_behavior": "fallback_statistical",
+                        "auto_wave_batch_size": 2,
+                    }
+                ),
+            }
+        )
+        st_fb = _populate_state_from_config(uow, cfg_queue_fb, state_name="queue_fb")
+        gen_fb = PickingOrderGenerator(cfg_queue_fb.pio_generator)
+        rng_init_fb = st_fb.rng_state_json
+
+        fb_w1, fb_c1 = gen_fb.generate_wave(uow, st_fb.id, cfg_queue_fb)
+        fb_w2, fb_c2 = gen_fb.generate_wave(uow, st_fb.id, cfg_queue_fb)
+        assert fb_c1 is True and fb_c2 is True
+        assert st_fb.exact_wave_cursor == 2
+        assert [o.total_cases_required for o in fb_w1] == [3]
+        assert [o.total_cases_required for o in fb_w2] == [5]
+        assert st_fb.rng_state_json == rng_init_fb
+
+        # Wave 3 falls back to statistical generation with auto_wave_batch_size=2
+        fb_w3, fb_c3 = gen_fb.generate_wave(uow, st_fb.id, cfg_queue_fb)
+        assert fb_c3 is True
+        assert len(fb_w3) >= 2
+        assert st_fb.rng_state_json != rng_init_fb
+        assert st_fb.exact_wave_cursor == 2
+
+        # 4. statistical auto_mode via generate_wave()
+        cfg_stat = base_config.model_copy(
+            update={
+                "profile_name": "profile_stat_wave",
+                "pio_generator": base_config.pio_generator.model_copy(
+                    update={"auto_mode": "statistical", "auto_wave_batch_size": 3}
+                ),
+            }
+        )
+        st_stat = _populate_state_from_config(uow, cfg_stat, state_name="stat_wave")
+        gen_stat = PickingOrderGenerator(cfg_stat.pio_generator)
+        stat_orders, stat_cont = gen_stat.generate_wave(uow, st_stat.id, cfg_stat)
+        assert stat_cont is True
+        assert len(stat_orders) >= 3
+        assert st_stat.rng_state_json != "{}"
+
+        # 5. fallback_statistical still works even when generator strategy is ExactOrderStrategy
+        cfg_exact_fb = base_config.model_copy(
+            update={
+                "profile_name": "profile_exact_strat_fb",
+                "pio_generator": base_config.pio_generator.model_copy(
+                    update={
+                        "strategy_name": "exact",
+                        "auto_mode": "exact_queue",
+                        "exact_wave_queue": queue_waves[:1],
+                        "queue_exhausted_behavior": "fallback_statistical",
+                        "auto_wave_batch_size": 2,
+                    }
+                ),
+            }
+        )
+        st_exact_fb = _populate_state_from_config(uow, cfg_exact_fb, state_name="exact_strat_fb")
+        gen_exact_fb = PickingOrderGenerator(cfg_exact_fb.pio_generator)
+        ex_w1, ex_c1 = gen_exact_fb.generate_wave(uow, st_exact_fb.id, cfg_exact_fb)
+        assert ex_c1 is True
+        assert [o.total_cases_required for o in ex_w1] == [3]
+        assert st_exact_fb.rng_state_json == "{}"
+
+        ex_w2, ex_c2 = gen_exact_fb.generate_wave(uow, st_exact_fb.id, cfg_exact_fb)
+        assert ex_c2 is True
+        assert len(ex_w2) >= 2
+        assert st_exact_fb.rng_state_json != "{}"
