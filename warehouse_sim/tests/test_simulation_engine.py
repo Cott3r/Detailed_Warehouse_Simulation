@@ -7,7 +7,13 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from warehouse_sim.src.config_schema import load_warehouse_config
+from warehouse_sim.src.config_schema import (
+    ConfigValidationError,
+    ExactOrderLineSpec,
+    ExactOrderSpec,
+    PIOGeneratorConfig,
+    load_warehouse_config,
+)
 from warehouse_sim.src.database import DatabaseManager
 from warehouse_sim.src.models import (
     CorridorId,
@@ -24,6 +30,7 @@ from warehouse_sim.src.models import (
     StationType,
     StorageAreaType,
     TransportOrder,
+    UnknownPIOStrategyError,
 )
 from warehouse_sim.src.simulation.bootstrap import initialize_state_from_config
 from warehouse_sim.src.simulation.clock import EventType, SimEvent
@@ -903,3 +910,297 @@ def test_corridor_c_parallel_lane_allocation_and_fifo_release(db: DatabaseManage
         assert all_c_tpos[1].lane_index == 0
         assert all_c_tpos[1].start_time == 20.0
         assert all_c_tpos[2].status == OrderStatus.WAITING_FOR_TRANSPORT
+
+
+def test_update_pio_config_toggle_no_duplicate_waves(db: DatabaseManager, default_config):
+    """Toggling auto_generate_pios ON/OFF/ON leaves zero or exactly one PIO_WAVE_ARRIVAL across heap and DB."""
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="toggle_waves",
+            config=default_config,
+            master_seed=42,
+        )
+
+    engine = SCPEngine(state_id=state.id, config=default_config, db=db)
+    engine.run_slice(30.0)
+
+    # Initially 1 pending PIO_WAVE_ARRIVAL at t=180.0
+    assert sum(1 for ev in engine.events if ev.event_type == EventType.PIO_WAVE_ARRIVAL) == 1
+
+    # Toggle ON -> OFF
+    off_cfg = engine.config.pio_generator.model_copy(update={"auto_generate_pios": False})
+    st_off = engine.update_pio_config(off_cfg)
+    assert engine.auto_generate_pios is False
+    assert PIOGeneratorConfig.model_validate_json(st_off.pio_config_json).auto_generate_pios is False
+    assert sum(1 for ev in engine.events if ev.event_type == EventType.PIO_WAVE_ARRIVAL) == 0
+    with db.unit_of_work() as uow:
+        db_waves = [
+            r for r in uow.states.get_events(state.id)
+            if r.event_type == EventType.PIO_WAVE_ARRIVAL.value
+        ]
+        assert db_waves == []
+
+    # Toggle OFF -> ON
+    on_cfg = engine.config.pio_generator.model_copy(
+        update={"auto_generate_pios": True, "order_arrival_interval_s": 50.0}
+    )
+    st_on = engine.update_pio_config(on_cfg)
+    assert engine.auto_generate_pios is True
+    assert PIOGeneratorConfig.model_validate_json(st_on.pio_config_json).auto_generate_pios is True
+    heap_waves = [ev for ev in engine.events if ev.event_type == EventType.PIO_WAVE_ARRIVAL]
+    assert len(heap_waves) == 1
+    assert heap_waves[0].sim_time == 80.0
+    with db.unit_of_work() as uow:
+        db_waves = [
+            r for r in uow.states.get_events(state.id)
+            if r.event_type == EventType.PIO_WAVE_ARRIVAL.value
+        ]
+        assert len(db_waves) == 1
+        assert db_waves[0].sim_time == 80.0
+
+    # Repeated ON -> ON -> OFF -> ON toggles never duplicate PIO_WAVE_ARRIVAL
+    engine.update_pio_config(on_cfg.model_copy(update={"order_arrival_interval_s": 65.0}))
+    assert sum(1 for ev in engine.events if ev.event_type == EventType.PIO_WAVE_ARRIVAL) == 1
+    engine.update_pio_config(off_cfg)
+    assert sum(1 for ev in engine.events if ev.event_type == EventType.PIO_WAVE_ARRIVAL) == 0
+    engine.update_pio_config(on_cfg.model_copy(update={"order_arrival_interval_s": 40.0}))
+    heap_waves_final = [ev for ev in engine.events if ev.event_type == EventType.PIO_WAVE_ARRIVAL]
+    assert len(heap_waves_final) == 1
+    assert heap_waves_final[0].sim_time == 70.0
+    with db.unit_of_work() as uow:
+        db_waves_final = [
+            r for r in uow.states.get_events(state.id)
+            if r.event_type == EventType.PIO_WAVE_ARRIVAL.value
+        ]
+        assert len(db_waves_final) == 1
+        assert db_waves_final[0].sim_time == 70.0
+
+
+def test_update_pio_config_interval_rescheduling_and_due_wave_preservation(
+    db: DatabaseManager, default_config
+):
+    """Rescheduling interval preserves due t=0.0 wave at t=0.0 and updates future waves + hours_of_supply."""
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="reschedule_interval",
+            config=default_config,
+            master_seed=42,
+        )
+        initial_hos = state.hours_of_supply
+
+    engine = SCPEngine(state_id=state.id, config=default_config, db=db)
+
+    # At t=0.0, initial PIO_WAVE_ARRIVAL is due at sim_time=0.0 (not > now), so updating keeps it at 0.0
+    cfg_at_t0 = engine.config.pio_generator.model_copy(update={"order_arrival_interval_s": 90.0})
+    engine.update_pio_config(cfg_at_t0)
+    waves_at_t0 = [ev for ev in engine.events if ev.event_type == EventType.PIO_WAVE_ARRIVAL]
+    assert len(waves_at_t0) == 1
+    assert waves_at_t0[0].sim_time == 0.0
+
+    # Reset back to 180.0 and advance to t=30.0 (fires t=0.0 wave and schedules next wave at 180.0)
+    engine.update_pio_config(default_config.pio_generator.model_copy(update={"order_arrival_interval_s": 180.0}))
+    engine.run_slice(30.0)
+    assert round(engine.clock.sim_time, 6) == 30.0
+    with db.unit_of_work() as uow:
+        hos_at_30 = uow.states.get_by_id(state.id).hours_of_supply
+
+    # Change interval from 180.0 to 45.0 at sim_time=30.0 -> single pending wave moves to 75.0
+    cfg_45 = engine.config.pio_generator.model_copy(update={"order_arrival_interval_s": 45.0})
+    updated_state = engine.update_pio_config(cfg_45)
+    heap_waves = [ev for ev in engine.events if ev.event_type == EventType.PIO_WAVE_ARRIVAL]
+    assert len(heap_waves) == 1
+    assert heap_waves[0].sim_time == 75.0
+    assert updated_state.hours_of_supply < hos_at_30
+    assert initial_hos > updated_state.hours_of_supply
+
+    with db.unit_of_work() as uow:
+        db_waves = [
+            r for r in uow.states.get_events(state.id)
+            if r.event_type == EventType.PIO_WAVE_ARRIVAL.value
+        ]
+        assert len(db_waves) == 1
+        assert db_waves[0].sim_time == 75.0
+
+
+def test_engine_exact_repeat_wave_mode_end_to_end(db: DatabaseManager, default_config):
+    """auto_mode='exact_repeat' produces identical exact SKU/case orders across multiple waves."""
+    template = [
+        ExactOrderSpec(
+            lines=[
+                ExactOrderLineSpec(item_number="SKU-1001", cases_needed=2),
+                ExactOrderLineSpec(item_number="SKU-1002", cases_needed=3),
+            ]
+        )
+    ]
+    default_config.pio_generator = default_config.pio_generator.model_copy(
+        update={
+            "order_arrival_interval_s": 60.0,
+            "auto_mode": "exact_repeat",
+            "exact_orders": template,
+        }
+    )
+
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="exact_repeat_e2e",
+            config=default_config,
+            master_seed=42,
+        )
+
+    engine = SCPEngine(state_id=state.id, config=default_config, db=db)
+    # Waves arrive at t=0.0, 60.0, 120.0
+    engine.run_slice(130.0)
+
+    with db.unit_of_work() as uow:
+        orders = sorted(uow.orders.get_picking_orders(state.id), key=lambda o: o.pio_number)
+        assert len(orders) == 3
+        items_by_id = {it.id: it.item_number for it in uow.inventory.get_items(state.id)}
+        for order in orders:
+            lines = uow.orders.get_picking_order_lines(order.id)
+            spec_pairs = sorted((items_by_id[ln.item_id], ln.cases_required) for ln in lines)
+            assert spec_pairs == [("SKU-1001", 2), ("SKU-1002", 3)]
+            assert order.total_cases_required == 5
+
+
+def test_engine_exact_queue_stop_mode_exhaustion(db: DatabaseManager, default_config):
+    """auto_mode='exact_queue' with 'stop' advances cursor, disables auto_generate_pios, and emits no further waves."""
+    wave0 = [ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-1001", cases_needed=2)])]
+    wave1 = [ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-1002", cases_needed=4)])]
+    default_config.pio_generator = default_config.pio_generator.model_copy(
+        update={
+            "order_arrival_interval_s": 60.0,
+            "auto_mode": "exact_queue",
+            "exact_wave_queue": [wave0, wave1],
+            "queue_exhausted_behavior": "stop",
+        }
+    )
+
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="exact_queue_stop",
+            config=default_config,
+            master_seed=42,
+        )
+
+    engine = SCPEngine(state_id=state.id, config=default_config, db=db)
+
+    # Wave 0 at t=0.0
+    engine.run_slice(10.0)
+    with db.unit_of_work() as uow:
+        st_10 = uow.states.get_by_id(state.id)
+        assert st_10.exact_wave_cursor == 1
+        assert engine.auto_generate_pios is True
+        assert sum(1 for ev in engine.events if ev.event_type == EventType.PIO_WAVE_ARRIVAL) == 1
+
+    # Wave 1 at t=60.0 exhausts the queue; further advancement to t=200.0 emits zero additional orders
+    engine.run_slice(200.0)
+    assert engine.auto_generate_pios is False
+    assert engine.config.pio_generator.auto_generate_pios is False
+    assert sum(1 for ev in engine.events if ev.event_type == EventType.PIO_WAVE_ARRIVAL) == 0
+
+    with db.unit_of_work() as uow:
+        st_200 = uow.states.get_by_id(state.id)
+        assert st_200.exact_wave_cursor == 2
+        assert json.loads(st_200.pio_config_json)["auto_generate_pios"] is False
+        db_waves = [
+            r for r in uow.states.get_events(state.id)
+            if r.event_type == EventType.PIO_WAVE_ARRIVAL.value
+        ]
+        assert db_waves == []
+        orders = sorted(uow.orders.get_picking_orders(state.id), key=lambda o: o.pio_number)
+        assert len(orders) == 2
+        items_by_id = {it.id: it.item_number for it in uow.inventory.get_items(state.id)}
+        assert items_by_id[uow.orders.get_picking_order_lines(orders[0].id)[0].item_id] == "SKU-1001"
+        assert orders[0].total_cases_required == 2
+        assert items_by_id[uow.orders.get_picking_order_lines(orders[1].id)[0].item_id] == "SKU-1002"
+        assert orders[1].total_cases_required == 4
+
+
+def test_engine_exact_queue_fallback_statistical_mode(db: DatabaseManager, default_config):
+    """auto_mode='exact_queue' with 'fallback_statistical' seamlessly generates statistical orders after queue finishes."""
+    wave0 = [ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-1003", cases_needed=3)])]
+    default_config.pio_generator = default_config.pio_generator.model_copy(
+        update={
+            "order_arrival_interval_s": 60.0,
+            "auto_mode": "exact_queue",
+            "exact_wave_queue": [wave0],
+            "queue_exhausted_behavior": "fallback_statistical",
+            "auto_wave_batch_size": 2,
+        }
+    )
+
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="exact_queue_fallback",
+            config=default_config,
+            master_seed=42,
+        )
+
+    engine = SCPEngine(state_id=state.id, config=default_config, db=db)
+
+    # Wave 0 at t=0.0 consumes exact wave 0
+    engine.run_slice(10.0)
+    with db.unit_of_work() as uow:
+        orders_10 = uow.orders.get_picking_orders(state.id)
+        assert len(orders_10) == 1
+        assert uow.states.get_by_id(state.id).exact_wave_cursor == 1
+
+    # Wave 1 at t=60.0 falls back to statistical orders (batch_size=2)
+    engine.run_slice(70.0)
+    assert engine.auto_generate_pios is True
+    assert sum(1 for ev in engine.events if ev.event_type == EventType.PIO_WAVE_ARRIVAL) == 1
+
+    with db.unit_of_work() as uow:
+        st_70 = uow.states.get_by_id(state.id)
+        assert st_70.exact_wave_cursor == 1
+        orders_70 = uow.orders.get_picking_orders(state.id)
+        assert len(orders_70) == 3  # 1 exact + 2 fallback statistical
+
+
+def test_update_pio_config_rejects_invalid_config_without_mutation(
+    db: DatabaseManager, default_config
+):
+    """Invalid SKU or unknown strategy fails validation before modifying engine or DB state."""
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="invalid_live_update",
+            config=default_config,
+            master_seed=42,
+        )
+        initial_pio_json = state.pio_config_json
+
+    engine = SCPEngine(state_id=state.id, config=default_config, db=db)
+
+    bad_sku_cfg = engine.config.pio_generator.model_copy(
+        update={
+            "auto_mode": "exact_repeat",
+            "exact_orders": [
+                ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="UNKNOWN-SKU", cases_needed=1)])
+            ],
+        }
+    )
+    with pytest.raises(ConfigValidationError):
+        engine.update_pio_config(bad_sku_cfg)
+
+    bad_strategy_cfg = engine.config.pio_generator.model_copy(
+        update={"strategy_name": "nonexistent_strategy"}
+    )
+    with pytest.raises(UnknownPIOStrategyError):
+        engine.update_pio_config(bad_strategy_cfg)
+
+    assert engine.config.pio_generator.auto_mode == "statistical"
+    assert engine.config.pio_generator.strategy_name == "statistical_multi_sku"
+    with db.unit_of_work() as uow:
+        assert uow.states.get_by_id(state.id).pio_config_json == initial_pio_json

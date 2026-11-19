@@ -1,9 +1,16 @@
 """Tests for SCPEngine checkpointing, rewind mechanics, retention pruning, and determinism."""
 
+import json
 import pytest
 from uuid import UUID
 
-from warehouse_sim.src.config_schema import WarehouseConfig, load_warehouse_config
+from warehouse_sim.src.config_schema import (
+    ExactOrderLineSpec,
+    ExactOrderSpec,
+    PIOGeneratorConfig,
+    WarehouseConfig,
+    load_warehouse_config,
+)
 from warehouse_sim.src.database import DatabaseManager
 from warehouse_sim.src.models import (
     CheckpointType,
@@ -1038,3 +1045,197 @@ def test_corridor_b_and_c_concurrent_queuing_rewind():
 
     with db.unit_of_work() as uow:
         assert uow.states.compute_state_digest(state_id) == digest_80_initial
+
+
+def test_checkpoint_revert_determinism_after_live_pio_update(test_db, small_config):
+    """Checkpoint & revert_to_checkpoint preserves exact_queue cursor, pio_config_json, pending wave, and replay digest."""
+    with test_db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="ckpt_live_pio_update",
+            config=small_config,
+            master_seed=42,
+        )
+        state_id = state.id
+
+    engine = SCPEngine(state_id, small_config, test_db)
+    engine.run_slice(10.0)
+
+    wave0 = [ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-1001", cases_needed=2)])]
+    wave1 = [ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-1002", cases_needed=3)])]
+    wave2 = [ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-1003", cases_needed=1)])]
+
+    queue_cfg = engine.config.pio_generator.model_copy(
+        update={
+            "auto_mode": "exact_queue",
+            "exact_wave_queue": [wave0, wave1, wave2],
+            "queue_exhausted_behavior": "stop",
+            "order_arrival_interval_s": 35.0,
+        }
+    )
+    engine.update_pio_config(queue_cfg)
+
+    # Run to t=50.0 -> consumes wave0 at t=45.0 (cursor=1), schedules next wave at t=80.0
+    engine.run_slice(50.0)
+
+    # Change interval at t=50.0 -> pending wave moves to t=95.0 while mid-queue (cursor=1)
+    updated_cfg_50 = engine.config.pio_generator.model_copy(
+        update={"order_arrival_interval_s": 45.0}
+    )
+    engine.update_pio_config(updated_cfg_50)
+
+    ckpt_50 = engine.create_checkpoint("ckpt_exact_queue_t50", CheckpointType.MANUAL)
+    with test_db.unit_of_work() as uow:
+        st_50 = uow.states.get_by_id(state_id)
+        digest_50 = uow.states.compute_state_digest(state_id)
+        pio_config_json_50 = st_50.pio_config_json
+        cursor_50 = st_50.exact_wave_cursor
+        assert cursor_50 == 1
+    pending_wave_50 = next(
+        ev for ev in engine.events if ev.event_type == EventType.PIO_WAVE_ARRIVAL
+    )
+    assert pending_wave_50.sim_time == 95.0
+
+    # Advance to t=200.0 (consumes wave1 at 95.0 and wave2 at 140.0, exhausts & stops)
+    engine.run_slice(200.0)
+    assert engine.auto_generate_pios is False
+    with test_db.unit_of_work() as uow:
+        digest_200_initial = uow.states.compute_state_digest(state_id)
+        assert uow.states.get_by_id(state_id).exact_wave_cursor == 3
+
+    # Revert to t=50.0 checkpoint and confirm exact config, cursor, heap, and digest parity
+    restored = engine.revert_to_checkpoint(ckpt_50.id)
+    assert restored.pio_config_json == pio_config_json_50
+    assert restored.exact_wave_cursor == cursor_50 == 1
+    assert engine.auto_generate_pios is True
+    assert engine.config.pio_generator == PIOGeneratorConfig.model_validate_json(pio_config_json_50)
+
+    reverted_waves = [ev for ev in engine.events if ev.event_type == EventType.PIO_WAVE_ARRIVAL]
+    assert len(reverted_waves) == 1
+    assert reverted_waves[0] == pending_wave_50
+
+    with test_db.unit_of_work() as uow:
+        assert uow.states.compute_state_digest(state_id) == digest_50
+
+    # Re-advance to t=200.0 and assert bit-for-bit identical digest
+    engine.run_slice(200.0)
+    with test_db.unit_of_work() as uow:
+        assert uow.states.compute_state_digest(state_id) == digest_200_initial
+
+
+def test_rewind_to_time_determinism_under_exact_queue_and_interval_change():
+    """rewind_to_time replay under exact_queue + interval change matches fresh forward run bit-for-bit."""
+    cfg_template = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    cfg_template.pio_generator.order_arrival_interval_s = 60.0
+    cfg_template.clock.scheduler_tick_interval_sim_s = 30.0
+    cfg_template.clock.enable_auto_checkpoints = False
+
+    wave0 = [ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-1001", cases_needed=2)])]
+    wave1 = [ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-1002", cases_needed=2)])]
+    wave2 = [ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-1003", cases_needed=1)])]
+
+    def build_engine(name: str):
+        db = DatabaseManager("sqlite:///:memory:")
+        db.create_db_and_tables()
+        cfg = cfg_template.model_copy(deep=True)
+        with db.unit_of_work() as uow:
+            st = initialize_state_from_config(
+                uow=uow,
+                profile_name="default",
+                state_name=name,
+                config=cfg,
+                master_seed=101,
+            )
+            sid = st.id
+        eng = SCPEngine(sid, cfg, db)
+        return db, sid, eng
+
+    db_fwd, sid_fwd, eng_fwd = build_engine("forward_run")
+    db_rew, sid_rew, eng_rew = build_engine("rewind_run")
+
+    for eng in (eng_fwd, eng_rew):
+        eng.run_slice(40.0)
+        new_pio = eng.config.pio_generator.model_copy(
+            update={
+                "auto_mode": "exact_queue",
+                "exact_wave_queue": [wave0, wave1, wave2],
+                "queue_exhausted_behavior": "fallback_statistical",
+                "order_arrival_interval_s": 35.0,
+            }
+        )
+        eng.update_pio_config(new_pio)
+
+    # Checkpoint at t=40.0 on rewind engine, run forward to t=200.0, then rewind_to_time(120.0)
+    eng_rew.create_checkpoint("ckpt_t40", CheckpointType.MANUAL)
+    eng_rew.run_slice(200.0)
+    eng_rew.rewind_to_time(120.0)
+
+    # Fresh forward run directly to t=120.0
+    eng_fwd.run_slice(120.0)
+
+    with db_fwd.unit_of_work() as uow_f, db_rew.unit_of_work() as uow_r:
+        digest_fwd = uow_f.states.compute_state_digest(sid_fwd)
+        digest_rew = uow_r.states.compute_state_digest(sid_rew)
+        st_fwd = uow_f.states.get_by_id(sid_fwd)
+        st_rew = uow_r.states.get_by_id(sid_rew)
+        assert digest_rew == digest_fwd
+        assert st_rew.pio_config_json == st_fwd.pio_config_json
+        assert st_rew.exact_wave_cursor == st_fwd.exact_wave_cursor == 2
+        assert eng_rew.config.pio_generator == eng_fwd.config.pio_generator
+        assert eng_rew.auto_generate_pios == eng_fwd.auto_generate_pios
+        assert eng_rew.events == eng_fwd.events
+
+
+def test_restart_from_genesis_restores_initial_pio_config_and_cursor(test_db, small_config):
+    """restart_from_genesis restores GENESIS pio_config_json and exact_wave_cursor=0 after live mutations."""
+    small_config.pio_generator = small_config.pio_generator.model_copy(
+        update={
+            "auto_mode": "statistical",
+            "order_arrival_interval_s": 60.0,
+        }
+    )
+
+    with test_db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="genesis_pio_reset",
+            config=small_config,
+            master_seed=77,
+        )
+        state_id = state.id
+        genesis_digest = uow.states.compute_state_digest(state_id)
+        genesis_pio_json = state.pio_config_json
+
+    engine = SCPEngine(state_id, small_config, test_db)
+    engine.run_slice(50.0)
+
+    wave0 = [ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-1001", cases_needed=2)])]
+    wave1 = [ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-1002", cases_needed=2)])]
+    mutated_pio = engine.config.pio_generator.model_copy(
+        update={
+            "auto_mode": "exact_queue",
+            "exact_wave_queue": [wave0, wave1],
+            "queue_exhausted_behavior": "stop",
+            "order_arrival_interval_s": 25.0,
+        }
+    )
+    engine.update_pio_config(mutated_pio)
+    engine.run_slice(200.0)
+
+    assert engine.auto_generate_pios is False
+    with test_db.unit_of_work() as uow:
+        mid_state = uow.states.get_by_id(state_id)
+        assert mid_state.exact_wave_cursor == 2
+        assert json.loads(mid_state.pio_config_json)["auto_mode"] == "exact_queue"
+
+    reset_state = engine.restart_from_genesis()
+    assert reset_state.exact_wave_cursor == 0
+    assert reset_state.pio_config_json == genesis_pio_json
+    assert engine.auto_generate_pios is True
+    assert engine.config.pio_generator.auto_mode == "statistical"
+    assert engine.config.pio_generator.order_arrival_interval_s == 60.0
+
+    with test_db.unit_of_work() as uow:
+        assert uow.states.compute_state_digest(state_id) == genesis_digest
