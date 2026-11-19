@@ -1,22 +1,23 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-19 22:42
+> **Last Updated**: 2026-11-20 00:15
 > **Milestone**: `v5.0` — Modifiable & Exact Picking Order (PIO) Generation (`warehouse_sim`)
 
 ## Current Position
 - **Milestone**: `v5.0` — Modifiable & Exact Picking Order (PIO) Generation (`warehouse_sim`)
-- **Phase**: `4` (`End-to-End Verification & Documentation`)
-- **Task**: Planning complete (`5` plans across `2` waves verified by `plan-checker`)
-- **Status**: Ready for execution
+- **Phase**: `4` (completed) — Milestone `v5.0` Complete
+- **Task**: All Phase 1–4 tasks complete and verified (`14/14` must-haves in `.gsd/phases/4/VERIFICATION.md`)
+- **Status**: Milestone Complete (`v5.0` Verified)
 
 ## Last Session Summary
 - Created Milestone `v5.0` (`Modifiable & Exact Picking Order (PIO) Generation`) with 4 phases.
 - Completed & verified **Phase 1** (`Core Modifiable & Exact PIO Generation Engine`, `4/4` plans, `10/10` tasks, `12/12` must-haves verified in `.gsd/phases/1/VERIFICATION.md`).
 - Completed & verified **Phase 2** (`SimulationManager Service & FastAPI Backend API`, `4/4` plans, `11/11` tasks, `11/11` must-haves verified in `.gsd/phases/2/VERIFICATION.md`).
 - Completed & verified **Phase 3** (`React Frontend UI — OrderGeneratorModal & Auto-Generation Controls`, `5/5` plans across `4` waves, `13/13` tasks, `17/17` must-haves verified in `.gsd/phases/3/VERIFICATION.md`).
+- Completed & verified **Phase 4** (`End-to-End Verification & Documentation`, `5/5` plans across `2` waves, `12/12` tasks, `14/14` must-haves verified in `.gsd/phases/4/VERIFICATION.md`): `344/344` `pytest` tests (`23` files), `247/247` Vitest tests (`20` files) + `tsc` + `vite build`, CLI `--demo-multi-state`, live Uvicorn+Vite proxy smoke check, and `Documentation/README.md` + `01`–`07` + `warehouse_sim/README.md` updated.
 
 ## In-Progress Work
-- Phase 4 planned in `.gsd/phases/4/` (`RESEARCH.md` and `1-PLAN.md` through `5-PLAN.md`).
+- None (Milestone `v5.0` complete).
 - Note: `warehouse_sim/src/data/warehouse_sim.db-shm` and `warehouse_sim/src/data/warehouse_sim.db-wal` are pre-existing untracked-in-state SQLite WAL sidecars.
 
 ## Blockers
@@ -38,6 +39,7 @@
 - `warehouse_sim/backend/schemas.py`, `runtime.py`, `routes.py`: `GET/PUT /simulation/{profile_id}/orders/config`, extended `POST /simulation/{profile_id}/orders/generate`, `DomainError` -> 422 mapping
 - `warehouse_sim/frontend/src/types/warehouse.ts`, `services/api.ts`, `store/useSimStore.ts`, `utils/orderBuilder.ts`, `components/orders/ExactOrdersEditor.tsx`, `components/orders/AutoWaveConfigPanel.tsx`, `components/OrderGeneratorModal.tsx`, `components/ControlHeader.tsx`: Phase 3 implemented and verified
 
+- `Documentation/README.md`, `Documentation/01..07_*.md`, `warehouse_sim/README.md`: Updated for `v5.0` core, service, backend, and frontend contracts
+
 ## Next Steps
-1. Run `/execute 4` to implement Phase 4 E2E verification tests, documentation updates, and full-suite checks.
-2. Complete Milestone `v5.0` after Phase 4 verification passes.
+1. Milestone `v5.0` is complete and verified across all 4 phases (`54/54` phase must-haves). Ready to archive `v5.0` or start a new milestone.
