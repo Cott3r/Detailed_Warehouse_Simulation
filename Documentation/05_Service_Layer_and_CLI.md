@@ -1,10 +1,10 @@
-# FastAPI-Ready Service Facade & CLI Runner (`services/sim_service.py` & `main.py`)
+# FastAPI-Ready Service Facade & CLI Runner (`warehouse_sim/src/services/sim_service.py` & `warehouse_sim/main.py`)
 
 ## 1. Overview & Objective
-- **Summary:** Specifies the decoupled application service layer (`SimulationManager` in `src/services/sim_service.py`) and the command-line demonstration runner (`main.py`). The service layer encapsulates all database repositories, configuration loading, multi-state snapshots, **deterministic rewind (`rewind_to_time`, `revert_to_checkpoint`) and genesis restart (`restart_state`)**, live runtime speed controls (`1x` to `10,000x`), on-demand PIO batch generation, and real-time telemetry into thread-safe methods that accept and return pure Pydantic v2 schemas, enabling zero-refactoring attachment of a future FastAPI web server.
+- **Summary:** Specifies the decoupled application service layer (`SimulationManager` in `warehouse_sim/src/services/sim_service.py`) and the command-line demonstration runner (`warehouse_sim/main.py`). The service layer encapsulates all database repositories, configuration loading, multi-state snapshots, **deterministic rewind (`rewind_to_time`, `revert_to_checkpoint`) and genesis restart (`restart_state`)**, live runtime speed controls (`0.1x`–`10,000x`), **live PIO generator inspection & updates (`get_pio_config`, `update_pio_config`)**, on-demand statistical/exact PIO batch generation (`trigger_pio_batch`), and real-time telemetry into thread-safe methods that accept and return pure Pydantic v2 schemas for CLI and FastAPI consumers.
 - **Scope:**
-  - **Included:** `SimulationManager` API contracts (`load_config`, `create_state`, `save_state`, `resume_state`, `list_states`, `list_checkpoints`, `revert_to_checkpoint`, `rewind_to_time`, `restart_state`, `start`, `pause`, `resume`, `step`, `set_speed`, `trigger_pio_batch`, `get_metrics`), telemetry Pydantic response models (`WarehouseMetricsSnapshot`, `CheckpointSummaryDTO`, `StorageTelemetry`, `StationTelemetry`, `OrderQueueTelemetry`), background thread execution lifecycle, and CLI demonstration workflow in `main.py`.
-  - **Out of Scope:** HTTP router definitions (`@app.get`, `@app.post`) and WebSocket transport layers.
+  - **Included:** `SimulationManager` API contracts (`load_config`, `create_state`, `save_state`, `resume_state`, `list_states`, `list_checkpoints`, `revert_to_checkpoint`, `rewind_to_time`, `restart_state`, `start`, `pause`, `resume`, `step`, `set_speed`, `get_pio_config`, `update_pio_config`, `trigger_pio_batch`, `get_metrics`, `_sync_config_from_engine`), telemetry & PIO configuration Pydantic response models (`WarehouseMetricsSnapshot`, `CheckpointSummaryDTO`, `PickingReserveTelemetry`, `StationGroupTelemetry`, `OrderCountsTelemetry`, `TargetCubatureSummaryDTO`, `AvailableCatalogItemDTO`, `PIOConfigSnapshot`), background thread execution lifecycle, and CLI demonstration workflow in `warehouse_sim/main.py`.
+  - **Out of Scope:** HTTP router definitions (`@app.get`, `@app.post`) and WebSocket transport layers (covered in [06_Historical_Replay_and_FastAPI_Backend.md](./06_Historical_Replay_and_FastAPI_Backend.md)).
 - **Related Docs:**
   - [README.md](./README.md)
   - [01_Domain_Models_and_Persistence.md](./01_Domain_Models_and_Persistence.md)
@@ -14,15 +14,15 @@
 
 ## 2. Architectural Impact & Integration
 - **Affected Components:**
-  - `src/services/sim_service.py`: Exposes `SimulationManager` and Pydantic DTOs (`StateSummaryDTO`, `WarehouseMetricsSnapshot`, `PIOBatchResponseDTO`).
-  - `src/database.py`: Used via `UnitOfWork` context managers inside service methods.
-  - `src/simulation/engine.py` & `src/simulation/clock.py`: Managed by `SimulationManager` in either synchronous stepping mode (`step()`) or non-blocking background thread/async loop mode (`start()`, `pause()`, `set_speed()`).
-  - `main.py`: Entry-point script demonstrating end-to-end configuration loading, PIO generation, `10,000x` time acceleration, state persistence, and cross-profile state isolation.
+  - `warehouse_sim/src/services/sim_service.py`: Exposes `SimulationManager` and Pydantic DTOs (`StateSummaryDTO`, `CheckpointSummaryDTO`, `WarehouseMetricsSnapshot`, `TargetCubatureSummaryDTO`, `AvailableCatalogItemDTO`, `PIOConfigSnapshot`).
+  - `warehouse_sim/src/database.py`: Used via `UnitOfWork` context managers inside service methods.
+  - `warehouse_sim/src/simulation/engine.py` & `warehouse_sim/src/simulation/clock.py`: Managed by `SimulationManager` in either synchronous stepping mode (`step()`) or non-blocking background thread/async loop mode (`start()`, `pause()`, `set_speed()`, `update_pio_config()`).
+  - `warehouse_sim/main.py`: Entry-point script demonstrating end-to-end configuration loading, PIO generation, `10,000x` time acceleration, state persistence, and cross-profile state isolation.
 - **System Flow:**
-  1. **Service Instantiation:** External callers (`main.py` or a future FastAPI `Depends(get_sim_manager)`) instantiate `SimulationManager(db_url="sqlite:///./scp_warehouse.db")`.
-  2. **Profile & State Selection:** Caller invokes `load_config(yaml_path)` followed by `create_state(profile_name, state_name)` or `resume_state(state_id)`.
-  3. **Execution Control:** Caller invokes `start()` (spawning the background simulation loop) or `step(delta_sim_seconds)`. While running, caller can dynamically invoke `set_speed(10000.0)`, `trigger_pio_batch(count=5)`, or `get_metrics()`.
-  4. **Checkpointing & Teardown:** Caller invokes `pause()` and `save_state(checkpoint_name)` to persist an isolated snapshot in SQLite, then switches to another profile or resumes the saved state.
+  1. **Service Instantiation:** External callers (`warehouse_sim/main.py` or FastAPI `RunnerRegistry`) instantiate `SimulationManager(db_url=...)` (defaulting via `normalize_db_url()` to SQLite under `warehouse_sim/src/data/warehouse_sim.db`, or `warehouse_sim/data/warehouse_sim.db` when launched via `main.py --db`).
+  2. **Profile & State Selection:** Caller invokes `load_config(yaml_path)` followed by `create_state(profile_name, state_name)` or `resume_state(state_id)`, syncing `SimulationManager._config` from `SCPEngine.config`.
+  3. **Execution Control & Live PIO Reconfiguration:** Caller invokes `start()` (spawning the background simulation loop) or `step(delta_sim_seconds)`. While running or paused, caller can dynamically invoke `set_speed(10000.0)`, `get_pio_config()`, `update_pio_config(...)`, `trigger_pio_batch(...)` (statistical or exact), or `get_metrics()`.
+  4. **Checkpointing & Teardown:** Caller invokes `pause()` and `save_state(checkpoint_name)` to persist an isolated snapshot in SQLite, then switches to another profile or resumes/rewinds/restarts saved states (keeping `_config` synchronized via `_sync_config_from_engine()`).
 
 ```mermaid
 sequenceDiagram
@@ -118,13 +118,43 @@ sequenceDiagram
         pio_counts: OrderCountsTelemetry
         tpo_counts: OrderCountsTelemetry
         sla_on_time_pct: float
+
+    class TargetCubatureSummaryDTO(BaseModel):
+        name: str
+        loading_aid_code: str
+        max_load_volume_m3: float
+        max_weight_kg: float
+
+    class AvailableCatalogItemDTO(BaseModel):
+        item_number: str
+        name: str
+        abc_class: Literal["A", "B", "C"]
+        weight_kg_per_case: float
+        default_pkv_code: str
+        cases_per_layer: int
+        layers_per_pallet: int
+        case_volume_m3: float
+
+    class PIOConfigSnapshot(BaseModel):
+        state_id: UUID
+        profile_name: str
+        sim_time: float
+        pio_config: PIOGeneratorConfig
+        exact_wave_cursor: int
+        remaining_exact_waves: int
+        next_wave_sim_time: Optional[float] = None
+        target_cubature: TargetCubatureSummaryDTO
+        available_items: list[AvailableCatalogItemDTO] = Field(default_factory=list)
     ```
 
 - **Interfaces & Contracts:**
-  - **`SimulationManager` Facade (`src/services/sim_service.py`):**
+  - **`SimulationManager` Facade (`warehouse_sim/src/services/sim_service.py`):**
     ```python
     class SimulationManager:
-        def __init__(self, db_url: str = "sqlite:///./scp_warehouse.db") -> None: ...
+        def __init__(self, db_url: str | Path | None = None) -> None: ...
+
+        def _sync_config_from_engine(self) -> None:
+            """Synchronizes SimulationManager._config with self._engine.config."""
 
         def load_config(self, yaml_path: str | Path) -> WarehouseConfig:
             """Validates YAML file, persists SimulationProfile, and returns WarehouseConfig."""
@@ -140,7 +170,7 @@ sequenceDiagram
             """Flushes current state and creates an isolated MANUAL SimulationCheckpoint snapshot."""
 
         def resume_state(self, state_id: UUID) -> StateSummaryDTO:
-            """Loads an existing SimulationState from SQLite and rebuilds the exact event queue and PRNG state."""
+            """Loads an existing SimulationState from SQLite and rebuilds the exact event queue, live pio_config_json, and PRNG state."""
 
         def list_states(
             self, profile_name: Optional[str] = None
@@ -155,7 +185,7 @@ sequenceDiagram
         def revert_to_checkpoint(
             self, checkpoint_id: UUID, prune_future_checkpoints: bool = True
         ) -> WarehouseMetricsSnapshot:
-            """Reverses the simulation directly to a prior SimulationCheckpoint snapshot."""
+            """Reverses the simulation directly to a prior SimulationCheckpoint snapshot and syncs _config."""
 
         def rewind_to_time(
             self, target_sim_time: float, prune_future_checkpoints: bool = True
@@ -169,7 +199,7 @@ sequenceDiagram
             """Resets the simulation state back to its initial GENESIS state at sim_time = 0.0."""
 
         def set_speed(self, multiplier: float) -> StateSummaryDTO:
-            """Updates clock speed multiplier (1.0x to 10,000.0x) live."""
+            """Updates clock speed multiplier (0.1x to 10,000.0x) live."""
 
         def start(self) -> StateSummaryDTO:
             """Starts continuous background simulation thread."""
@@ -183,22 +213,72 @@ sequenceDiagram
         def step(self, delta_sim_seconds: float) -> WarehouseMetricsSnapshot:
             """Synchronously advances virtual time by delta_sim_seconds and returns metrics."""
 
+        def get_pio_config(self) -> PIOConfigSnapshot:
+            """Returns the live PIOGeneratorConfig, exact_wave_cursor, remaining_exact_waves,
+            next_wave_sim_time, target_cubature summary, and sorted available_items catalog."""
+
+        def update_pio_config(
+            self,
+            updates: Optional[PIOGeneratorConfig | dict[str, Any]] = None,
+            *,
+            auto_generate_pios: Optional[bool] = None,
+            auto_mode: Optional[Literal["statistical", "exact_repeat", "exact_queue"]] = None,
+            auto_wave_batch_size: Any = _UNSET,
+            order_arrival_interval_s: Optional[float] = None,
+            strategy_name: Optional[str] = None,
+            avg_items_needed_per_order: Optional[float] = None,
+            sku_count_distribution: Optional[Literal["POISSON", "NORMAL", "FIXED"]] = None,
+            avg_cases_per_item: Optional[float] = None,
+            cases_per_item_distribution: Optional[
+                Literal["POISSON", "NORMAL", "UNIFORM", "FIXED"]
+            ] = None,
+            simultaneous_items_picked: Optional[int] = None,
+            planned_start_lead_time_s: Optional[float] = None,
+            staging_slack_time_s: Optional[float] = None,
+            target_outbound_cubature: Optional[str] = None,
+            random_seed: Optional[int] = None,
+            custom_options: Optional[dict[str, Any]] = None,
+            exact_orders: Optional[Sequence[ExactOrderSpec | dict[str, Any]]] = None,
+            exact_wave_queue: Optional[Sequence[Sequence[ExactOrderSpec | dict[str, Any]]]] = None,
+            queue_exhausted_behavior: Optional[Literal["stop", "fallback_statistical"]] = None,
+            reset_exact_wave_cursor: Optional[bool] = None,
+            reschedule_pending_wave: bool = True,
+        ) -> PIOConfigSnapshot:
+            """Validates and applies live PIOGeneratorConfig updates via SCPEngine.update_pio_config(),
+            honors _UNSET sentinel semantics (allowing explicit auto_wave_batch_size=None clearing),
+            syncs _config, records a TelemetrySample, refreshes _cached_metrics & _cached_snapshot,
+            and returns the updated PIOConfigSnapshot."""
+
         def trigger_pio_batch(
-            self, count: Optional[int] = None
+            self,
+            count: Optional[int] = None,
+            avg_items_needed: Optional[float] = None,
+            simultaneous_items_picked: Optional[int] = None,
+            avg_cases_per_item: Optional[float] = None,
+            mode: Optional[Literal["statistical", "exact"]] = None,
+            strategy_name: Optional[str] = None,
+            sku_count_distribution: Optional[Literal["POISSON", "NORMAL", "FIXED"]] = None,
+            cases_per_item_distribution: Optional[
+                Literal["POISSON", "NORMAL", "UNIFORM", "FIXED"]
+            ] = None,
+            planned_start_lead_time_s: Optional[float] = None,
+            staging_slack_time_s: Optional[float] = None,
+            exact_orders: Optional[Sequence[ExactOrderSpec | dict[str, Any]]] = None,
         ) -> list[PickingOrder]:
-            """Immediately generates a batch of PIOs using the active profile's strategy."""
+            """Immediately generates a batch of PIOs (statistical or exact) with optional runtime
+            overrides, preserving PCG64 PRNG invariance in exact mode and legacy positional/keyword compatibility."""
 
         def get_metrics(self, state_id: Optional[UUID] = None) -> WarehouseMetricsSnapshot:
             """Returns a thread-safe, Pydantic-validated telemetry snapshot."""
     ```
-  - **CLI Runner Contract (`main.py`):**
+  - **CLI Runner Contract (`warehouse_sim/main.py`):**
     Supports standard CLI arguments via `argparse`:
-    - `--config`: Path to YAML config (default `config/default_warehouse.yaml`).
-    - `--speed`: Speed multiplier (`1` to `10000`, default `10000`).
-    - `--duration`: Simulated duration in seconds to run (default `7200`).
-    - `--db`: SQLite database file path (default `sqlite:///./scp_warehouse.db`).
+    - `--config`: Path to YAML config (default `warehouse_sim/config/default_warehouse.yaml`).
+    - `--speed`: Speed multiplier (`0.1` to `10000`, default `10000.0`).
+    - `--duration`: Simulated duration in seconds to run (default `7200.0`).
+    - `--db`: SQLite database file path or URL (default `warehouse_sim/data/warehouse_sim.db`).
     - `--demo-multi-state`: Runs an automated verification sequence that:
-      1. Loads `default_warehouse.yaml` and `high_throughput_warehouse.yaml`.
+      1. Loads `warehouse_sim/config/default_warehouse.yaml` and `warehouse_sim/config/high_throughput_warehouse.yaml`.
       2. Creates an isolated state for `default_warehouse`, records its `GENESIS` (`t = 0.0`) `state_digest`, advances to `t = 1800.0` (recording the `t = 1800.0` `state_digest`), saves checkpoint `"default_30m"`, and advances to `t = 3600.0` (recording the `t = 3600.0` `state_digest`).
       3. Switches to `high_throughput_warehouse`, runs at `10,000x` for `3,600s` (1 simulated hour), and saves checkpoint `"high_tp_1h"`.
       4. Switches back to `default_warehouse`, invokes `rewind_to_time(1800.0)`, and asserts that `metrics.state_digest` matches the original `t = 1800.0` digest bit-for-bit.
@@ -206,11 +286,17 @@ sequenceDiagram
 
 - **Core Logic & Rules:**
   - **Thread-Safety & Lock Hierarchy:**
-    `SimulationManager` uses a re-entrant lock (`threading.RLock`) around tick-boundary mutations so calls to `set_speed()`, `trigger_pio_batch()`, `pause()`, `save_state()`, `revert_to_checkpoint()`, `rewind_to_time()`, and `restart_state()` from an external thread (such as a FastAPI worker) never interleave mid-event with `SCPEngine`.
+    `SimulationManager` uses a re-entrant lock (`threading.RLock`) around tick-boundary mutations so calls to `set_speed()`, `get_pio_config()`, `update_pio_config()`, `trigger_pio_batch()`, `pause()`, `save_state()`, `revert_to_checkpoint()`, `rewind_to_time()`, and `restart_state()` from an external thread (such as a FastAPI worker) never interleave mid-event with `SCPEngine`.
+  - **Live Engine Config Synchronization (`_sync_config_from_engine()`):**
+    Because `SCPEngine` updates `self._engine.config` dynamically on `update_pio_config()`, `exact_queue` `"stop"` exhaustion, checkpoint restoration, rewind replay, and genesis restart, `SimulationManager._sync_config_from_engine()` keeps `self._config` aligned with `self._engine.config` across `create_state()`, `resume_state()`, `revert_to_checkpoint()`, `rewind_to_time()`, `restart_state()`, `pause()`, `step()`, `get_pio_config()`, `update_pio_config()`, `trigger_pio_batch()`, and `_run_loop()`.
+  - **`update_pio_config()` Sentinel, Telemetry & Cache Semantics:**
+    Uses the module-level `_UNSET` sentinel for `auto_wave_batch_size` so callers can distinguish omitting the parameter (`_UNSET`, preserve current setting) from passing `auto_wave_batch_size=None` (clear explicit wave batch size back to heuristic sizing). Supports partial updates via `updates` (`PIOGeneratorConfig` or `dict`) and/or keyword overrides (including `custom_options['auto_generate_pios']` synchronization), delegates to `self._engine.update_pio_config()`, syncs `_config`, records a `TelemetrySample` via `self.recorder.record_telemetry_sample()`, recalculates `hours_of_supply` (via `SCPEngine.update_pio_config`), and refreshes both `_cached_metrics` and `_cached_snapshot` so paused or running consumers immediately observe consistent metrics/snapshots.
+  - **`trigger_pio_batch()` Mode & Override Rules:**
+    Infers `is_exact = (mode == "exact") or (mode is None and exact_orders is not None)`. Rejects `mode == "statistical"` paired with `exact_orders` or `mode == "exact"` with empty/missing `exact_orders`. In exact mode, delegates to `PickingOrderGenerator.generate_exact_orders()`, leaving `PCG64` RNG state untouched while honoring optional `planned_start_lead_time_s` / `staging_slack_time_s` defaults; in statistical mode, applies transient overrides (`avg_items_needed`, `simultaneous_items_picked`, `avg_cases_per_item`, `strategy_name`, `sku_count_distribution`, `cases_per_item_distribution`, `planned_start_lead_time_s`, `staging_slack_time_s`) without mutating the persistent `auto_mode` config, then immediately recomputes `hours_of_supply`, records a `TelemetrySample`, and updates `_cached_metrics` and `_cached_snapshot`.
   - **Automatic Pause on Rewind / Restart:**
     If `revert_to_checkpoint()`, `rewind_to_time()`, or `restart_state()` is invoked while the simulation loop is `RUNNING`, `SimulationManager` automatically transitions the clock to `PAUSED` at the current tick boundary before restoring the target state, leaving the restored state in `PAUSED` (or `INITIALIZED` at `t = 0.0`) status ready for inspection or `resume()`.
   - **Zero-Copy Telemetry Reads:**
-    At the end of every committed batch window, `SCPEngine` caches the latest `WarehouseMetricsSnapshot` in memory. Calls to `get_metrics()` for the active running state return this immutable Pydantic snapshot immediately in $O(1)$ time without blocking the SQLite writer thread.
+    At the end of every committed batch window (as well as after `update_pio_config()` and `trigger_pio_batch()`), `SimulationManager` / `SCPEngine` caches the latest `WarehouseMetricsSnapshot` in memory. Calls to `get_metrics()` for the active running state return this immutable Pydantic snapshot immediately in $O(1)$ time without blocking the SQLite writer thread.
 
 ## 4. Edge Cases & Error Handling
 - **Boundary Conditions:**

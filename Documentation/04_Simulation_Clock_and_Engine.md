@@ -1,9 +1,9 @@
-# Continuous-Time Simulation Clock, SCP Engine & Scheduler (`simulation/*.py`)
+# Continuous-Time Simulation Clock, SCP Engine & Scheduler (`warehouse_sim/src/simulation/*.py`)
 
 ## 1. Overview & Objective
-- **Summary:** Specifies the core simulation execution triad: `SimulationClock` (`src/simulation/clock.py`) for continuous virtual time scaling (`1x` to `10,000x` real-time), `SCPScheduler` (`src/simulation/scheduler.py`) for demand-driven replenishment (`RPO`), robot-preferred station assignment, finite Picking Reserve capacity gating, and **Hours of Supply** calculation, and `SCPEngine` (`src/simulation/engine.py`) for executing deterministic end-to-end logistics flows (`High Bay Reserve -> Repacking Station -> Picking Reserve -> Picking Station -> Shipping Buffer`), **time-travel state rewind (`rewind_to_time`, `revert_to_checkpoint`)**, and **genesis restart (`restart_from_genesis`)**.
+- **Summary:** Specifies the core simulation execution triad: `SimulationClock` (`warehouse_sim/src/simulation/clock.py`) for continuous virtual time scaling (`0.1x` / `1x` to `10,000x` real-time), `SCPScheduler` (`warehouse_sim/src/simulation/scheduler.py`) for demand-driven replenishment (`RPO`), robot-preferred station assignment, finite Picking Reserve capacity gating, and **Hours of Supply** calculation, and `SCPEngine` (`warehouse_sim/src/simulation/engine.py`) for executing deterministic end-to-end logistics flows (`High Bay Reserve -> Repacking Station -> Picking Reserve -> Picking Station -> Shipping Buffer`), **live PIO configuration updates & single-wave rescheduling (`update_pio_config`)**, **time-travel state rewind (`rewind_to_time`, `revert_to_checkpoint`)**, and **genesis restart (`restart_from_genesis`)**.
 - **Scope:**
-  - **Included:** Speed-invariant hybrid wall-clock/event-driven time loop (`1x`–`10,000x`), batched SQLite commit scheduling, `RPO`/`PIO`/`TPO` state machine transitions, robot vs. worker repacking station selection with deterministic tie-breakers, partial pallet return logic, sequential single-case tray picking, continuous Picking Reserve Hours of Supply tracking, checkpoint-assisted state rewind, and restart to `sim_time = 0.0`.
+  - **Included:** Speed-invariant hybrid wall-clock/event-driven time loop (`1x`–`10,000x`), batched SQLite commit scheduling, `RPO`/`PIO`/`TPO` state machine transitions, robot vs. worker repacking station selection with deterministic tie-breakers, partial pallet return logic, sequential single-case tray picking, continuous Picking Reserve Hours of Supply tracking, live `PIOGeneratorConfig` mutation & `PIO_WAVE_ARRIVAL` reconciliation, `exact_queue` wave exhaustion stop/fallback semantics, checkpoint-assisted state rewind (`_rebuild_in_memory_state()`), and restart to `sim_time = 0.0`.
   - **Out of Scope:** Service-level API wrappers and CLI arguments (covered in [05_Service_Layer_and_CLI.md](./05_Service_Layer_and_CLI.md)).
 - **Related Docs:**
   - [README.md](./README.md)
@@ -14,9 +14,9 @@
 
 ## 2. Architectural Impact & Integration
 - **Affected Components:**
-  - `src/simulation/clock.py`: Implements `SimulationClock` with thread-safe dynamic speed scaling (`1x`, `10x`, `100x`, `1000x`, `10000x`), pause/resume barriers, and discrete event priority queue integration.
-  - `src/simulation/scheduler.py`: Implements `SCPScheduler` responsible for `PIO` readiness verification, deficit calculation, layer-quantized `RPO` generation, `ROBOT`-preferred station binding, `TPO` priority assignment, and `Hours of Supply` computation.
-  - `src/simulation/engine.py`: Implements `SCPEngine`, orchestrating the event heap, station completions, transport arrivals, and transactional DB flushing.
+  - `warehouse_sim/src/simulation/clock.py`: Implements `SimulationClock` with thread-safe dynamic speed scaling (`0.1x`–`10,000x`), pause/resume barriers, and discrete event priority queue integration.
+  - `warehouse_sim/src/simulation/scheduler.py`: Implements `SCPScheduler` responsible for `PIO` readiness verification, deficit calculation, layer-quantized `RPO` generation, `ROBOT`-preferred station binding, `TPO` priority assignment, and `Hours of Supply` computation.
+  - `warehouse_sim/src/simulation/engine.py`: Implements `SCPEngine`, orchestrating the event heap, wave arrival generation (`_handle_pio_wave_arrival`), live config reconfiguration (`update_pio_config`), state rebuilding (`_rebuild_in_memory_state`), station completions, transport arrivals, and transactional DB flushing.
 - **System Flow:**
   1. **Clock Progression (`SimulationClock`):**
      - **Low-to-Moderate Speeds (`<= 100x`):** The loop sleeps in wall-clock increments of $\Delta t_{\text{wall}} \approx 10\text{ ms}$–$25\text{ ms}$ and advances virtual time by $\Delta t_{\text{sim}} = \Delta t_{\text{wall}} \times \text{speed\_multiplier}$, processing all discrete events scheduled at $t_{\text{event}} \le t_{\text{sim}}$.
@@ -34,9 +34,12 @@
      - Once all cases for a `PIO` are physically present in `PICKING_RESERVE` (`cases_allocated_in_reserve == cases_required` for all lines) and `sim_time >= pio.planned_start_time`, `SCPScheduler` assigns the `PIO` to an idle `PICKING` station (`ROBOT`).
      - Single-case `TRAY` LUs are transported in `sequence_index` order via `TPO` from `PICKING_RESERVE` to the Picking Station, decrementing `StorageArea.current_units_count` in the Picking Reserve (immediately freeing capacity for new `RPO` trays).
      - The robot stacks each case onto the target inhomogeneous outbound `PALLET` LU (`time_per_case_s` per case). Once `total_cases_picked == total_cases_required`, a final `TPO` moves the outbound pallet to `SHIPPING_BUFFER` and marks the `PIO` `COMPLETED`.
-  5. **Deterministic Rewind & Genesis Restart (`SCPEngine`):**
-     - **Rewind to Prior Timestamp (`rewind_to_time(target_sim_time)`):** Queries `StateRepository.find_nearest_checkpoint_before(state_id, target_sim_time)` to locate the closest `SimulationCheckpoint` at $t_{\text{ckpt}} \le t_{\text{target}}$ (at worst the `GENESIS` checkpoint at $t = 0.0$). It restores that checkpoint snapshot into the active state (including its serialized `PCG64` PRNG state, sequence counters, and pending `SimulationEventRecord` heap) and, if $t_{\text{ckpt}} < t_{\text{target}}$, executes an unthrottled deterministic event replay up to $t_{\text{target}}$.
-     - **Restart from Start (`restart_from_genesis()`):** Restores the permanent `GENESIS` checkpoint (`sim_time = 0.0`), resetting all inventory, stations, PRNG state, and counters to their exact initial post-seed state at $t = 0.0$.
+  5. **Live PIO Configuration Updates & Wave Dispatch (`update_pio_config`, `_handle_pio_wave_arrival`):**
+     - `SCPEngine._handle_pio_wave_arrival()` restores `self.generator` PRNG state from `state.rng_state_json`, dispatches `self.generator.generate_wave(uow, self.state_id, self.config) -> (_, should_continue)`, and resynchronizes `self.rng` / `self.generator`. If `should_continue` is `False` (exhausted `"exact_queue"` with `queue_exhausted_behavior == "stop"`), it disables `self.auto_generate_pios = False`, persists `auto_generate_pios=False` into `state.pio_config_json` (syncing `custom_options['auto_generate_pios']` if present), and strips all pending `PIO_WAVE_ARRIVAL` events from `self.events`. Otherwise it schedules the next `PIO_WAVE_ARRIVAL` at `round(event.sim_time + order_arrival_interval_s, 6)`.
+     - `SCPEngine.update_pio_config(...)` validates the updated `PIOGeneratorConfig` + cross-field rules, persists `state.pio_config_json` (and resets `state.exact_wave_cursor = 0` when requested or when `exact_wave_queue` changes), reconciles `self.events` so at most **one** `PIO_WAVE_ARRIVAL` event exists on the heap/DB (`_sync_heap_to_db`), recalculates `state.hours_of_supply`, and commits atomically.
+  6. **Deterministic Rewind & Genesis Restart (`SCPEngine`):**
+     - **Rewind to Prior Timestamp (`rewind_to_time(target_sim_time)`):** Queries `StateRepository.find_nearest_checkpoint_before(state_id, target_sim_time)` to locate the closest `SimulationCheckpoint` at $t_{\text{ckpt}} \le t_{\text{target}}$ (at worst the `GENESIS` checkpoint at $t = 0.0$). It restores that checkpoint snapshot into the active state (including its serialized `PCG64` PRNG state, live `pio_config_json`, `exact_wave_cursor`, sequence counters, and pending `SimulationEventRecord` heap), calls `_rebuild_in_memory_state()` to reconstruct `self.config.pio_generator`, `self.auto_generate_pios`, and `self.generator`, and if $t_{\text{ckpt}} < t_{\text{target}}$, executes an unthrottled deterministic event replay up to $t_{\text{target}}$.
+     - **Restart from Start (`restart_from_genesis()`):** Restores the permanent `GENESIS` checkpoint (`sim_time = 0.0`) and runs `_rebuild_in_memory_state()`, resetting all inventory, stations, PRNG state, initial `pio_config_json`, `exact_wave_cursor = 0`, and counters to their exact initial post-seed state at $t = 0.0$.
 
 ```mermaid
 stateDiagram-v2
@@ -100,12 +103,28 @@ stateDiagram-v2
             self, uow: UnitOfWork, sim_time: float, rolling_window_s: float = 3600.0
         ) -> float: ...
     ```
-  - **`SCPEngine` (`src/simulation/engine.py`):**
+  - **`SCPEngine` (`warehouse_sim/src/simulation/engine.py`):**
     ```python
     class SCPEngine:
-        def __init__(self, state_id: UUID, config: WarehouseConfig, db: DatabaseManager) -> None: ...
+        def __init__(
+            self,
+            state_id: UUID,
+            config: WarehouseConfig,
+            db: DatabaseManager,
+            auto_generate_pios: Optional[bool] = None,
+        ) -> None: ...
         def run_slice(self, target_sim_time: float) -> EngineBatchSummary: ...
         def handle_event(self, event: SimEvent, uow: UnitOfWork) -> None: ...
+        def update_pio_config(
+            self,
+            new_pio_config: PIOGeneratorConfig,
+            reset_queue_cursor: Optional[bool] = None,
+            reschedule_pending_wave: bool = True,
+        ) -> SimulationState:
+            """Validates, persists, and applies a live PIOGeneratorConfig update while maintaining a single PIO_WAVE_ARRIVAL event."""
+        def _rebuild_in_memory_state(self, state: SimulationState, uow: UnitOfWork) -> None:
+            """Reconstructs clock, PCG64 RNG, self.config.pio_generator (from state.pio_config_json),
+            self.auto_generate_pios, self.generator, and the SimEvent min-heap from DB state."""
         def create_checkpoint(
             self, checkpoint_name: str, checkpoint_type: CheckpointType = CheckpointType.MANUAL
         ) -> SimulationCheckpoint: ...
@@ -154,6 +173,13 @@ stateDiagram-v2
        $$R_{\text{pending}} = \frac{\sum_{p \in \text{ActivePIOs}} (p.\text{total\_cases\_required} - p.\text{total\_cases\_picked})}{H}$$
     2. **Configured / Empirical Rolling Demand Rate:** Expected hourly case consumption from `PIOGeneratorConfig` ($\frac{3600}{\text{order\_arrival\_interval\_s}} \times \text{avg\_items\_needed\_per\_order} \times \text{avg\_cases\_per\_item}$) or rolling 1-hour picked cases.
     If $U_{\text{current}} == 0$, $\text{HoS} = 0.0$.
+  - **Live Single-`PIO_WAVE_ARRIVAL` Reconciliation & Rewind Rebuild:**
+    - **Single-Wave Event Invariant (`update_pio_config`):** `SCPEngine.update_pio_config()` validates `new_pio_config` (honoring `effective_auto_generate_pios()`), checks `PIOStrategyRegistry.get(...)`, and runs `WarehouseConfig.validate_cross_field_rules()`. Inside `unit_of_work()`, it resets `state.exact_wave_cursor = 0` if `reset_queue_cursor is True` or if `reset_queue_cursor is None` and `validated_pio.exact_wave_queue != old_pio.exact_wave_queue`. It clears `_explicit_auto_generate_override`, updates `self.config`, `self.auto_generate_pios`, `self.generator`, and `state.pio_config_json` (`sort_keys=True`), and strips all existing `PIO_WAVE_ARRIVAL` events from `self.events`:
+      - If `self.auto_generate_pios` is `False`: zero `PIO_WAVE_ARRIVAL` events remain in `self.events` or `SimulationEventRecord` (`_sync_heap_to_db`). Repeated ON/OFF toggles or interval changes never spawn duplicate wave events.
+      - If `self.auto_generate_pios` is `True` and `pending_waves` was non-empty: keeps the earliest wave `chosen = min(pending_waves, key=(sim_time, priority, sequence_id))`. When `reschedule_pending_wave=True`, `abs(new_interval - old_interval) > 1e-9`, and `chosen.sim_time > now`, reschedules `chosen` to `round(now + validated_pio.order_arrival_interval_s, 6)` (keeping `sequence_id` and priority). Due `t == 0.0` initial waves (`chosen.sim_time == now == 0.0`) remain unshifted so the first wave fires immediately on start/step.
+      - If `self.auto_generate_pios` is `True` and `pending_waves` was empty: allocates a monotonic `sequence_id` via `uow.states.next_event_sequence_id(state)` and schedules one `PIO_WAVE_ARRIVAL` at `round(now + validated_pio.order_arrival_interval_s, 6)`.
+    - **Queue Exhaustion (`_handle_pio_wave_arrival`):** When `generate_wave()` returns `should_continue=False` (`auto_mode == "exact_queue"` with `queue_exhausted_behavior == "stop"`), `SCPEngine` persists `auto_generate_pios=False` into `state.pio_config_json` (and `custom_options['auto_generate_pios']` if present), sets `self.auto_generate_pios = False`, and removes all `PIO_WAVE_ARRIVAL` events from the heap; when `queue_exhausted_behavior == "fallback_statistical"`, waves continue uninterrupted under statistical generation.
+    - **Rebuild on Resume / Revert / Rewind / Genesis (`_rebuild_in_memory_state`):** Whenever `SCPEngine` initializes, reverts to a checkpoint, rewinds to a timestamp, or restarts from genesis, `_rebuild_in_memory_state(state, uow)` parses `state.pio_config_json` via `PIOGeneratorConfig.model_validate_json()`, reconstructs `self.config.pio_generator`, `self.auto_generate_pios`, `self.generator`, `self.rng`, and `self.events`, ensuring any mid-run config mutations or cursor states before/after the checkpoint are faithfully restored.
   - **RPO & PIO Schedule Field Calculation:**
     - When `SCPScheduler` creates an `RPO` to feed a `PIO` whose `planned_start_time` is $T_{\text{pio\_start}}$:
       - `rpo.latest_finish_time` $= T_{\text{pio\_start}} - \text{transport.repacking\_to\_picking\_reserve\_s}$ (staging deadline so all trays arrive in the Picking Reserve by `pio.planned_start_time`).
@@ -180,4 +206,5 @@ stateDiagram-v2
   - Throughout a 24-hour simulated stress test, `PICKING_RESERVE` `current_units_count` never exceeds `picking_reserve_max_trays`, and no station ever has more than `1` `IN_PROGRESS` order simultaneously.
   - **Cross-Speed Determinism Verification:** Running the simulation from $t = 0.0$ to $t = 3600.0$ in 1-second steps (`1x`) vs. a single 3,600-second slice (`10,000x`) produces identical `state_digest` hashes at $t = 3600.0$.
   - **Arbitrary Timestamp Rewind & Genesis Restart Verification:** Advancing a state to $t = 2500.0$ (with automatic checkpoints every $300.0\text{s}$), calling `rewind_to_time(1425.5)` restores the $t = 1200.0$ checkpoint and replays to $t = 1425.5$, producing the exact same `state_digest` observed when the simulation originally passed $t = 1425.5$. Calling `restart_from_genesis()` restores $t = 0.0$ with the exact `GENESIS` `state_digest`.
+  - **Live PIO Update & Single-Wave Parity Verification:** Calling `update_pio_config()` repeatedly (toggling `auto_generate_pios`, modifying `order_arrival_interval_s`, switching between `"statistical"`, `"exact_repeat"`, and `"exact_queue"`) leaves at most one `PIO_WAVE_ARRIVAL` in `self.events` and `SimulationEventRecord`, respects `t == 0.0` immediate initial waves, persists `auto_generate_pios=False` on `exact_queue` `"stop"` exhaustion, and preserves bit-for-bit `state_digest` parity across `revert_to_checkpoint()`, `rewind_to_time()`, and `restart_from_genesis()`.
 

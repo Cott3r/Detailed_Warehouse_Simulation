@@ -13,18 +13,18 @@
 
 ## 2. Architectural Impact & Integration
 - **Affected Components:**
-  - `src/models.py`: Defines all domain enumerations, SQLModel database tables, and read/write Pydantic response schemas.
-  - `src/database.py`: Manages the SQLAlchemy `Engine`, session factory, SQLite pragmas, and `UnitOfWork` context manager.
-  - `src/simulation/engine.py` & `src/simulation/scheduler.py`: Mutate and query domain entities within scoped `UnitOfWork` blocks.
-  - `src/services/sim_service.py`: Serializes domain entities into detached Pydantic models for external callers (CLI / FastAPI).
+  - `warehouse_sim/src/models.py`: Defines all domain enumerations, SQLModel database tables, and read/write Pydantic response schemas.
+  - `warehouse_sim/src/database.py`: Manages the SQLAlchemy `Engine`, session factory, SQLite pragmas, idempotent legacy schema migrations (`ALTER TABLE`), and `UnitOfWork` context manager.
+  - `warehouse_sim/src/simulation/engine.py` & `warehouse_sim/src/simulation/scheduler.py`: Mutate and query domain entities within scoped `UnitOfWork` blocks.
+  - `warehouse_sim/src/services/sim_service.py`: Serializes domain entities into detached Pydantic models for external callers (CLI / FastAPI).
 - **System Flow:**
-  1. **Engine Creation:** On startup, `init_db(db_url)` initializes a SQLite engine (`sqlite:///scp_warehouse.db` by default) with `connect_args={"check_same_thread": False}` and executes `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;`.
+  1. **Engine Creation & Legacy Schema Migration:** On startup, `DatabaseManager(db_url)` initializes a SQLite engine (`sqlite:///warehouse_sim/data/warehouse_sim.db` by default) with `connect_args={"check_same_thread": False}` and executes `PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;`. Calling `create_db_and_tables()` runs `SQLModel.metadata.create_all(self.engine)` and then runs idempotent SQLite column migrations (inspecting `PRAGMA table_info(...)` to add `lane_index` on `transportorder`/`movementlog` if missing, and adding `pio_config_json TEXT NOT NULL DEFAULT '{}'` and `exact_wave_cursor INTEGER NOT NULL DEFAULT 0` on `simulationstate` if absent on pre-`v5.0` DB files).
   2. **Profile & State Scoping:** Every configuration YAML maps to a `SimulationProfile` (keyed by `profile_name` and `config_hash`). Each simulation run or saved snapshot under a profile creates a `SimulationState` row with a unique `state_id`.
   3. **In-Memory Caching + Batched Flush:** During high-speed simulation ticks (`>100x`), the engine manipulates tracked SQLModel instances in an active session and flushes/commits once per batch boundary via `UnitOfWork.commit()`, avoiding per-event disk I/O bottlenecks.
   4. **Deterministic Checkpointing, Rewind & Genesis Reset:**
-     - On initial `create_state()`, an immutable `GENESIS` checkpoint (`sim_time = 0.0`) is automatically recorded in `SimulationCheckpoint` pointing to an isolated snapshot `SimulationState`.
-     - Periodic (`AUTO`) and user-triggered (`MANUAL`) checkpoints clone the active `state_id` (including its serialized `PCG64` PRNG state `rng_state_json`, monotonic sequence counters `next_entity_seq` and `next_event_seq`, and pending discrete events in `SimulationEventRecord`).
-     - Rewinding to a prior state or restarting from `t = 0.0` atomically replaces the active state's child rows with a deterministic clone of the target checkpoint snapshot (and replays events forward if rewinding to an intermediate timestamp between checkpoints).
+     - On initial `create_state()`, an immutable `GENESIS` checkpoint (`sim_time = 0.0`) is automatically recorded in `SimulationCheckpoint` pointing to an isolated snapshot `SimulationState` containing the initial YAML-derived `pio_config_json` and `exact_wave_cursor = 0`.
+     - Periodic (`AUTO`) and user-triggered (`MANUAL`) checkpoints clone the active `state_id` via `clone_state_as_checkpoint()` (including its serialized `PCG64` PRNG state `rng_state_json`, live `pio_config_json`, `exact_wave_cursor`, monotonic sequence counters `next_entity_seq` and `next_event_seq`, and pending discrete events in `SimulationEventRecord`).
+     - Rewinding to a prior state or restarting from `t = 0.0` atomically replaces the active state's child rows and state scalars (`pio_config_json`, `exact_wave_cursor`, `rng_state_json`, counters, `state_digest`) with a deterministic clone of the target checkpoint snapshot (and replays events forward if rewinding to an intermediate timestamp between checkpoints).
 
 ```mermaid
 erDiagram
@@ -64,7 +64,7 @@ erDiagram
     | Entity Class | Primary Key | Foreign Keys / Indexes | Fields & Constraints |
     | :--- | :--- | :--- | :--- |
     | `SimulationProfile` | `id: UUID` | `profile_name: str` (unique index) | `config_yaml: str`, `config_hash: str`, `created_at: datetime`, `updated_at: datetime` |
-    | `SimulationState` | `id: UUID` | `profile_id: UUID` (`SimulationProfile.id`), `genesis_checkpoint_id: Optional[UUID]` | `state_name: str`, `is_checkpoint_snapshot: bool` (default `False`), `sim_time: float` (seconds, `>=0.0`), `speed_multiplier: float` (`1.0`–`10000.0`), `status: SimulationRunStatus`, `hours_of_supply: float`, `master_seed: int`, `rng_state_json: str` (serialized `np.random.PCG64` state), `next_entity_seq: int` (`>= 1`), `next_event_seq: int` (`>= 1`), `state_digest: str` (SHA-256 of canonical state), `created_at: datetime`, `updated_at: datetime` |
+    | `SimulationState` | `id: UUID` | `profile_id: UUID` (`SimulationProfile.id`), `genesis_checkpoint_id: Optional[UUID]` | `state_name: str`, `is_checkpoint_snapshot: bool` (default `False`), `sim_time: float` (seconds, `>=0.0`), `speed_multiplier: float` (`0.1`–`10000.0`, default `1.0`), `status: SimulationRunStatus`, `hours_of_supply: float` (`>=0.0`), `master_seed: int` (default `42`), `rng_state_json: str` (serialized `np.random.PCG64` state, default `"{}"`), `pio_config_json: str` (live JSON-serialized `PIOGeneratorConfig`, default `"{}"`), `exact_wave_cursor: int` (0-based index into `exact_wave_queue`, default `0`, `>= 0`), `next_entity_seq: int` (`>= 1`), `next_event_seq: int` (`>= 1`), `state_digest: str` (SHA-256 of canonical state), `created_at: datetime`, `updated_at: datetime` |
     | `SimulationCheckpoint` | `id: UUID` | `active_state_id: UUID` (`SimulationState.id`), `snapshot_state_id: UUID` (`SimulationState.id`) | `checkpoint_name: str`, `checkpoint_type: CheckpointType` (`GENESIS`, `AUTO`, `MANUAL`), `sim_time: float` (`>= 0.0`), `event_seq_at_snapshot: int`, `state_digest: str`, `created_at: datetime` |
     | `SimulationEventRecord` | `id: UUID` | `state_id: UUID` (`SimulationState.id`), composite index `(state_id, sim_time, priority, sequence_id)` | `sequence_id: int`, `sim_time: float`, `priority: int`, `event_type: str`, `entity_id: Optional[UUID]`, `payload_json: str` |
     | `Item` | `id: UUID` | `state_id: UUID`, `item_number: str` (composite unique `(state_id, item_number)`) | `name: str`, `description: Optional[str]`, `weight_kg_per_case: float`, `abc_class: str` (`"A"`, `"B"`, `"C"`), `default_pkv_id: Optional[UUID]` |
@@ -81,11 +81,15 @@ erDiagram
     | `TransportOrder` (`TPO`) | `id: UUID` | `state_id: UUID`, `tpo_number: str`, `lu_id: UUID` (`LoadingUnit.id`), `related_rpo_id: Optional[UUID]`, `related_pio_id: Optional[UUID]` | `source_zone: str`, `target_zone: str`, `priority: int` (`1` highest to `100` lowest), `transit_duration_s: float`, `status: OrderStatus`, `release_time: float`, `start_time: Optional[float]`, `arrival_time: Optional[float]` |
 
 - **Interfaces & Contracts:**
-  - **`DatabaseManager` & `UnitOfWork` (`src/database.py`):**
+  - **`DatabaseManager` & `UnitOfWork` (`warehouse_sim/src/database.py`):**
     ```python
     class DatabaseManager:
-        def __init__(self, db_url: str = "sqlite:///./scp_warehouse.db") -> None: ...
-        def create_db_and_tables(self) -> None: ...
+        def __init__(
+            self, db_url: str = "sqlite:///warehouse_sim/data/warehouse_sim.db", echo: bool = False
+        ) -> None: ...
+        def create_db_and_tables(self) -> None:
+            """Creates SQLModel tables and runs idempotent SQLite ALTER TABLE migrations
+            (e.g., PRAGMA table_info(simulationstate) adding pio_config_json and exact_wave_cursor)."""
         def get_session(self) -> Session: ...
         def unit_of_work(self) -> ContextManager[UnitOfWork]: ...
 
@@ -96,30 +100,32 @@ erDiagram
         inventory: InventoryRepository
         orders: OrderRepository
         stations: StationRepository
+        telemetry: TelemetryRepository
         def commit(self) -> None: ...
         def rollback(self) -> None: ...
     ```
-  - **`StateRepository` Checkpoint, Rewind & Reset Contracts (`src/database.py`):**
+  - **`StateRepository` Checkpoint, Rewind & Reset Contracts (`warehouse_sim/src/database.py`):**
     ```python
     class StateRepository:
         def generate_deterministic_id(self, state: SimulationState, entity_prefix: str) -> tuple[UUID, int]:
             """Increments state.next_entity_seq and returns uuid5(state.id, f'{entity_prefix}:{seq}')."""
 
-        def clone_state(
-            self, source_state_id: UUID, new_state_name: str, is_checkpoint_snapshot: bool = False
+        def clone_state_as_checkpoint(
+            self, source_state_id: UUID, new_state_name: str, is_checkpoint_snapshot: bool = True
         ) -> SimulationState:
-            """Deep-copies all entities, PRNG state, sequence counters, and pending SimulationEventRecords."""
+            """Deep-copies all entities, PRNG state, pio_config_json, exact_wave_cursor, sequence counters, and pending SimulationEventRecords."""
 
         def create_checkpoint(
             self, active_state_id: UUID, checkpoint_name: str, checkpoint_type: CheckpointType
         ) -> SimulationCheckpoint:
-            """Clones active_state_id into an immutable snapshot state and records a SimulationCheckpoint."""
+            """Computes state digest, clones active_state_id via clone_state_as_checkpoint(), and records a SimulationCheckpoint."""
 
         def restore_checkpoint_into_active(
             self, active_state_id: UUID, checkpoint_id: UUID, prune_future_checkpoints: bool = True
         ) -> SimulationState:
-            """Atomically replaces all child rows, PRNG state, counters, and event queue of active_state_id
-            with the exact state stored in checkpoint_id.snapshot_state_id (preserving original UUIDs)."""
+            """Atomically replaces all child rows, PRNG state, pio_config_json, exact_wave_cursor, counters,
+            and event queue of active_state_id with the exact state stored in checkpoint_id.snapshot_state_id
+            (preserving original active entity UUIDs via _CHECKPOINT_ID_MAP)."""
 
         def find_nearest_checkpoint_before(
             self, active_state_id: UUID, target_sim_time: float
@@ -127,10 +133,11 @@ erDiagram
             """Returns the checkpoint with the largest sim_time <= target_sim_time (guaranteed >= GENESIS at 0.0)."""
 
         def reset_to_genesis(self, active_state_id: UUID) -> SimulationState:
-            """Restores the active state back to its GENESIS checkpoint (sim_time = 0.0) and prunes post-0.0 checkpoints."""
+            """Restores the active state back to its GENESIS checkpoint (sim_time = 0.0, initial pio_config_json, exact_wave_cursor = 0) and prunes post-0.0 checkpoints."""
 
         def compute_state_digest(self, state_id: UUID) -> str:
-            """Computes a canonical SHA-256 digest over sim_time, rng_state_json, LUs, Stations, RPOs, PIOs, and TPOs."""
+            """Computes a canonical SHA-256 digest over sim_time, rng_state_json, parsed pio_config_json ('pio_config'),
+            exact_wave_cursor, next_entity_seq, next_event_seq, all inventory/order/station/storage records, and simulation_events."""
     ```
 
 - **Core Logic & Rules:**
@@ -138,10 +145,14 @@ erDiagram
     - Non-deterministic `uuid.uuid4()` is forbidden for simulation domain entities (`Item`, `PKV`, `LU`, `RPO`, `PIO`, `TPO`, etc.).
     - Every created entity obtains its `id` and human-readable barcode (`LU-000001`, `RPO-000001`, `PIO-000001`, `TPO-000001`) deterministically from `state.next_entity_seq` via `uuid.uuid5(namespace=state.id, name=f"{entity_prefix}:{seq}")`.
     - When `create_checkpoint()` creates an internal snapshot copy (`snapshot_state_id`), it maps each entity's primary key via `uuid.uuid5(namespace=snapshot_state_id, name=f"{entity_prefix}:{seq}")` and reverses the mapping back to `namespace=active_state_id` on `restore_checkpoint_into_active()`, guaranteeing that restoring a checkpoint preserves the exact original entity UUIDs of `active_state_id`.
-  - **PRNG State Persistence Rule:**
+  - **PRNG, Live PIO Config & Cursor Persistence Rule:**
     - Each `SimulationState` initializes a dedicated `np.random.Generator(np.random.PCG64(master_seed))`.
     - During initial state creation (`sim_time = 0.0`), even initial pallet `is_robot_compatible` flags are sampled from this seeded `PCG64` generator before recording the `GENESIS` checkpoint.
     - At every `UnitOfWork.commit()` and checkpoint boundary, `json.dumps(rng.bit_generator.state)` is persisted into `SimulationState.rng_state_json`. Restoring any checkpoint restores `rng.bit_generator.state = json.loads(state.rng_state_json)`.
+    - `SimulationState.pio_config_json` stores the canonical JSON representation of the live `PIOGeneratorConfig`, and `SimulationState.exact_wave_cursor` tracks the 0-based consumption index into `exact_wave_queue`. Both fields are copied by `clone_state_as_checkpoint()` and restored by `restore_checkpoint_into_active()` / `reset_to_genesis()`.
+  - **Canonical State Digest (`StateRepository.compute_state_digest()`) & Legacy Migration:**
+    - `compute_state_digest()` parses `state.pio_config_json` into the `"pio_config"` key (falling back to the raw string if non-JSON) and includes `"exact_wave_cursor": state.exact_wave_cursor` alongside `sim_time`, `rng_state_json`, sequence counters, all domain entities, and pending `SimulationEventRecord`s, serialized with `json.dumps(canonical_obj, sort_keys=True, separators=(",", ":"))` and hashed via SHA-256. Any live `PIOGeneratorConfig` mutation or `exact_wave_cursor` advance therefore alters `state_digest`, and checkpoint revert / rewind / genesis restart must reproduce the exact recorded digest.
+    - `DatabaseManager.create_db_and_tables()` performs an idempotent legacy SQLite schema migration on startup: when inspecting an existing `simulationstate` table via `PRAGMA table_info(simulationstate)`, it executes `ALTER TABLE simulationstate ADD COLUMN pio_config_json TEXT NOT NULL DEFAULT '{}'` and `ALTER TABLE simulationstate ADD COLUMN exact_wave_cursor INTEGER NOT NULL DEFAULT 0` if those columns are absent (and similarly adds `lane_index` to `transportorder` and `movementlog` if absent).
   - **Cubature Validation Rule:** For every `LoadingUnit`, `current_load_volume_m3 = sum(line.case_quantity * pkv.case_volume_m3)` and `current_total_volume_m3 = loading_aid.own_volume_m3 + current_load_volume_m3`. Both must satisfy `current_load_volume_m3 <= cubature.max_load_volume_m3` and `current_total_volume_m3 <= cubature.max_total_volume_m3`.
   - **Homogeneity Rule:** `LoadingUnit.is_homogeneous` is dynamically evaluated as `len(set(line.item_id for line in lu.items)) <= 1`.
   - **Picking Reserve Tray Rule:** Any `LoadingUnit` placed into `StorageAreaType.PICKING_RESERVE` must satisfy:
@@ -162,6 +173,7 @@ erDiagram
 - **Testable Conditions:**
   - Creating a `PackagingVersion` with `layers_per_pallet=4` and `cases_per_layer=6` automatically sets and validates `cases_per_pallet == 24`.
   - Attempting to insert a `TRAY` `LoadingUnit` with `case_quantity=2` into `PICKING_RESERVE` fails domain validation with `InvalidPickingReserveTrayError`.
-  - Calling `StateRepository.clone_state()` produces a second `state_id` in SQLite; advancing the original state by `1,000` simulated seconds leaves the cloned state's `sim_time`, inventory counts, and order statuses completely unchanged.
-  - Restoring a prior checkpoint via `restore_checkpoint_into_active()` or resetting to start via `reset_to_genesis()` yields a `compute_state_digest()` value identical to the original digest recorded when that checkpoint was created, and subsequent simulation ticks produce the exact same entity UUIDs and event sequence.
+  - Calling `StateRepository.clone_state_as_checkpoint()` produces a second `state_id` in SQLite; advancing the original state by `1,000` simulated seconds leaves the cloned state's `sim_time`, inventory counts, `pio_config_json`, `exact_wave_cursor`, and order statuses completely unchanged.
+  - Opening a pre-`v5.0` SQLite database lacking `pio_config_json` and `exact_wave_cursor` columns via `DatabaseManager.create_db_and_tables()` idempotently executes `ALTER TABLE simulationstate` migrations without data loss.
+  - Restoring a prior checkpoint via `restore_checkpoint_into_active()` or resetting to start via `reset_to_genesis()` yields a `compute_state_digest()` value identical to the original digest recorded when that checkpoint was created (including `pio_config` and `exact_wave_cursor`), and subsequent simulation ticks produce the exact same entity UUIDs and event sequence.
 

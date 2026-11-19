@@ -1,9 +1,9 @@
-# Historical Replay Recorder & FastAPI Backend (`simulation/recorder.py` & `api/*.py`)
+# Historical Replay Recorder & FastAPI Backend (`warehouse_sim/src/simulation/recorder.py` & `warehouse_sim/backend/*.py`)
 
 ## 1. Overview & Objective
-- **Summary:** Specifies the interval-based historical movement recorder (`src/simulation/recorder.py`) and the FastAPI REST + WebSocket backend layer (`src/api/main.py`, `src/api/routes.py`, `src/api/websocket.py`, `src/api/schemas.py`). Together, they bridge the deterministic `SCPEngine` and `SimulationManager` with the React Digital Twin UI, supporting both **throttled 20–30 Hz live observation** (from `1x` to `10,000x` simulation speed) and **point-in-time historical replay / timeline scrubbing** at any arbitrary timestamp `T`.
+- **Summary:** Specifies the interval-based historical movement recorder (`warehouse_sim/src/simulation/recorder.py`) and the FastAPI REST + WebSocket backend layer (`warehouse_sim/backend/main.py`, `warehouse_sim/backend/routes.py`, `warehouse_sim/backend/runtime.py`, `warehouse_sim/backend/schemas.py`, `warehouse_sim/backend/websocket.py`). Together, they bridge the deterministic `SCPEngine` and `SimulationManager` with the React Digital Twin UI, supporting **throttled 20–30 Hz live observation** (from `1x` to `10,000x` simulation speed), **point-in-time historical replay / timeline scrubbing** at any arbitrary timestamp `T`, **live PIO configuration updates**, and **manual statistical or exact PIO batch generation**.
 - **Scope:**
-  - **Included:** Interval-based `MovementLog` and `TelemetrySample` recording and point-in-time state reconstruction (`MovementRecorder`), Pydantic v2 wire schemas (`WarehouseSnapshotPayload`, `ZoneState`, `StationCardState`, `InTransitLU`, `CorridorState`, `TimelineResponse`, `EntityInspectorDetail`), FastAPI REST endpoints (`/api/profiles`, `/api/profiles/load`, `/api/simulation/{profile_id}/control`, `/api/simulation/{profile_id}/orders/generate`, `/api/simulation/{profile_id}/state`, `/api/simulation/{profile_id}/timeline`), and the throttled `20–30 FPS` (`33–50ms`) WebSocket broadcaster and bidirectional command handler (`/ws/simulation/{profile_id}`).
+  - **Included:** Interval-based `MovementLog` and `TelemetrySample` recording and point-in-time state reconstruction (`MovementRecorder`), Pydantic v2 wire schemas (`WarehouseSnapshotPayload`, `ZoneState`, `StationCardState`, `InTransitLU`, `QueuedLU`, `CorridorTelemetry`, `TimelineResponse`, `ZoneDetailResponse`, `OrderTimelineResponse`, `EntityInspectorDetail`, `PIOConfigResponse`, `UpdatePIOConfigRequest`, `GenerateOrdersRequest`, `ExactOrderSpecSchema`), runtime coordination (`RunnerRegistry`, `ProfileRunner`), FastAPI REST endpoints (`/api/health`, `/api/profiles`, `/api/profiles/load`, `/api/simulation/{profile_id}/control`, `/api/simulation/{profile_id}/orders/config`, `/api/simulation/{profile_id}/orders/generate`, `/api/simulation/{profile_id}/orders/timeline`, `/api/simulation/{profile_id}/state`, `/api/simulation/{profile_id}/timeline`, `/api/simulation/{profile_id}/zones/{zone_id}`, `/api/simulation/{profile_id}/entities/{entity_id}`), and the throttled `~30 Hz` WebSocket broadcaster and bidirectional command handler (`/ws/simulation/{profile_id}`).
   - **Out of Scope:** React component rendering and client-side Zustand state management (covered in [07_React_Frontend_and_Visualization.md](./07_React_Frontend_and_Visualization.md)) and core discrete-event scheduling algorithms (covered in [04_Simulation_Clock_and_Engine.md](./04_Simulation_Clock_and_Engine.md)).
 - **Related Docs:**
   - [README.md](./README.md)
@@ -15,21 +15,23 @@
 
 ## 2. Architectural Impact & Integration
 - **Affected Components:**
-  - `src/models.py` & `src/database.py`: Adds `MovementLog`, `TelemetrySample`, and `LUStateType` (`IN_STORAGE`, `IN_TRANSIT`, `AT_STATION`) with composite time-interval indexing `(state_id, enter_sim_time, exit_sim_time)` for fast historical range queries.
-  - `src/simulation/recorder.py`: Implements `MovementRecorder` to log interval transitions during simulation batch windows and reconstruct complete `WarehouseSnapshotPayload` instances for any historical timestamp `T`.
-  - `src/services/sim_service.py`: Extends `SimulationManager` to invoke `MovementRecorder` hooks, support custom runtime overrides in `trigger_pio_batch()`, and publish latest snapshots to WebSocket subscribers.
-  - `src/api/schemas.py`: Defines all REST request/response models and WebSocket frame payloads shared with the TypeScript frontend (`frontend/src/types/warehouse.ts`).
-  - `src/api/routes.py`: Exposes the REST endpoints under `/api/...`.
-  - `src/api/websocket.py`: Manages per-profile WebSocket client connections, throttles outbound `WarehouseSnapshotPayload` broadcasts to `20–30 Hz` (`33.3ms–50.0ms` wall-clock interval), and dispatches inbound client control frames.
-  - `src/api/main.py`: Configures the FastAPI application, CORS middleware, lifespan initialization of `SimulationManager`, and router registration.
+  - `warehouse_sim/src/models.py` & `warehouse_sim/src/database.py`: Adds `MovementLog`, `TelemetrySample`, and `LUStateType` (`IN_STORAGE`, `IN_TRANSIT`, `AT_STATION`) with composite time-interval indexing `(state_id, enter_sim_time, exit_sim_time)` for fast historical range queries.
+  - `warehouse_sim/src/simulation/recorder.py`: Implements `MovementRecorder` to log interval transitions during simulation batch windows and reconstruct complete `WarehouseSnapshotPayload` instances for any historical timestamp `T`.
+  - `warehouse_sim/src/services/sim_service.py`: Extends `SimulationManager` to invoke `MovementRecorder` hooks, expose `get_pio_config()` / `update_pio_config()`, support statistical and exact overrides in `trigger_pio_batch()`, and expose zone/order timeline queries.
+  - `warehouse_sim/backend/schemas.py`: Defines all REST request/response models (including `v5.0` `ExactOrderLineSchema`, `ExactOrderSpecSchema`, `AvailableCatalogItemSchema`, `TargetCubatureSummarySchema`, `PIOConfigResponse`, `UpdatePIOConfigRequest`, extended `GenerateOrdersRequest`, `ZoneDetailResponse`, `OrderTimelineResponse`, and `WSClientCommand`) and re-exports recorder/service DTOs shared with the TypeScript frontend (`warehouse_sim/frontend/src/types/warehouse.ts`).
+  - `warehouse_sim/backend/runtime.py`: Implements `RunnerRegistry` (discovering YAML profiles in `config_dir` and managing per-profile `SimulationManager` instances) and `ProfileRunner` (coordinating `asyncio.Lock`-serialized control, `update_pio_config()`, `trigger_pio_batch()`, deep entity inspection, and `~30 Hz` WebSocket broadcasting with explicit `broadcast_snapshot(snapshot)` calls while paused/initialized).
+  - `warehouse_sim/backend/routes.py`: Exposes the REST endpoints under `/api/...` and maps domain/validation exceptions (`ProfileNotFoundError`, `StateNotFoundError`, `DomainError`, `ConfigValidationError`, `UnknownPIOStrategyError`, `IncompatibleCubatureError`, `CubatureOverflowError`, `ValueError`, etc.) to `404`/`409`/`422` HTTP status codes.
+  - `warehouse_sim/backend/websocket.py`: Manages per-profile WebSocket client connections (`ClientSession`) and dispatches inbound `WSClientCommand` frames (`start`, `pause`, `resume`, `step`, `set_speed`, `scrub`, `live`).
+  - `warehouse_sim/backend/main.py`: Configures the FastAPI application (`create_app()`), CORS middleware for localhost dev ports (`5173`, `3000`, and localhost regex), lifespan initialization/shutdown of `RunnerRegistry`, router registration, and `/api/health`.
 - **System Flow:**
   1. **Interval Recording During Simulation (`MovementRecorder`):**
      - Whenever a `LoadingUnit` (`PALLET` or `TRAY`) is seeded, enters/exits a storage zone, begins/completes a `TPO` corridor transit, or arrives at/departs from a station, `MovementRecorder` closes the LU's previous open `MovementLog` row (setting `exit_sim_time = current_sim_time`) and inserts a new `MovementLog` row with `enter_sim_time = current_sim_time` and `exit_sim_time = None` (or `arrival_time` for deterministic `IN_TRANSIT` intervals).
      - At every `SCHEDULER_TICK`, `MovementRecorder` appends a `TelemetrySample` row recording `sim_time`, `scp_reserve_trays`, `scp_reserve_utilization_pct`, `hours_of_supply`, and corridor flow rates (`lus_per_min`).
-  2. **Live WebSocket Streaming (`20–30 Hz` Wall-Clock Cap):**
+  2. **Live WebSocket Streaming (`~30 Hz` Wall-Clock Cap & Paused/Initialized Broadcasts):**
      - While a simulation is `RUNNING` (at `1x` or `10,000x`), `SCPEngine` updates an in-memory cached `WarehouseSnapshotPayload` at the end of each batch commit window.
-     - `WebSocketBroadcaster` runs an `asyncio` loop waking every `33.3ms` (`30 Hz`). If `last_broadcast_sim_time != latest_snapshot.sim_time` (or a status change occurred), it pushes the latest `WarehouseSnapshotPayload` to all connected clients for that `profile_id`.
-     - At ultra-high speeds (`1,000x–10,000x`), individual LUs may cross a corridor in less than one `33.3ms` frame; therefore, `WarehouseSnapshotPayload` includes both currently active `in_transit_lus` and aggregated `corridor_telemetry` (`flow_rate_lus_per_min`, `completed_transits_in_window`, `active_count`) so the UI renders continuous animated token streams alongside exact flow-rate telemetry.
+     - `ProfileRunner._broadcaster_loop()` runs an `asyncio` loop waking every `33.3ms` (`30 Hz`). While `RUNNING`, it pushes `WarehouseSnapshotPayload` to all `LIVE` sessions whenever `sim_time`, `run_status`, or `speed_multiplier` changes. While paused (`run_status != RUNNING`), the background loop skips duplicate unchanged frames so idle tabs are not flooded.
+     - Crucially, `ProfileRunner.update_pio_config()` and `ProfileRunner.trigger_pio_batch()` execute under `self.lock` (`asyncio.Lock`) and explicitly invoke `await self.broadcast_snapshot(snapshot)` right after refreshing the snapshot. Consequently, `LIVE` WebSocket clients immediately receive updated `WarehouseSnapshotPayload` data (including recalculated `scp_reserve_zone.hours_of_supply`, `health_level`, and order/station effects) even when `run_status` is `PAUSED` or `INITIALIZED`.
+     - At ultra-high speeds (`1,000x–10,000x`), individual LUs may cross a corridor in less than one `33.3ms` frame; therefore, `WarehouseSnapshotPayload` includes both currently active `in_transit_lus` and aggregated `corridor_telemetry` (`flow_rate_lus_per_min`, `active_transit_count`, `queued_count`) so the UI renders continuous animated token streams alongside exact flow-rate telemetry.
   3. **Historical Replay & Time-Scrubbing Reconstruction:**
      - When the user pauses live mode or switches to **REPLAY SCRUBBER** mode and drags the timeline slider to `sim_time = T` (via `GET /api/simulation/{profile_id}/state?sim_time=T` or WebSocket `{"action": "scrub", "sim_time": T}`), `MovementRecorder.reconstruct_snapshot_at(state_id, T)` queries `MovementLog` rows satisfying `enter_sim_time <= T AND (exit_sim_time IS NULL OR exit_sim_time >= T)`.
      - Stationary LUs (`state_type == IN_STORAGE` or `AT_STATION`) are grouped into their respective Zones (`Zone 1`, `Zone 3`, `Zone 5`) or Stations (`Zone 2`, `Zone 4`).
@@ -70,7 +72,7 @@ sequenceDiagram
 
 ## 3. Technical Design
 - **Data Models & Schemas:**
-  - **Persistence Models for Historical Replay (`src/models.py`):**
+  - **Persistence Models for Historical Replay (`warehouse_sim/src/models.py`):**
     - `LUStateType(str, Enum)`:
       - `IN_STORAGE = "IN_STORAGE"`
       - `IN_TRANSIT = "IN_TRANSIT"`
@@ -93,7 +95,7 @@ sequenceDiagram
     | `MovementLog` | `id: UUID` | `profile_id: UUID`, `state_id: UUID`, composite index `ix_movement_state_time (state_id, enter_sim_time, exit_sim_time)`, index `ix_movement_lu (state_id, lu_id)` | `lu_id: UUID`, `lu_barcode: str`, `loading_aid_type: LoadingAidType` (`PALLET` \| `TRAY`), `item_id: Optional[UUID]` (`None` if multi-SKU outbound pallet), `item_number: str` (`"MIXED"` for multi-SKU), `pkv_code: str`, `quantity_cases: int`, `quantity_layers: float`, `is_full_pallet: bool`, ` is_homogeneous: bool`, ` is_robot_compatible: bool`, `state_type: LUStateType` (`IN_STORAGE` \| `IN_TRANSIT` \| `AT_STATION`), `location_or_source: str`, `target_location: Optional[str]`, `corridor_id: Optional[CorridorId]`, `enter_sim_time: float`, `exit_sim_time: Optional[float]`, `order_id: Optional[UUID]`, `order_number: Optional[str]` (`RPO-*` / `PIO-*` / `TPO-*`) |
     | `TelemetrySample` | `id: UUID` | `profile_id: UUID`, `state_id: UUID`, composite unique index `(state_id, sim_time)` | `sim_time: float`, `high_bay_pallets: int`, `scp_reserve_trays: int`, `scp_reserve_max_trays: int`, `scp_reserve_utilization_pct: float`, `hours_of_supply: float`, `shipping_buffer_pallets: int`, `corridor_a_fwd_lus_per_min: float`, `corridor_a_ret_lus_per_min: float`, `corridor_b_lus_per_min: float`, `corridor_c_lus_per_min: float`, `corridor_d_lus_per_min: float` |
 
-  - **FastAPI Pydantic Schemas (`src/api/schemas.py`):**
+  - **FastAPI Pydantic Schemas (`warehouse_sim/backend/schemas.py` & `warehouse_sim/src/simulation/recorder.py`):**
     ```python
     class SKUBreakdownItem(BaseModel):
         item_id: UUID
@@ -141,6 +143,19 @@ sequenceDiagram
         start_sim_time: float
         end_sim_time: float
         progress: float = Field(..., ge=0.0, le=1.0)
+        lane_index: Optional[int] = Field(default=None)
+
+    class QueuedLU(BaseModel):
+        tpo_id: UUID
+        tpo_number: str
+        related_order_number: Optional[str] = None
+        loading_aid_type: Literal["PALLET", "TRAY"]
+        item_number: str
+        quantity_cases: int
+        source_zone: str
+        target_zone: str
+        priority: int
+        release_time: float
 
     class CorridorTelemetry(BaseModel):
         corridor_id: CorridorId
@@ -152,6 +167,9 @@ sequenceDiagram
         flow_rate_lus_per_min: float
         high_speed_aggregated_mode: bool
         in_transit_lus: list[InTransitLU]
+        lane_count: Optional[int] = Field(default=None, ge=1)
+        queued_count: int = Field(default=0, ge=0)
+        queued_lus: list[QueuedLU] = Field(default_factory=list)
 
     class StationCardState(BaseModel):
         station_id: UUID
@@ -239,30 +257,152 @@ sequenceDiagram
         markers: list[TimelineEventMarker]
     ```
 
+  - **v5.0 Modifiable & Exact PIO Wire Schemas (`warehouse_sim/backend/schemas.py`):**
+    ```python
+    class ExactOrderLineSchema(BaseModel):
+        item_number: str = Field(..., min_length=1)  # stripped via validate_item_number_not_blank(); rejects blank
+        cases_needed: int = Field(..., ge=1)
+
+    class ExactOrderSpecSchema(BaseModel):
+        lines: list[ExactOrderLineSchema] = Field(..., min_length=1)
+        simultaneous_items_picked: Optional[int] = Field(default=None, ge=1)
+        planned_start_lead_time_s: Optional[float] = Field(default=None, ge=0.0)
+        staging_slack_time_s: Optional[float] = Field(default=None, gt=0.0)
+
+        def to_core_spec(self) -> ExactOrderSpec: ...
+        @classmethod
+        def from_core_spec(cls, spec: ExactOrderSpec) -> "ExactOrderSpecSchema": ...
+
+    class AvailableCatalogItemSchema(BaseModel):
+        item_number: str
+        name: str
+        abc_class: Literal["A", "B", "C"]
+        weight_kg_per_case: float
+        default_pkv_code: str
+        cases_per_layer: int
+        layers_per_pallet: int
+        case_volume_m3: float
+
+    class TargetCubatureSummarySchema(BaseModel):
+        name: str
+        loading_aid_code: str
+        max_load_volume_m3: float
+        max_weight_kg: float
+
+    class PIOConfigResponse(BaseModel):
+        profile_id: str
+        state_id: UUID
+        sim_time: float
+        auto_generate_pios: bool
+        auto_mode: Literal["statistical", "exact_repeat", "exact_queue"]
+        auto_wave_batch_size: Optional[int] = None
+        order_arrival_interval_s: float
+        strategy_name: str
+        avg_items_needed_per_order: float
+        sku_count_distribution: Literal["POISSON", "NORMAL", "FIXED"]
+        avg_cases_per_item: float
+        cases_per_item_distribution: Literal["POISSON", "NORMAL", "UNIFORM", "FIXED"]
+        simultaneous_items_picked: int
+        planned_start_lead_time_s: float
+        staging_slack_time_s: float
+        target_outbound_cubature: str
+        random_seed: int
+        custom_options: dict[str, Any] = Field(default_factory=dict)
+        exact_orders: list[ExactOrderSpecSchema] = Field(default_factory=list)
+        exact_wave_queue: list[list[ExactOrderSpecSchema]] = Field(default_factory=list)
+        queue_exhausted_behavior: Literal["stop", "fallback_statistical"]
+        exact_wave_cursor: int
+        remaining_exact_waves: int
+        next_wave_sim_time: Optional[float] = None
+        target_cubature: TargetCubatureSummarySchema
+        available_items: list[AvailableCatalogItemSchema] = Field(default_factory=list)
+        snapshot: Optional[WarehouseSnapshotPayload] = None
+
+    class UpdatePIOConfigRequest(BaseModel):
+        auto_generate_pios: Optional[bool] = None
+        auto_mode: Optional[Literal["statistical", "exact_repeat", "exact_queue"]] = None
+        auto_wave_batch_size: Optional[int] = Field(default=None, ge=1)
+        order_arrival_interval_s: Optional[float] = Field(default=None, gt=0.0)
+        strategy_name: Optional[str] = None
+        avg_items_needed_per_order: Optional[float] = Field(default=None, gt=0.0)
+        sku_count_distribution: Optional[Literal["POISSON", "NORMAL", "FIXED"]] = None
+        avg_cases_per_item: Optional[float] = Field(default=None, gt=0.0)
+        cases_per_item_distribution: Optional[Literal["POISSON", "NORMAL", "UNIFORM", "FIXED"]] = None
+        simultaneous_items_picked: Optional[int] = Field(default=None, ge=1)
+        planned_start_lead_time_s: Optional[float] = Field(default=None, ge=0.0)
+        staging_slack_time_s: Optional[float] = Field(default=None, gt=0.0)
+        target_outbound_cubature: Optional[str] = None
+        random_seed: Optional[int] = None
+        custom_options: Optional[dict[str, Any]] = None
+        exact_orders: Optional[list[ExactOrderSpecSchema]] = None
+        exact_wave_queue: Optional[list[list[ExactOrderSpecSchema]]] = None
+        queue_exhausted_behavior: Optional[Literal["stop", "fallback_statistical"]] = None
+        reset_exact_wave_cursor: Optional[bool] = None
+        reschedule_pending_wave: bool = True
+
+        # Partial patch semantics: routes.py extracts payload.model_dump(exclude_unset=True).
+        # validate_update_fields() rejects explicit None on all fields except nullable_fields
+        # {"auto_wave_batch_size", "reset_exact_wave_cursor"} and rejects empty inner waves in exact_wave_queue.
+
+    class GenerateOrdersRequest(BaseModel):
+        count: Optional[int] = Field(default=5, ge=1)
+        avg_items_needed: Optional[float] = Field(default=None, gt=0.0)
+        simultaneous_items_picked: Optional[int] = Field(default=None, ge=1)
+        avg_cases_per_item: Optional[float] = Field(default=None, gt=0.0)
+        mode: Optional[Literal["statistical", "exact"]] = None
+        strategy_name: Optional[str] = None
+        sku_count_distribution: Optional[Literal["POISSON", "NORMAL", "FIXED"]] = None
+        cases_per_item_distribution: Optional[Literal["POISSON", "NORMAL", "UNIFORM", "FIXED"]] = None
+        planned_start_lead_time_s: Optional[float] = Field(default=None, ge=0.0)
+        staging_slack_time_s: Optional[float] = Field(default=None, gt=0.0)
+        exact_orders: Optional[list[ExactOrderSpecSchema]] = None
+
+        # validate_generation_mode() enforces:
+        # - exact_orders (if supplied) must have len >= 1
+        # - mode == "exact" requires non-empty exact_orders
+        # - mode == "statistical" forbids exact_orders
+
+    class GenerateOrdersResponse(BaseModel):
+        generated_count: int
+        pio_numbers: list[str]
+        snapshot: WarehouseSnapshotPayload
+    ```
+
+  - **Zone Detail & Order Timeline Schemas (`warehouse_sim/backend/schemas.py`):**
+    - `ZoneDetailResponse` (`zone_id`, `zone_name`, `metrics`, `sku_breakdown`, `stationary_lus`, `total_lus_count`, `stations: list[ZoneStationDetail]`, `inbound_queues: list[ZoneQueueSummary]`, `outbound_queues: list[ZoneQueueSummary]`, `extra`) provides uncapped zone inventory, station progress, and corridor queue inspection.
+    - `OrderTimelineResponse` (`current_sim_time`, `total_orders`, `filtered_orders_count`, `counts_by_stage`, `orders: list[OrderTimelineItem]`) exposes per-PIO `OrderTimelineStage` spans (`PLANNED`, `REPACKING`, `PICKING`, `SHIPPING`, `SHIPPED`, `BLOCKED`).
+
 - **Interfaces & Contracts:**
-  - **REST API Endpoints (`src/api/routes.py`):**
+  - **REST API Endpoints (`warehouse_sim/backend/routes.py` & `warehouse_sim/backend/main.py`):**
 
     | Method & Path | Request Body / Query Params | Response Schema | Status Codes | Description |
     | :--- | :--- | :--- | :--- | :--- |
-    | `GET /api/profiles` | None | `list[ProfileWithStatesDTO]` | `200 OK` | Lists all YAML configurations in `config/` and their corresponding saved `SimulationState` and `SimulationCheckpoint` records in SQLite. |
-    | `POST /api/profiles/load` | `LoadProfileRequest`: `{ "profile_name": str, "yaml_path": Optional[str], "state_id": Optional[UUID], "new_state_name": Optional[str] }` | `WarehouseSnapshotPayload` | `200 OK`, `404 Not Found`, `422 Unprocessable Entity` | Loads a YAML configuration and either initializes a fresh named `SimulationState` or resumes an existing `state_id`. |
+    | `GET /api/health` | None | `dict[str, str]` (`{"status": "ok", "version": "2.0.0"}`) | `200 OK` | Liveness check endpoint registered in `warehouse_sim/backend/main.py`. |
+    | `GET /api/profiles` | None | `list[ProfileWithStatesDTO]` | `200 OK` | Lists all YAML configurations in `config_dir` (default `warehouse_sim/config/`) and their corresponding saved `SimulationState` and `SimulationCheckpoint` records in SQLite. |
+    | `POST /api/profiles/load` | `LoadProfileRequest`: `{ "profile_name": str, "yaml_path": Optional[str], "state_id": Optional[UUID], "new_state_name": Optional[str] }` | `WarehouseSnapshotPayload` | `200 OK`, `400 Bad Request`, `404 Not Found`, `409 Conflict`, `422 Unprocessable Entity` | Loads a YAML configuration (rejecting `yaml_path` outside `config_dir` with `400`) and either initializes a fresh named `SimulationState` or resumes an existing `state_id`. |
     | `POST /api/simulation/{profile_id}/control` | `SimulationControlRequest`: `{ "action": Literal["start", "pause", "resume", "step", "save_state", "set_speed", "rewind", "restart"], "speed": Optional[float], "step_seconds": Optional[float], "checkpoint_name": Optional[str], "target_sim_time": Optional[float] }` | `WarehouseSnapshotPayload` | `200 OK`, `404 Not Found`, `409 Conflict`, `422 Unprocessable Entity` | Executes lifecycle and speed actions (`1` to `10,000`), manual stepping, checkpoint saving, or deterministic rewind/restart. |
-    | `POST /api/simulation/{profile_id}/orders/generate` | `GenerateOrdersRequest`: `{ "count": int = 5, "avg_items_needed": Optional[float] = None, "simultaneous_items_picked": Optional[int] = None, "avg_cases_per_item": Optional[float] = None }` | `GenerateOrdersResponse`: `{ "generated_count": int, "pio_numbers": list[str], "snapshot": WarehouseSnapshotPayload }` | `200 OK`, `404 Not Found`, `422 Unprocessable Entity` | Triggers the configurable `PickingOrderGenerator` on the fly with optional runtime parameter overrides. |
-    | `GET /api/simulation/{profile_id}/state` | Query: `?sim_time={timestamp}` (`Optional[float]`, defaults to `current_sim_time`) and `?state_id={uuid}` (`Optional[UUID]`) | `WarehouseSnapshotPayload` | `200 OK`, `404 Not Found`, `422 Unprocessable Entity` | Reconstructs and returns the complete warehouse snapshot at exact `sim_time` (Zones, Stations, Active Orders, and In-Transit LUs with `progress` in `[0.0, 1.0]`). |
-    | `GET /api/simulation/{profile_id}/timeline` | Query: `?state_id={uuid}&max_points={int}` (default `max_points=500`) | `TimelineResponse` | `200 OK`, `404 Not Found` | Returns `min_sim_time`, `max_sim_time`, event markers, and downsampled KPI time-series (SCP Reserve utilization % and Hours of Supply) for the replay timeline chart. |
-    | `GET /api/simulation/{profile_id}/entities/{entity_id}` | Query: `?sim_time={timestamp}` (`Optional[float]`) | `EntityInspectorDetail` | `200 OK`, `404 Not Found` | Returns deep inspection payload for any clicked LU, Station, RPO, PIO, or TPO (including full item lines, PKV dimensions, cubature limits, and order schedule). |
+    | `GET /api/simulation/{profile_id}/orders/config` | None | `PIOConfigResponse` | `200 OK`, `404 Not Found` | Returns live `PIOGeneratorConfig`, `auto_generate_pios`, `exact_orders`, `exact_wave_queue`, `exact_wave_cursor`, `remaining_exact_waves`, `next_wave_sim_time`, `target_cubature`, and `available_items` catalog metadata (`snapshot` is `None` on GET). |
+    | `PUT /api/simulation/{profile_id}/orders/config` | `UpdatePIOConfigRequest` (`exclude_unset=True` partial patch; optional `reset_exact_wave_cursor`, `reschedule_pending_wave = True`) | `PIOConfigResponse` (with refreshed `snapshot`) | `200 OK`, `404 Not Found`, `422 Unprocessable Entity` | Updates live PIO generator config, validates exact SKUs/cubature and strategy/distribution settings, optionally resets cursor / reschedules pending `PIO_WAVE_ARRIVAL`, broadcasts refreshed `snapshot` to `LIVE` WS clients, and returns updated `PIOConfigResponse` (`422` maps `UnknownPIOStrategyError`, `IncompatibleCubatureError`, `CubatureOverflowError`, `ConfigValidationError`, `ValueError`, and `DomainError`). |
+    | `POST /api/simulation/{profile_id}/orders/generate` | `GenerateOrdersRequest`: `{ "count": Optional[int] = 5, "avg_items_needed": Optional[float], "simultaneous_items_picked": Optional[int], "avg_cases_per_item": Optional[float], "mode": Optional["statistical" \| "exact"], "strategy_name": Optional[str], "sku_count_distribution": ..., "cases_per_item_distribution": ..., "planned_start_lead_time_s": ..., "staging_slack_time_s": ..., "exact_orders": Optional[list[ExactOrderSpecSchema]] }` | `GenerateOrdersResponse`: `{ "generated_count": int, "pio_numbers": list[str], "snapshot": WarehouseSnapshotPayload }` | `200 OK`, `404 Not Found`, `422 Unprocessable Entity` | Triggers immediate manual statistical or exact PIO batch generation (`mode="statistical"` or `mode="exact"`), updates `hours_of_supply`, broadcasts refreshed `snapshot` to `LIVE` WS clients, and maps `UnknownPIOStrategyError`, `IncompatibleCubatureError`, `CubatureOverflowError`, `ConfigValidationError`, `ValueError`, and `DomainError` to `422`. |
+    | `GET /api/simulation/{profile_id}/state` | Query: `?sim_time={timestamp}` (`Optional[float]`, `>= 0.0`, defaults to live state) and `?state_id={uuid}` (`Optional[UUID]`) | `WarehouseSnapshotPayload` | `200 OK`, `404 Not Found`, `422 Unprocessable Entity` | Reconstructs and returns the complete warehouse snapshot at exact `sim_time` (Zones, Stations, Active Orders, Corridors with `queued_lus`, and In-Transit LUs with `progress` in `[0.0, 1.0]`). |
+    | `GET /api/simulation/{profile_id}/timeline` | Query: `?state_id={uuid}&max_points={int}` (default `500`, `10 <= max_points <= 5000`) | `TimelineResponse` | `200 OK`, `404 Not Found` | Returns `min_sim_time`, `max_sim_time`, event markers, and downsampled KPI time-series (SCP Reserve utilization % and Hours of Supply) for the replay timeline chart. |
+    | `GET /api/simulation/{profile_id}/zones/{zone_id}` | Query: `?sim_time={timestamp}&state_id={uuid}` | `ZoneDetailResponse` | `200 OK`, `404 Not Found`, `422 Unprocessable Entity` | Returns uncapped inventory, stations, and inbound/outbound corridor queue details for a single warehouse zone. |
+    | `GET /api/simulation/{profile_id}/orders/timeline` | Query: `?state_id={uuid}&status={str}&stage={str}&limit=500&offset=0` | `OrderTimelineResponse` | `200 OK`, `404 Not Found` | Returns Picking Orders (`PIOs`) with continuous `sim_time` lifecycle stage spans (`PLANNED`, `REPACKING`, `PICKING`, `SHIPPING`, `SHIPPED`, `BLOCKED`) and stage counts. |
+    | `GET /api/simulation/{profile_id}/entities/{entity_id}` | Query: `?sim_time={timestamp}` (`Optional[float]`) | `EntityInspectorDetail` | `200 OK`, `404 Not Found` | Returns deep inspection payload for any clicked LU, Station, Zone, RPO, PIO, or TPO (including full item lines, PKV dimensions, cubature limits, and order schedule). |
 
-  - **WebSocket Endpoint (`src/api/websocket.py`):**
+  - **WebSocket Endpoint (`warehouse_sim/backend/websocket.py` & `warehouse_sim/backend/runtime.py`):**
     - **Route:** `WS /ws/simulation/{profile_id}?state_id={optional_uuid}`
-    - **Server-to-Client Frame (`WarehouseSnapshotPayload`):** Broadcasts JSON messages at a throttled `20–30 FPS` (`33.3ms–50.0ms` wall-clock interval) during active simulation runs, and immediately upon any state control/scrub command.
+    - **Server-to-Client Frame (`WarehouseSnapshotPayload`):** Immediately sends current snapshot upon connect, broadcasts at up to `~30 Hz` (`1.0 / 30.0`s interval) while `RUNNING`, and broadcasts immediately via `ProfileRunner.broadcast_snapshot(snapshot)` upon control actions (`start`, `pause`, `resume`, `step`, `set_speed`), `PUT /orders/config` (`ProfileRunner.update_pio_config()`), and `POST /orders/generate` (`ProfileRunner.trigger_pio_batch()`).
+    - **Paused / Initialized Broadcast Guarantee (`ProfileRunner`):** Both `ProfileRunner.update_pio_config()` and `ProfileRunner.trigger_pio_batch()` acquire `self.lock` (`asyncio.Lock`), apply the mutation via `SimulationManager`, retrieve the refreshed `WarehouseSnapshotPayload`, and call `await self.broadcast_snapshot(snapshot)` directly. This ensures connected `LIVE` WebSocket clients receive immediate UI updates (e.g. updated `hours_of_supply`, `health_level`, and order queue impacts) even when `run_status` is `PAUSED` or `INITIALIZED` and `_broadcaster_loop()` is skipping idle frames.
     - **Client-to-Server Control Frames (`WSClientCommand`):**
       - `{"action": "set_speed", "speed": 1000}` -> Adjusts `SimulationClock` multiplier (`1.0` to `10000.0`).
       - `{"action": "pause"}` -> Pauses simulation at current batch boundary and emits final `LIVE` snapshot.
       - `{"action": "resume"}` / `{"action": "start"}` -> Resumes/starts continuous simulation stream.
       - `{"action": "step", "step_seconds": 10.0}` -> Advances paused simulation by `step_seconds` and broadcasts updated snapshot.
+      - `{"action": "live"}` -> Switches connection session back to `LIVE` mode (`replay_sim_time = None`) and sends the current live snapshot.
       - `{"action": "scrub", "sim_time": 1452.5}` -> Switches connection stream to `REPLAY` mode at `sim_time = 1452.5`, invokes `MovementRecorder.reconstruct_snapshot_at(state_id, 1452.5)`, and immediately sends the reconstructed `WarehouseSnapshotPayload`.
 
-  - **`MovementRecorder` Interface (`src/simulation/recorder.py`):**
+  - **`MovementRecorder` Interface (`warehouse_sim/src/simulation/recorder.py`):**
     ```python
     class MovementRecorder:
         def record_lu_storage_enter(
@@ -336,6 +476,8 @@ sequenceDiagram
 - **Testable Conditions:**
   - Starting the simulation at `10,000x` speed and listening on `WS /ws/simulation/default_warehouse` receives between `20` and `30` `WarehouseSnapshotPayload` messages per wall-clock second (`33ms–50ms` cadence), never flooding the client with thousands of messages per second.
   - Calling `GET /api/simulation/default_warehouse/state?sim_time=450.0` reconstructs the exact warehouse state at `T = 450.0s`, returning only LUs where `enter_sim_time <= 450.0 <= exit_sim_time` (or `exit_sim_time IS NULL`) and computing `progress` in `[0.0, 1.0]` matching `(450.0 - start_sim_time) / (end_sim_time - start_sim_time)`.
-  - Triggering `POST /api/simulation/default_warehouse/orders/generate` with `{"count": 10, "avg_items_needed": 6.0, "simultaneous_items_picked": 4}` immediately creates `10` new `PIO` records in SQLite and reflects the updated demand in `scp_reserve_zone.hours_of_supply` on the very next snapshot.
-  - Invoking `rewind` to `T = 600.0` via `POST /api/simulation/default_warehouse/control` prunes `MovementLog` and `TelemetrySample` rows with `enter_sim_time > 600.0` and reopens intervals spanning `600.0`, keeping historical replay and deterministic engine rewind 100% consistent.
+  - Calling `GET /api/simulation/default_warehouse/orders/config` returns the active `PIOGeneratorConfig` alongside `exact_wave_cursor`, `remaining_exact_waves`, `next_wave_sim_time`, `target_cubature`, and `available_items`.
+  - Calling `PUT /api/simulation/default_warehouse/orders/config` with `UpdatePIOConfigRequest` while `PAUSED` or `INITIALIZED` updates only fields present in `model_fields_set` (`exclude_unset=True`), maps unknown SKUs / cubature overflows / unknown strategies to HTTP `422`, and immediately pushes a refreshed `WarehouseSnapshotPayload` via `ProfileRunner.broadcast_snapshot()`.
+  - Triggering `POST /api/simulation/default_warehouse/orders/generate` with statistical overrides (`{"count": 10, "avg_items_needed": 6.0, "simultaneous_items_picked": 4}`) or exact orders (`{"mode": "exact", "exact_orders": [...]}`) immediately creates the requested `PIO` records in SQLite, reflects updated demand in `scp_reserve_zone.hours_of_supply`, and broadcasts the updated snapshot to `LIVE` WebSocket subscribers even when paused.
+  - Invoking `rewind` to `T = 600.0` via `POST /api/simulation/default_warehouse/control` prunes `MovementLog` and `TelemetrySample` rows with `enter_sim_time > 600.0` and reopens intervals spanning `600.0`, keeping historical replay, live PIO config state, and deterministic engine rewind 100% consistent.
 
