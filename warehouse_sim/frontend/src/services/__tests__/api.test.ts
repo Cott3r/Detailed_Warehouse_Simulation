@@ -6,20 +6,24 @@ import {
   generateOrders,
   getEntityDetail,
   getHealth,
+  getOrdersConfig,
   getOrderTimeline,
   getProfiles,
   getSimulationState,
   getTimeline,
   getZoneDetail,
   loadProfile,
+  updateOrdersConfig,
 } from '../api';
 import type {
   EntityInspectorDetail,
   GenerateOrdersResponse,
   OrderTimelineResponse,
+  PIOConfigResponse,
   ProfileWithStatesDTO,
   SimulationControlRequest,
   TimelineResponse,
+  UpdatePIOConfigRequest,
   WarehouseSnapshotPayload,
   ZoneDetailResponse,
 } from '../../types/warehouse';
@@ -261,6 +265,171 @@ describe('REST API Client (src/services/api.ts)', () => {
     expect(res.pio_numbers).toEqual(['PIO-001', 'PIO-002', 'PIO-003']);
   });
 
+  it('generateOrders posts extended mode="exact" payload without count', async () => {
+    const mockOrderRes: GenerateOrdersResponse = {
+      generated_count: 1,
+      pio_numbers: ['PIO-010'],
+      snapshot: mockSnapshot,
+    };
+
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => mockOrderRes,
+    });
+
+    const exactPayload = {
+      mode: 'exact' as const,
+      exact_orders: [
+        {
+          lines: [{ item_number: 'SKU-001', cases_needed: 4 }],
+          simultaneous_items_picked: 2,
+        },
+      ],
+    };
+
+    const res = await generateOrders('default_warehouse', exactPayload);
+    expect(res.generated_count).toBe(1);
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      '/api/simulation/default_warehouse/orders/generate',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify(exactPayload),
+      }),
+    );
+  });
+
+  it('getOrdersConfig fetches /api/simulation/{encodedProfileId}/orders/config', async () => {
+    const mockConfig: PIOConfigResponse = {
+      profile_id: 'warehouse a/b',
+      state_id: 'state-1',
+      sim_time: 120,
+      auto_generate_pios: true,
+      auto_mode: 'statistical',
+      auto_wave_batch_size: null,
+      order_arrival_interval_s: 120,
+      strategy_name: 'statistical_multi_sku',
+      avg_items_needed_per_order: 4,
+      sku_count_distribution: 'POISSON',
+      avg_cases_per_item: 3,
+      cases_per_item_distribution: 'POISSON',
+      simultaneous_items_picked: 2,
+      planned_start_lead_time_s: 600,
+      staging_slack_time_s: 1800,
+      target_outbound_cubature: 'CUB-EURO-PALLET-STD',
+      random_seed: 42,
+      custom_options: {},
+      exact_orders: [],
+      exact_wave_queue: [],
+      queue_exhausted_behavior: 'stop',
+      exact_wave_cursor: 0,
+      remaining_exact_waves: 0,
+      next_wave_sim_time: 240,
+      target_cubature: {
+        name: 'CUB-EURO-PALLET-STD',
+        loading_aid_code: 'EURO',
+        max_load_volume_m3: 1.44,
+        max_weight_kg: 1000,
+      },
+      available_items: [
+        {
+          item_number: 'SKU-001',
+          name: 'Widget A',
+          abc_class: 'A',
+          weight_kg_per_case: 5.5,
+          default_pkv_code: 'PKV-1',
+          cases_per_layer: 10,
+          layers_per_pallet: 4,
+          case_volume_m3: 0.025,
+        },
+      ],
+      snapshot: null,
+    };
+
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => mockConfig,
+    });
+
+    const config = await getOrdersConfig('warehouse a/b');
+    expect(config).toEqual(mockConfig);
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      '/api/simulation/warehouse%20a%2Fb/orders/config',
+      expect.any(Object),
+    );
+  });
+
+  it('updateOrdersConfig sends PUT with explicit null auto_wave_batch_size and exact_wave_queue', async () => {
+    const updateReq: UpdatePIOConfigRequest = {
+      auto_generate_pios: true,
+      auto_mode: 'exact_queue',
+      auto_wave_batch_size: null,
+      order_arrival_interval_s: 90,
+      exact_wave_queue: [
+        [{ lines: [{ item_number: 'SKU-001', cases_needed: 6 }] }],
+      ],
+      queue_exhausted_behavior: 'fallback_statistical',
+      reset_exact_wave_cursor: true,
+      reschedule_pending_wave: true,
+    };
+
+    const mockUpdatedConfig: PIOConfigResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'state-1',
+      sim_time: 120,
+      auto_generate_pios: true,
+      auto_mode: 'exact_queue',
+      auto_wave_batch_size: null,
+      order_arrival_interval_s: 90,
+      strategy_name: 'statistical_multi_sku',
+      avg_items_needed_per_order: 4,
+      sku_count_distribution: 'POISSON',
+      avg_cases_per_item: 3,
+      cases_per_item_distribution: 'POISSON',
+      simultaneous_items_picked: 2,
+      planned_start_lead_time_s: 600,
+      staging_slack_time_s: 1800,
+      target_outbound_cubature: 'CUB-EURO-PALLET-STD',
+      random_seed: 42,
+      custom_options: {},
+      exact_orders: [],
+      exact_wave_queue: updateReq.exact_wave_queue ?? [],
+      queue_exhausted_behavior: 'fallback_statistical',
+      exact_wave_cursor: 0,
+      remaining_exact_waves: 1,
+      next_wave_sim_time: 210,
+      target_cubature: {
+        name: 'CUB-EURO-PALLET-STD',
+        loading_aid_code: 'EURO',
+        max_load_volume_m3: 1.44,
+        max_weight_kg: 1000,
+      },
+      available_items: [],
+      snapshot: mockSnapshot,
+    };
+
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => mockUpdatedConfig,
+    });
+
+    const res = await updateOrdersConfig('default_warehouse', updateReq);
+    expect(res).toEqual(mockUpdatedConfig);
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      '/api/simulation/default_warehouse/orders/config',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify(updateReq),
+      }),
+    );
+    expect(JSON.parse((globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0][1].body)).toHaveProperty(
+      'auto_wave_batch_size',
+      null,
+    );
+  });
+
   it('getSimulationState appends sim_time and state_id query parameters', async () => {
     globalThis.fetch = vi.fn().mockResolvedValue({
       ok: true,
@@ -448,5 +617,77 @@ describe('REST API Client (src/services/api.ts)', () => {
       expect(apiErr.status).toBe(502);
       expect(apiErr.message).toContain('502 Bad Gateway');
     }
+  });
+
+  it('formats FastAPI Pydantic 422 array detail payloads while preserving string detail', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 422,
+      statusText: 'Unprocessable Entity',
+      text: async () =>
+        JSON.stringify({
+          detail: [
+            {
+              loc: ['body', 'order_arrival_interval_s'],
+              msg: 'Input should be greater than 0',
+              type: 'greater_than',
+            },
+          ],
+        }),
+    });
+
+    await expect(
+      api.updateOrdersConfig('default_warehouse', { order_arrival_interval_s: 0 }),
+    ).rejects.toMatchObject({
+      status: 422,
+      message: 'order_arrival_interval_s: Input should be greater than 0',
+    });
+
+    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 422,
+      statusText: 'Unprocessable Entity',
+      text: async () =>
+        JSON.stringify({
+          detail: [
+            {
+              loc: ['body', 'exact_orders', 0, 'lines', 1, 'cases_needed'],
+              msg: 'Input should be greater than or equal to 1',
+            },
+            {
+              loc: ['body'],
+              msg: 'exact_orders is required when mode="exact".',
+            },
+          ],
+        }),
+    });
+
+    await expect(
+      api.generateOrders('default_warehouse', { mode: 'exact' }),
+    ).rejects.toMatchObject({
+      status: 422,
+      message:
+        'exact_orders.0.lines.1.cases_needed: Input should be greater than or equal to 1; exact_orders is required when mode="exact".',
+    });
+
+    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 422,
+      statusText: 'Unprocessable Entity',
+      text: async () =>
+        JSON.stringify({
+          detail: 'Unknown SKU item_number: SKU-999',
+        }),
+    });
+
+    await expect(
+      api.generateOrders('default_warehouse', {
+        mode: 'exact',
+        exact_orders: [{ lines: [{ item_number: 'SKU-999', cases_needed: 2 }] }],
+      }),
+    ).rejects.toMatchObject({
+      status: 422,
+      message: 'Unknown SKU item_number: SKU-999',
+    });
   });
 });

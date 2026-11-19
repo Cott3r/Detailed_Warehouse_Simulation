@@ -6,6 +6,8 @@
  * - GET  /api/profiles
  * - POST /api/profiles/load
  * - POST /api/simulation/{profile_id}/control
+ * - GET  /api/simulation/{profile_id}/orders/config
+ * - PUT  /api/simulation/{profile_id}/orders/config
  * - POST /api/simulation/{profile_id}/orders/generate
  * - GET  /api/simulation/{profile_id}/state
  * - GET  /api/simulation/{profile_id}/timeline
@@ -20,9 +22,11 @@ import type {
   GenerateOrdersResponse,
   LoadProfileRequest,
   OrderTimelineResponse,
+  PIOConfigResponse,
   ProfileWithStatesDTO,
   SimulationControlRequest,
   TimelineResponse,
+  UpdatePIOConfigRequest,
   WarehouseSnapshotPayload,
   ZoneDetailResponse,
 } from '../types/warehouse';
@@ -51,6 +55,35 @@ const getBaseUrl = (): string => {
   }
   return '/api';
 };
+
+function formatValidationDetail(detail: unknown[]): string {
+  return detail
+    .map((entry) => {
+      if (typeof entry === 'string') {
+        return entry.trim();
+      }
+      if (entry && typeof entry === 'object') {
+        const { loc, msg } = entry as { loc?: unknown; msg?: unknown };
+        const msgText =
+          typeof msg === 'string' && msg.trim().length > 0 ? msg.trim() : null;
+        if (Array.isArray(loc) && msgText) {
+          const filteredLoc = loc[0] === 'body' ? loc.slice(1) : loc;
+          const path = filteredLoc
+            .map((part) => String(part))
+            .filter((part) => part.length > 0)
+            .join('.');
+          return path ? `${path}: ${msgText}` : msgText;
+        }
+        if (msgText) {
+          return msgText;
+        }
+        return JSON.stringify(entry);
+      }
+      return String(entry);
+    })
+    .filter((part) => part.length > 0)
+    .join('; ');
+}
 
 async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
   const baseUrl = getBaseUrl();
@@ -81,10 +114,19 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
       try {
         errorDetails = JSON.parse(text);
         if (errorDetails && typeof errorDetails === 'object') {
-          if ('detail' in errorDetails && typeof (errorDetails as { detail?: unknown }).detail === 'string') {
-            errorMessage = (errorDetails as { detail: string }).detail;
-          } else if ('message' in errorDetails && typeof (errorDetails as { message?: unknown }).message === 'string') {
-            errorMessage = (errorDetails as { message: string }).message;
+          const { detail, message } = errorDetails as {
+            detail?: unknown;
+            message?: unknown;
+          };
+          if (typeof detail === 'string') {
+            errorMessage = detail;
+          } else if (Array.isArray(detail) && detail.length > 0) {
+            const formatted = formatValidationDetail(detail);
+            if (formatted) {
+              errorMessage = formatted;
+            }
+          } else if (typeof message === 'string') {
+            errorMessage = message;
           }
         }
       } catch {
@@ -137,6 +179,31 @@ export async function controlSimulation(
     `/simulation/${encodeURIComponent(profileId)}/control`,
     {
       method: 'POST',
+      body: JSON.stringify(req),
+    },
+  );
+}
+
+/**
+ * Fetches live PIO generator configuration, wave state, and catalog metadata.
+ */
+export async function getOrdersConfig(profileId: string): Promise<PIOConfigResponse> {
+  return request<PIOConfigResponse>(
+    `/simulation/${encodeURIComponent(profileId)}/orders/config`,
+  );
+}
+
+/**
+ * Updates live PIO generator configuration and wave scheduling controls.
+ */
+export async function updateOrdersConfig(
+  profileId: string,
+  req: UpdatePIOConfigRequest,
+): Promise<PIOConfigResponse> {
+  return request<PIOConfigResponse>(
+    `/simulation/${encodeURIComponent(profileId)}/orders/config`,
+    {
+      method: 'PUT',
       body: JSON.stringify(req),
     },
   );
@@ -279,6 +346,8 @@ export const api = {
   getProfiles,
   loadProfile,
   controlSimulation,
+  getOrdersConfig,
+  updateOrdersConfig,
   generateOrders,
   getSimulationState,
   getTimeline,
