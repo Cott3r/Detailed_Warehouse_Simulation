@@ -1,13 +1,13 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-19 22:36
+> **Last Updated**: 2026-11-19 22:42
 > **Milestone**: `v5.0` — Modifiable & Exact Picking Order (PIO) Generation (`warehouse_sim`)
 
 ## Current Position
 - **Milestone**: `v5.0` — Modifiable & Exact Picking Order (PIO) Generation (`warehouse_sim`)
-- **Phase**: `3` (completed) — between Phase 3 and Phase 4 (`End-to-End Verification & Documentation`)
-- **Task**: All Phase 3 tasks complete and verified (`5` plans, `13` tasks, `17/17` must-haves in `.gsd/phases/3/VERIFICATION.md`)
-- **Status**: Verified
+- **Phase**: `4` (`End-to-End Verification & Documentation`)
+- **Task**: Planning complete (`5` plans across `2` waves verified by `plan-checker`)
+- **Status**: Ready for execution
 
 ## Last Session Summary
 - Created Milestone `v5.0` (`Modifiable & Exact Picking Order (PIO) Generation`) with 4 phases.
@@ -16,7 +16,7 @@
 - Completed & verified **Phase 3** (`React Frontend UI — OrderGeneratorModal & Auto-Generation Controls`, `5/5` plans across `4` waves, `13/13` tasks, `17/17` must-haves verified in `.gsd/phases/3/VERIFICATION.md`).
 
 ## In-Progress Work
-- None (clean handoff between Phase 3 and Phase 4).
+- Phase 4 planned in `.gsd/phases/4/` (`RESEARCH.md` and `1-PLAN.md` through `5-PLAN.md`).
 - Note: `warehouse_sim/src/data/warehouse_sim.db-shm` and `warehouse_sim/src/data/warehouse_sim.db-wal` are pre-existing untracked-in-state SQLite WAL sidecars.
 
 ## Blockers
@@ -39,5 +39,5 @@
 - `warehouse_sim/frontend/src/types/warehouse.ts`, `services/api.ts`, `store/useSimStore.ts`, `utils/orderBuilder.ts`, `components/orders/ExactOrdersEditor.tsx`, `components/orders/AutoWaveConfigPanel.tsx`, `components/OrderGeneratorModal.tsx`, `components/ControlHeader.tsx`: Phase 3 implemented and verified
 
 ## Next Steps
-1. Run `/plan 4` to plan Phase 4 (`End-to-End Verification & Documentation`).
-2. Run `/execute 4` to complete Milestone `v5.0` end-to-end verification and documentation.
+1. Run `/execute 4` to implement Phase 4 E2E verification tests, documentation updates, and full-suite checks.
+2. Complete Milestone `v5.0` after Phase 4 verification passes.
