@@ -5,9 +5,11 @@ deterministic digests, and genesis checkpointing.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
-from warehouse_sim.src.config_schema import load_warehouse_config
+from warehouse_sim.src.config_schema import PIOGeneratorConfig, load_warehouse_config
 from warehouse_sim.src.database import DatabaseManager
 from warehouse_sim.src.models import (
     CheckpointType,
@@ -267,4 +269,82 @@ def test_bootstrap_auto_checkpoints_when_enabled(db: DatabaseManager):
         assert "AUTO_SAVE_CHECKPOINT" in event_types
         assert "PIO_WAVE_ARRIVAL" in event_types
         assert "SCHEDULER_TICK" in event_types
+
+
+def test_bootstrap_persists_pio_config_json_and_genesis_snapshot(db: DatabaseManager):
+    """Verify state.pio_config_json and exact_wave_cursor=0 are stored on active state and GENESIS checkpoint."""
+    config = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    config.pio_generator = config.pio_generator.model_copy(
+        update={
+            "order_arrival_interval_s": 75.0,
+            "auto_wave_batch_size": 4,
+        }
+    )
+
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default_warehouse",
+            state_name="pio_cfg_genesis",
+            config=config,
+            master_seed=42,
+        )
+
+        assert state.exact_wave_cursor == 0
+        assert state.pio_config_json != "{}"
+        parsed_active = PIOGeneratorConfig.model_validate_json(state.pio_config_json)
+        assert parsed_active.order_arrival_interval_s == 75.0
+        assert parsed_active.auto_wave_batch_size == 4
+        assert parsed_active.auto_generate_pios is True
+
+        genesis_ckpt = uow.states.get_checkpoint(state.genesis_checkpoint_id)
+        assert genesis_ckpt is not None
+        snapshot_state = uow.states.get_by_id(genesis_ckpt.snapshot_state_id)
+        assert snapshot_state is not None
+        assert snapshot_state.exact_wave_cursor == 0
+        assert snapshot_state.pio_config_json == state.pio_config_json
+        assert json.loads(snapshot_state.pio_config_json)["order_arrival_interval_s"] == 75.0
+
+
+@pytest.mark.parametrize("mode", ["direct_field", "custom_options_init", "custom_options_post_load"])
+def test_bootstrap_auto_generate_pios_false_omits_initial_wave(db: DatabaseManager, mode: str):
+    """Verify disabling auto_generate_pios directly or via custom_options omits initial PIO_WAVE_ARRIVAL."""
+    config = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    if mode == "direct_field":
+        config.pio_generator = PIOGeneratorConfig(
+            **{
+                **config.pio_generator.model_dump(mode="python"),
+                "auto_generate_pios": False,
+            }
+        )
+    elif mode == "custom_options_init":
+        dumped = config.pio_generator.model_dump(mode="python")
+        dumped.pop("auto_generate_pios", None)
+        dumped["custom_options"] = {"auto_generate_pios": False}
+        config.pio_generator = PIOGeneratorConfig(**dumped)
+    else:
+        config.pio_generator.custom_options["auto_generate_pios"] = False
+
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name=f"default_{mode}",
+            state_name=f"disabled_{mode}",
+            config=config,
+            master_seed=42,
+        )
+
+        events = uow.states.get_events(state.id)
+        event_types = {e.event_type for e in events}
+        assert "PIO_WAVE_ARRIVAL" not in event_types
+        assert "SCHEDULER_TICK" in event_types
+
+        parsed = PIOGeneratorConfig.model_validate_json(state.pio_config_json)
+        assert parsed.auto_generate_pios is False
+        assert state.exact_wave_cursor == 0
+
+        genesis_ckpt = uow.states.get_checkpoint(state.genesis_checkpoint_id)
+        snapshot_state = uow.states.get_by_id(genesis_ckpt.snapshot_state_id)
+        assert snapshot_state is not None
+        assert PIOGeneratorConfig.model_validate_json(snapshot_state.pio_config_json).auto_generate_pios is False
 

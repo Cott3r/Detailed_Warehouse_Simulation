@@ -73,6 +73,23 @@ class StateBootstrapper:
 
         # d. SimulationState creation
         recorder = MovementRecorder()
+        effective_auto = config.pio_generator.effective_auto_generate_pios()
+        effective_pio_cfg = config.pio_generator
+        pio_updates: dict[str, object] = {}
+        if effective_auto != effective_pio_cfg.auto_generate_pios:
+            pio_updates["auto_generate_pios"] = effective_auto
+        if (
+            "auto_generate_pios" in effective_pio_cfg.custom_options
+            and effective_pio_cfg.custom_options["auto_generate_pios"] is not effective_auto
+        ):
+            pio_updates["custom_options"] = {
+                **effective_pio_cfg.custom_options,
+                "auto_generate_pios": effective_auto,
+            }
+        if pio_updates:
+            effective_pio_cfg = effective_pio_cfg.model_copy(update=pio_updates)
+        pio_config_json = json.dumps(effective_pio_cfg.model_dump(mode="json"), sort_keys=True)
+
         state_kwargs = dict(
             profile_id=profile.id,
             state_name=state_name,
@@ -81,6 +98,8 @@ class StateBootstrapper:
             status=SimulationRunStatus.INITIALIZED,
             master_seed=seed,
             rng_state_json=uow.states.export_rng_state(rng),
+            pio_config_json=pio_config_json,
+            exact_wave_cursor=0,
             next_entity_seq=1,
             next_event_seq=1,
             hours_of_supply=0.0,
@@ -371,8 +390,7 @@ class StateBootstrapper:
         uow.inventory.save_storage_area(picking_reserve_area)
 
         # l. Initial Scheduled Events persisted in SimulationEventRecord
-        auto_generate_pios = config.pio_generator.custom_options.get("auto_generate_pios", True)
-        if auto_generate_pios:
+        if effective_auto:
             seq = uow.states.next_event_sequence_id(state)
             ev = SimulationEventRecord(
                 state_id=state.id,
