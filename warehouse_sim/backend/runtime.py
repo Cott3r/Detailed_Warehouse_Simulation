@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import dataclass
 import logging
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, Sequence
 from uuid import UUID
 
 import yaml
@@ -22,7 +22,7 @@ from warehouse_sim.backend.schemas import (
     WarehouseSnapshotPayload,
     ZoneDetailResponse,
 )
-from warehouse_sim.src.config_schema import load_warehouse_config
+from warehouse_sim.src.config_schema import ExactOrderSpec, load_warehouse_config
 from warehouse_sim.src.database import DatabaseManager
 from warehouse_sim.src.models import (
     DomainError,
@@ -46,6 +46,7 @@ from warehouse_sim.src.models import (
 )
 from warehouse_sim.src.services.sim_service import (
     CheckpointNotFoundError,
+    PIOConfigSnapshot,
     ProfileNotFoundError,
     SimulationManager,
     SimulationStateConflictError,
@@ -237,14 +238,46 @@ class ProfileRunner:
 
             return await asyncio.to_thread(self.manager.get_snapshot)
 
+    async def get_pio_config(self) -> PIOConfigSnapshot:
+        """Returns the live PIO generator configuration, queue cursor, and catalog metadata."""
+        async with self.lock:
+            return await asyncio.to_thread(self.manager.get_pio_config)
+
+    async def update_pio_config(
+        self,
+        updates: dict[str, Any],
+        reset_exact_wave_cursor: Optional[bool] = None,
+        reschedule_pending_wave: bool = True,
+    ) -> tuple[PIOConfigSnapshot, WarehouseSnapshotPayload]:
+        """Updates live PIO generator configuration and broadcasts refreshed snapshot to LIVE clients."""
+        async with self.lock:
+            config_snapshot = await asyncio.to_thread(
+                self.manager.update_pio_config,
+                updates,
+                reset_exact_wave_cursor=reset_exact_wave_cursor,
+                reschedule_pending_wave=reschedule_pending_wave,
+            )
+            snapshot = await asyncio.to_thread(self.manager.get_snapshot)
+            await self.broadcast_snapshot(snapshot)
+            return config_snapshot, snapshot
+
     async def trigger_pio_batch(
         self,
         count: Optional[int] = None,
         avg_items_needed: Optional[float] = None,
         simultaneous_items_picked: Optional[int] = None,
         avg_cases_per_item: Optional[float] = None,
+        mode: Optional[Literal["statistical", "exact"]] = None,
+        strategy_name: Optional[str] = None,
+        sku_count_distribution: Optional[Literal["POISSON", "NORMAL", "FIXED"]] = None,
+        cases_per_item_distribution: Optional[
+            Literal["POISSON", "NORMAL", "UNIFORM", "FIXED"]
+        ] = None,
+        planned_start_lead_time_s: Optional[float] = None,
+        staging_slack_time_s: Optional[float] = None,
+        exact_orders: Optional[Sequence[ExactOrderSpec | dict[str, Any]]] = None,
     ) -> tuple[list[str], WarehouseSnapshotPayload]:
-        """Dispatches dynamic order generation to SimulationManager."""
+        """Dispatches dynamic order generation to SimulationManager and broadcasts updated snapshot."""
         async with self.lock:
             orders = await asyncio.to_thread(
                 self.manager.trigger_pio_batch,
@@ -252,9 +285,17 @@ class ProfileRunner:
                 avg_items_needed=avg_items_needed,
                 simultaneous_items_picked=simultaneous_items_picked,
                 avg_cases_per_item=avg_cases_per_item,
+                mode=mode,
+                strategy_name=strategy_name,
+                sku_count_distribution=sku_count_distribution,
+                cases_per_item_distribution=cases_per_item_distribution,
+                planned_start_lead_time_s=planned_start_lead_time_s,
+                staging_slack_time_s=staging_slack_time_s,
+                exact_orders=exact_orders,
             )
             pio_numbers = [o.pio_number for o in orders]
             snapshot = await asyncio.to_thread(self.manager.get_snapshot)
+            await self.broadcast_snapshot(snapshot)
             return pio_numbers, snapshot
 
     async def inspect_entity(
