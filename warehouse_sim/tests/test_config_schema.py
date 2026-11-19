@@ -6,6 +6,8 @@ from pydantic import ValidationError
 from warehouse_sim.src.config_schema import (
     ClockConfig,
     CubatureConfig,
+    ExactOrderLineSpec,
+    ExactOrderSpec,
     ItemCatalogEntry,
     LoadingAidConfig,
     PickingStationGroupConfig,
@@ -257,4 +259,230 @@ def test_corridor_c_paths_invalid_raises():
     cfg_dict["transport"]["corridor_c_paths"] = -1
     with pytest.raises(ValidationError):
         WarehouseConfig.model_validate(cfg_dict)
+
+
+def test_pio_generator_config_backward_compatibility_defaults():
+    cfg = PIOGeneratorConfig(avg_items_needed_per_order=3.0)
+    assert cfg.auto_generate_pios is True
+    assert cfg.auto_wave_batch_size is None
+    assert cfg.auto_mode == "statistical"
+    assert cfg.exact_orders == []
+    assert cfg.exact_wave_queue == []
+    assert cfg.queue_exhausted_behavior == "stop"
+    assert cfg.custom_options == {}
+    assert cfg.effective_auto_generate_pios() is True
+
+    default_cfg = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    assert default_cfg.pio_generator.auto_generate_pios is True
+    assert default_cfg.pio_generator.auto_mode == "statistical"
+    assert default_cfg.pio_generator.custom_options == {}
+
+
+def test_pio_generator_legacy_custom_options_sync_and_effective_resolution():
+    # Legacy form populates auto_generate_pios when not explicitly set
+    cfg_legacy = PIOGeneratorConfig(
+        avg_items_needed_per_order=3.0,
+        custom_options={"auto_generate_pios": False},
+    )
+    assert cfg_legacy.auto_generate_pios is False
+    assert cfg_legacy.custom_options == {"auto_generate_pios": False}
+    assert cfg_legacy.effective_auto_generate_pios() is False
+
+    # String "false" parses cleanly via TypeAdapter(bool) instead of Python bool("false") == True
+    cfg_str_false = PIOGeneratorConfig(
+        avg_items_needed_per_order=3.0,
+        custom_options={"auto_generate_pios": "false"},
+    )
+    assert cfg_str_false.auto_generate_pios is False
+    assert cfg_str_false.effective_auto_generate_pios() is False
+
+    # Invalid boolean string in custom_options raises ValidationError
+    with pytest.raises(ValidationError):
+        PIOGeneratorConfig(
+            avg_items_needed_per_order=3.0,
+            custom_options={"auto_generate_pios": "invalid"},
+        )
+
+    # Explicit auto_generate_pios overrides conflicting custom_options and syncs it
+    cfg_explicit = PIOGeneratorConfig(
+        avg_items_needed_per_order=3.0,
+        auto_generate_pios=False,
+        custom_options={"auto_generate_pios": True, "other_key": 123},
+    )
+    assert cfg_explicit.auto_generate_pios is False
+    assert cfg_explicit.custom_options == {"auto_generate_pios": False, "other_key": 123}
+    assert cfg_explicit.effective_auto_generate_pios() is False
+
+    # model_copy update on auto_generate_pios takes effect even when custom_options holds synced value
+    cfg_copied = cfg_explicit.model_copy(update={"auto_generate_pios": True})
+    assert cfg_copied.effective_auto_generate_pios() is True
+
+    # Post-load mutation of custom_options["auto_generate_pios"] also takes effect
+    cfg_mutated = PIOGeneratorConfig(avg_items_needed_per_order=3.0)
+    assert cfg_mutated.effective_auto_generate_pios() is True
+    cfg_mutated.custom_options["auto_generate_pios"] = False
+    assert cfg_mutated.effective_auto_generate_pios() is False
+
+    cfg_legacy.custom_options["auto_generate_pios"] = True
+    assert cfg_legacy.effective_auto_generate_pios() is True
+
+
+def test_exact_order_line_and_order_spec_validation():
+    line = ExactOrderLineSpec(item_number="  SKU-001  ", cases_needed=3)
+    assert line.item_number == "SKU-001"
+    assert line.cases_needed == 3
+
+    for bad_item in ["", "   ", "\t\n"]:
+        with pytest.raises(ValidationError):
+            ExactOrderLineSpec(item_number=bad_item, cases_needed=1)
+
+    for bad_cases in [0, -2]:
+        with pytest.raises(ValidationError):
+            ExactOrderLineSpec(item_number="SKU-001", cases_needed=bad_cases)
+
+    order = ExactOrderSpec(
+        lines=[line],
+        simultaneous_items_picked=1,
+        planned_start_lead_time_s=0.0,
+        staging_slack_time_s=0.5,
+    )
+    assert len(order.lines) == 1
+    assert order.simultaneous_items_picked == 1
+    assert order.planned_start_lead_time_s == 0.0
+    assert order.staging_slack_time_s == 0.5
+
+    with pytest.raises(ValidationError):
+        ExactOrderSpec(lines=[])
+    with pytest.raises(ValidationError):
+        ExactOrderSpec(lines=[line], simultaneous_items_picked=0)
+    with pytest.raises(ValidationError):
+        ExactOrderSpec(lines=[line], planned_start_lead_time_s=-1.0)
+    with pytest.raises(ValidationError):
+        ExactOrderSpec(lines=[line], staging_slack_time_s=0.0)
+
+
+def test_pio_generator_exact_mode_and_wave_queue_validation():
+    sample_order = ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-001", cases_needed=2)])
+
+    # exact_repeat requires non-empty exact_orders when auto_generate_pios is True
+    with pytest.raises(ValidationError, match="exact_orders"):
+        PIOGeneratorConfig(avg_items_needed_per_order=2.0, auto_mode="exact_repeat")
+
+    # Passes when auto_generate_pios is False (explicit or legacy custom_options)
+    cfg_repeat_disabled = PIOGeneratorConfig(
+        avg_items_needed_per_order=2.0,
+        auto_mode="exact_repeat",
+        auto_generate_pios=False,
+    )
+    assert cfg_repeat_disabled.auto_mode == "exact_repeat"
+
+    cfg_repeat_legacy_disabled = PIOGeneratorConfig(
+        avg_items_needed_per_order=2.0,
+        auto_mode="exact_repeat",
+        custom_options={"auto_generate_pios": False},
+    )
+    assert cfg_repeat_legacy_disabled.auto_generate_pios is False
+
+    # exact_queue requires non-empty exact_wave_queue when auto_generate_pios is True
+    with pytest.raises(ValidationError, match="exact_wave_queue"):
+        PIOGeneratorConfig(avg_items_needed_per_order=2.0, auto_mode="exact_queue")
+
+    cfg_queue_disabled = PIOGeneratorConfig(
+        avg_items_needed_per_order=2.0,
+        auto_mode="exact_queue",
+        auto_generate_pios=False,
+    )
+    assert cfg_queue_disabled.auto_mode == "exact_queue"
+
+    # Empty inner waves are always rejected regardless of auto_generate_pios
+    with pytest.raises(ValidationError, match="empty waves"):
+        PIOGeneratorConfig(
+            avg_items_needed_per_order=2.0,
+            auto_mode="exact_queue",
+            exact_wave_queue=[[sample_order], []],
+        )
+    with pytest.raises(ValidationError, match="empty waves"):
+        PIOGeneratorConfig(
+            avg_items_needed_per_order=2.0,
+            auto_generate_pios=False,
+            exact_wave_queue=[[]],
+        )
+
+    # auto_wave_batch_size and queue_exhausted_behavior bounds
+    cfg_valid_exact = PIOGeneratorConfig(
+        avg_items_needed_per_order=2.0,
+        auto_wave_batch_size=3,
+        auto_mode="exact_queue",
+        exact_wave_queue=[[sample_order]],
+        queue_exhausted_behavior="fallback_statistical",
+    )
+    assert cfg_valid_exact.auto_wave_batch_size == 3
+    assert cfg_valid_exact.queue_exhausted_behavior == "fallback_statistical"
+
+    with pytest.raises(ValidationError):
+        PIOGeneratorConfig(avg_items_needed_per_order=2.0, auto_wave_batch_size=0)
+
+
+def test_warehouse_config_exact_orders_cross_field_validation():
+    # Valid exact_orders and exact_wave_queue pass
+    cfg_dict = make_valid_config_dict()
+    cfg_dict["pio_generator"]["auto_mode"] = "exact_repeat"
+    cfg_dict["pio_generator"]["exact_orders"] = [
+        {"lines": [{"item_number": "SKU-001", "cases_needed": 4}], "simultaneous_items_picked": 1}
+    ]
+    cfg_dict["pio_generator"]["exact_wave_queue"] = [
+        [{"lines": [{"item_number": "SKU-001", "cases_needed": 2}]}]
+    ]
+    cfg = WarehouseConfig.model_validate(cfg_dict)
+    assert len(cfg.pio_generator.exact_orders) == 1
+    assert len(cfg.pio_generator.exact_wave_queue) == 1
+
+    # Unknown SKU in exact_orders raises ValidationError
+    bad_repeat_dict = make_valid_config_dict()
+    bad_repeat_dict["pio_generator"]["auto_mode"] = "exact_repeat"
+    bad_repeat_dict["pio_generator"]["exact_orders"] = [
+        {"lines": [{"item_number": "SKU-UNKNOWN", "cases_needed": 1}]}
+    ]
+    with pytest.raises(ValidationError, match="unknown SKU 'SKU-UNKNOWN'"):
+        WarehouseConfig.model_validate(bad_repeat_dict)
+
+    # Unknown SKU in exact_wave_queue raises ValidationError
+    bad_queue_dict = make_valid_config_dict()
+    bad_queue_dict["pio_generator"]["auto_mode"] = "exact_queue"
+    bad_queue_dict["pio_generator"]["exact_wave_queue"] = [
+        [{"lines": [{"item_number": "SKU-MISSING", "cases_needed": 2}]}]
+    ]
+    with pytest.raises(ValidationError, match="unknown SKU 'SKU-MISSING'"):
+        WarehouseConfig.model_validate(bad_queue_dict)
+
+    # Single-case weight exceeding target_outbound_cubature max_weight_kg raises ValidationError
+    heavy_case_dict = make_valid_config_dict()
+    heavy_case_dict["cubatures"][0]["max_weight_kg"] = 4.0  # SKU-001 is 5.0 kg/case
+    heavy_case_dict["pio_generator"]["auto_mode"] = "exact_repeat"
+    heavy_case_dict["pio_generator"]["exact_orders"] = [
+        {"lines": [{"item_number": "SKU-001", "cases_needed": 1}]}
+    ]
+    with pytest.raises(ValidationError, match="single-case weight.*exceeds target outbound cubature"):
+        WarehouseConfig.model_validate(heavy_case_dict)
+
+    # Single-case volume exceeding target_outbound_cubature max_load_volume_m3 raises ValidationError
+    vol_case_dict = make_valid_config_dict()
+    vol_case_dict["cubatures"].append(
+        {
+            "name": "CUB-SMALL-OUTBOUND",
+            "loading_aid_code": "TRAY-STD",
+            "max_base_area_m2": 0.24,
+            "max_height_m": 0.35,
+            "max_total_volume_m3": 0.05,
+            "max_load_volume_m3": 0.005,  # SKU-001 case is 0.009 m3
+            "max_weight_kg": 35.0,
+        }
+    )
+    vol_case_dict["pio_generator"]["target_outbound_cubature"] = "CUB-SMALL-OUTBOUND"
+    vol_case_dict["pio_generator"]["auto_mode"] = "exact_queue"
+    vol_case_dict["pio_generator"]["exact_wave_queue"] = [
+        [{"lines": [{"item_number": "SKU-001", "cases_needed": 1}]}]
+    ]
+    with pytest.raises(ValidationError, match="single-case volume.*exceeds target outbound cubature"):
+        WarehouseConfig.model_validate(vol_case_dict)
 
