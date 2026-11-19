@@ -79,6 +79,18 @@ export type OrderLifecycleStage =
 
 export type OrderStageStatus = 'PENDING' | 'ACTIVE' | 'COMPLETED' | 'BLOCKED';
 
+export type AutoGenerationMode = 'statistical' | 'exact_repeat' | 'exact_queue';
+
+export type ManualOrderGenerationMode = 'statistical' | 'exact';
+
+export type SKUCountDistribution = 'POISSON' | 'NORMAL' | 'FIXED';
+
+export type CasesPerItemDistribution = 'POISSON' | 'NORMAL' | 'UNIFORM' | 'FIXED';
+
+export type QueueExhaustedBehavior = 'stop' | 'fallback_statistical';
+
+export type OrderModalTab = 'manual' | 'auto';
+
 // =============================================================================
 // Inventory & Loading Unit DTOs
 // =============================================================================
@@ -324,11 +336,101 @@ export interface SimulationControlRequest {
   target_sim_time?: number;
 }
 
-export interface GenerateOrdersRequest {
-  count: number;
-  avg_items_needed?: number;
-  simultaneous_items_picked?: number;
+export interface ExactOrderLineSpec {
+  item_number: string;
+  cases_needed: number;
+}
+
+export interface ExactOrderSpec {
+  lines: ExactOrderLineSpec[];
+  simultaneous_items_picked?: number | null;
+  planned_start_lead_time_s?: number | null;
+  staging_slack_time_s?: number | null;
+}
+
+export interface AvailableCatalogItem {
+  item_number: string;
+  name: string;
+  abc_class: 'A' | 'B' | 'C';
+  weight_kg_per_case: number;
+  default_pkv_code: string;
+  cases_per_layer: number;
+  layers_per_pallet: number;
+  case_volume_m3: number;
+}
+
+export interface TargetCubatureSummary {
+  name: string;
+  loading_aid_code: string;
+  max_load_volume_m3: number;
+  max_weight_kg: number;
+}
+
+export interface PIOConfigResponse {
+  profile_id: string;
+  state_id: string;
+  sim_time: number;
+  auto_generate_pios: boolean;
+  auto_mode: AutoGenerationMode;
+  auto_wave_batch_size: number | null;
+  order_arrival_interval_s: number;
+  strategy_name: string;
+  avg_items_needed_per_order: number;
+  sku_count_distribution: SKUCountDistribution;
+  avg_cases_per_item: number;
+  cases_per_item_distribution: CasesPerItemDistribution;
+  simultaneous_items_picked: number;
+  planned_start_lead_time_s: number;
+  staging_slack_time_s: number;
+  target_outbound_cubature: string;
+  random_seed: number;
+  custom_options: Record<string, unknown>;
+  exact_orders: ExactOrderSpec[];
+  exact_wave_queue: ExactOrderSpec[][];
+  queue_exhausted_behavior: QueueExhaustedBehavior;
+  exact_wave_cursor: number;
+  remaining_exact_waves: number;
+  next_wave_sim_time: number | null;
+  target_cubature: TargetCubatureSummary;
+  available_items: AvailableCatalogItem[];
+  snapshot?: WarehouseSnapshotPayload | null;
+}
+
+export interface UpdatePIOConfigRequest {
+  auto_generate_pios?: boolean;
+  auto_mode?: AutoGenerationMode;
+  auto_wave_batch_size?: number | null;
+  order_arrival_interval_s?: number;
+  strategy_name?: string;
+  avg_items_needed_per_order?: number;
+  sku_count_distribution?: SKUCountDistribution;
   avg_cases_per_item?: number;
+  cases_per_item_distribution?: CasesPerItemDistribution;
+  simultaneous_items_picked?: number;
+  planned_start_lead_time_s?: number;
+  staging_slack_time_s?: number;
+  target_outbound_cubature?: string;
+  random_seed?: number;
+  custom_options?: Record<string, unknown>;
+  exact_orders?: ExactOrderSpec[];
+  exact_wave_queue?: ExactOrderSpec[][];
+  queue_exhausted_behavior?: QueueExhaustedBehavior;
+  reset_exact_wave_cursor?: boolean | null;
+  reschedule_pending_wave?: boolean;
+}
+
+export interface GenerateOrdersRequest {
+  count?: number;
+  mode?: ManualOrderGenerationMode;
+  strategy_name?: string;
+  avg_items_needed?: number;
+  sku_count_distribution?: SKUCountDistribution;
+  avg_cases_per_item?: number;
+  cases_per_item_distribution?: CasesPerItemDistribution;
+  simultaneous_items_picked?: number;
+  planned_start_lead_time_s?: number;
+  staging_slack_time_s?: number;
+  exact_orders?: ExactOrderSpec[];
 }
 
 export interface GenerateOrdersResponse {
