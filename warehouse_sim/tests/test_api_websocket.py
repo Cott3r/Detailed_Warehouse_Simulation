@@ -208,6 +208,9 @@ def test_ws_corridor_lane_telemetry_and_high_speed_toggle(client: TestClient) ->
                 json={"count": 10},
             )
             assert gen_resp.status_code == 200
+            gen_ws_snap = WarehouseSnapshotPayload.model_validate(ws.receive_json())
+            assert gen_ws_snap.state_id == initial.state_id
+            assert gen_ws_snap.mode == "LIVE"
 
             observed_transit = False
             for _ in range(30):
@@ -262,6 +265,9 @@ def test_ws_high_throughput_warehouse_lane_telemetry(client: TestClient) -> None
                 json={"count": 10},
             )
             assert gen_resp.status_code == 200
+            gen_ws_snap = WarehouseSnapshotPayload.model_validate(ws.receive_json())
+            assert gen_ws_snap.state_id == initial.state_id
+            assert gen_ws_snap.mode == "LIVE"
 
             ws.send_json({"action": "set_speed", "speed": 10000.0})
             speed_snap = WarehouseSnapshotPayload.model_validate(ws.receive_json())

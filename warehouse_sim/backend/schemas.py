@@ -6,12 +6,16 @@ from datetime import datetime
 from typing import Any, Literal, Optional
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
+from warehouse_sim.src.config_schema import ExactOrderLineSpec, ExactOrderSpec
 from warehouse_sim.src.models import OrderStatus, SimulationRunStatus, StationVisualStatus
 from warehouse_sim.src.services.sim_service import (
+    AvailableCatalogItemDTO,
     CheckpointSummaryDTO,
+    PIOConfigSnapshot,
     StateSummaryDTO,
+    TargetCubatureSummaryDTO,
     WarehouseMetricsSnapshot,
 )
 from warehouse_sim.src.simulation.recorder import (
@@ -63,13 +67,246 @@ class SimulationControlRequest(BaseModel):
     target_sim_time: Optional[float] = None
 
 
+class ExactOrderLineSchema(BaseModel):
+    """Wire specification for a single SKU line in an exact Picking Order."""
+
+    item_number: str = Field(..., min_length=1)
+    cases_needed: int = Field(..., ge=1)
+
+    @field_validator("item_number")
+    @classmethod
+    def validate_item_number_not_blank(cls, value: str) -> str:
+        """Normalize SKU item_number whitespace and reject blank identifiers."""
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("item_number must not be blank")
+        return stripped
+
+
+class ExactOrderSpecSchema(BaseModel):
+    """Wire specification for an exact Picking Order with optional timing overrides."""
+
+    lines: list[ExactOrderLineSchema] = Field(..., min_length=1)
+    simultaneous_items_picked: Optional[int] = Field(default=None, ge=1)
+    planned_start_lead_time_s: Optional[float] = Field(default=None, ge=0.0)
+    staging_slack_time_s: Optional[float] = Field(default=None, gt=0.0)
+
+    def to_core_spec(self) -> ExactOrderSpec:
+        """Convert this wire schema into a core ExactOrderSpec without dropping fields."""
+        return ExactOrderSpec(
+            lines=[
+                ExactOrderLineSpec(
+                    item_number=line.item_number,
+                    cases_needed=line.cases_needed,
+                )
+                for line in self.lines
+            ],
+            simultaneous_items_picked=self.simultaneous_items_picked,
+            planned_start_lead_time_s=self.planned_start_lead_time_s,
+            staging_slack_time_s=self.staging_slack_time_s,
+        )
+
+    @classmethod
+    def from_core_spec(cls, spec: ExactOrderSpec) -> ExactOrderSpecSchema:
+        """Build a wire schema from a core ExactOrderSpec preserving all fields."""
+        return cls(
+            lines=[
+                ExactOrderLineSchema(
+                    item_number=line.item_number,
+                    cases_needed=line.cases_needed,
+                )
+                for line in spec.lines
+            ],
+            simultaneous_items_picked=spec.simultaneous_items_picked,
+            planned_start_lead_time_s=spec.planned_start_lead_time_s,
+            staging_slack_time_s=spec.staging_slack_time_s,
+        )
+
+
+class AvailableCatalogItemSchema(BaseModel):
+    """Catalog SKU metadata exposed for client order builders and cubature checks."""
+
+    item_number: str
+    name: str
+    abc_class: Literal["A", "B", "C"]
+    weight_kg_per_case: float
+    default_pkv_code: str
+    cases_per_layer: int
+    layers_per_pallet: int
+    case_volume_m3: float
+
+
+class TargetCubatureSummarySchema(BaseModel):
+    """Target outbound loading unit cubature limits for order generation."""
+
+    name: str
+    loading_aid_code: str
+    max_load_volume_m3: float
+    max_weight_kg: float
+
+
+class PIOConfigResponse(BaseModel):
+    """Flat REST payload representing live PIO configuration, wave state, and catalog."""
+
+    profile_id: str
+    state_id: UUID
+    sim_time: float
+    auto_generate_pios: bool
+    auto_mode: Literal["statistical", "exact_repeat", "exact_queue"]
+    auto_wave_batch_size: Optional[int] = None
+    order_arrival_interval_s: float
+    strategy_name: str
+    avg_items_needed_per_order: float
+    sku_count_distribution: Literal["POISSON", "NORMAL", "FIXED"]
+    avg_cases_per_item: float
+    cases_per_item_distribution: Literal["POISSON", "NORMAL", "UNIFORM", "FIXED"]
+    simultaneous_items_picked: int
+    planned_start_lead_time_s: float
+    staging_slack_time_s: float
+    target_outbound_cubature: str
+    random_seed: int
+    custom_options: dict[str, Any] = Field(default_factory=dict)
+    exact_orders: list[ExactOrderSpecSchema] = Field(default_factory=list)
+    exact_wave_queue: list[list[ExactOrderSpecSchema]] = Field(default_factory=list)
+    queue_exhausted_behavior: Literal["stop", "fallback_statistical"]
+    exact_wave_cursor: int
+    remaining_exact_waves: int
+    next_wave_sim_time: Optional[float] = None
+    target_cubature: TargetCubatureSummarySchema
+    available_items: list[AvailableCatalogItemSchema] = Field(default_factory=list)
+    snapshot: Optional[WarehouseSnapshotPayload] = None
+
+    @classmethod
+    def from_dto(
+        cls,
+        profile_id: str,
+        dto: PIOConfigSnapshot,
+        snapshot: Optional[WarehouseSnapshotPayload] = None,
+    ) -> PIOConfigResponse:
+        """Map a SimulationManager PIOConfigSnapshot DTO into a flat REST response."""
+        cfg = dto.pio_config
+        return cls(
+            profile_id=profile_id,
+            state_id=dto.state_id,
+            sim_time=dto.sim_time,
+            auto_generate_pios=cfg.effective_auto_generate_pios(),
+            auto_mode=cfg.auto_mode,
+            auto_wave_batch_size=cfg.auto_wave_batch_size,
+            order_arrival_interval_s=cfg.order_arrival_interval_s,
+            strategy_name=cfg.strategy_name,
+            avg_items_needed_per_order=cfg.avg_items_needed_per_order,
+            sku_count_distribution=cfg.sku_count_distribution,
+            avg_cases_per_item=cfg.avg_cases_per_item,
+            cases_per_item_distribution=cfg.cases_per_item_distribution,
+            simultaneous_items_picked=cfg.simultaneous_items_picked,
+            planned_start_lead_time_s=cfg.planned_start_lead_time_s,
+            staging_slack_time_s=cfg.staging_slack_time_s,
+            target_outbound_cubature=cfg.target_outbound_cubature,
+            random_seed=cfg.random_seed,
+            custom_options=dict(cfg.custom_options),
+            exact_orders=[
+                ExactOrderSpecSchema.from_core_spec(spec) for spec in cfg.exact_orders
+            ],
+            exact_wave_queue=[
+                [ExactOrderSpecSchema.from_core_spec(spec) for spec in wave]
+                for wave in cfg.exact_wave_queue
+            ],
+            queue_exhausted_behavior=cfg.queue_exhausted_behavior,
+            exact_wave_cursor=dto.exact_wave_cursor,
+            remaining_exact_waves=dto.remaining_exact_waves,
+            next_wave_sim_time=dto.next_wave_sim_time,
+            target_cubature=TargetCubatureSummarySchema(
+                name=dto.target_cubature.name,
+                loading_aid_code=dto.target_cubature.loading_aid_code,
+                max_load_volume_m3=dto.target_cubature.max_load_volume_m3,
+                max_weight_kg=dto.target_cubature.max_weight_kg,
+            ),
+            available_items=[
+                AvailableCatalogItemSchema(
+                    item_number=item.item_number,
+                    name=item.name,
+                    abc_class=item.abc_class,
+                    weight_kg_per_case=item.weight_kg_per_case,
+                    default_pkv_code=item.default_pkv_code,
+                    cases_per_layer=item.cases_per_layer,
+                    layers_per_pallet=item.layers_per_pallet,
+                    case_volume_m3=item.case_volume_m3,
+                )
+                for item in dto.available_items
+            ],
+            snapshot=snapshot,
+        )
+
+
+class UpdatePIOConfigRequest(BaseModel):
+    """Partial or full runtime update payload for live PIO generator configuration."""
+
+    auto_generate_pios: Optional[bool] = None
+    auto_mode: Optional[Literal["statistical", "exact_repeat", "exact_queue"]] = None
+    auto_wave_batch_size: Optional[int] = Field(default=None, ge=1)
+    order_arrival_interval_s: Optional[float] = Field(default=None, gt=0.0)
+    strategy_name: Optional[str] = None
+    avg_items_needed_per_order: Optional[float] = Field(default=None, gt=0.0)
+    sku_count_distribution: Optional[Literal["POISSON", "NORMAL", "FIXED"]] = None
+    avg_cases_per_item: Optional[float] = Field(default=None, gt=0.0)
+    cases_per_item_distribution: Optional[
+        Literal["POISSON", "NORMAL", "UNIFORM", "FIXED"]
+    ] = None
+    simultaneous_items_picked: Optional[int] = Field(default=None, ge=1)
+    planned_start_lead_time_s: Optional[float] = Field(default=None, ge=0.0)
+    staging_slack_time_s: Optional[float] = Field(default=None, gt=0.0)
+    target_outbound_cubature: Optional[str] = None
+    random_seed: Optional[int] = None
+    custom_options: Optional[dict[str, Any]] = None
+    exact_orders: Optional[list[ExactOrderSpecSchema]] = None
+    exact_wave_queue: Optional[list[list[ExactOrderSpecSchema]]] = None
+    queue_exhausted_behavior: Optional[Literal["stop", "fallback_statistical"]] = None
+    reset_exact_wave_cursor: Optional[bool] = None
+    reschedule_pending_wave: bool = True
+
+    @model_validator(mode="after")
+    def validate_update_fields(self) -> UpdatePIOConfigRequest:
+        """Reject explicit null values on non-nullable fields and empty inner wave entries."""
+        nullable_fields = {"auto_wave_batch_size", "reset_exact_wave_cursor"}
+        for field_name in self.model_fields_set:
+            if field_name not in nullable_fields and getattr(self, field_name) is None:
+                raise ValueError(f"Field '{field_name}' cannot be null.")
+
+        if self.exact_wave_queue is not None and any(
+            len(wave) == 0 for wave in self.exact_wave_queue
+        ):
+            raise ValueError("exact_wave_queue must not contain empty waves")
+
+        return self
+
+
 class GenerateOrdersRequest(BaseModel):
     """Payload to dynamically generate a batch of Picking Orders (PIOs)."""
 
-    count: int = Field(default=5, ge=1)
+    count: Optional[int] = Field(default=5, ge=1)
     avg_items_needed: Optional[float] = Field(default=None, gt=0.0)
     simultaneous_items_picked: Optional[int] = Field(default=None, ge=1)
     avg_cases_per_item: Optional[float] = Field(default=None, gt=0.0)
+    mode: Optional[Literal["statistical", "exact"]] = None
+    strategy_name: Optional[str] = None
+    sku_count_distribution: Optional[Literal["POISSON", "NORMAL", "FIXED"]] = None
+    cases_per_item_distribution: Optional[
+        Literal["POISSON", "NORMAL", "UNIFORM", "FIXED"]
+    ] = None
+    planned_start_lead_time_s: Optional[float] = Field(default=None, ge=0.0)
+    staging_slack_time_s: Optional[float] = Field(default=None, gt=0.0)
+    exact_orders: Optional[list[ExactOrderSpecSchema]] = None
+
+    @model_validator(mode="after")
+    def validate_generation_mode(self) -> GenerateOrdersRequest:
+        """Enforce mode and exact_orders consistency for manual order batch generation."""
+        if self.exact_orders is not None and len(self.exact_orders) == 0:
+            raise ValueError("exact_orders must contain at least one order specification.")
+        if self.mode == "exact" and not self.exact_orders:
+            raise ValueError("exact_orders is required when mode='exact'.")
+        if self.mode == "statistical" and self.exact_orders is not None:
+            raise ValueError("exact_orders cannot be provided when mode='statistical'.")
+        return self
 
 
 class GenerateOrdersResponse(BaseModel):
@@ -254,9 +491,18 @@ __all__ = [
     "StateSummaryDTO",
     "CheckpointSummaryDTO",
     "WarehouseMetricsSnapshot",
+    "PIOConfigSnapshot",
+    "AvailableCatalogItemDTO",
+    "TargetCubatureSummaryDTO",
     # Backend REST / WS models
     "LoadProfileRequest",
     "SimulationControlRequest",
+    "ExactOrderLineSchema",
+    "ExactOrderSpecSchema",
+    "AvailableCatalogItemSchema",
+    "TargetCubatureSummarySchema",
+    "PIOConfigResponse",
+    "UpdatePIOConfigRequest",
     "GenerateOrdersRequest",
     "GenerateOrdersResponse",
     "SavedStateItem",
