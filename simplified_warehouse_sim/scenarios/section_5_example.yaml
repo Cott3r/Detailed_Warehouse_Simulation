@@ -1,0 +1,170 @@
+schema_version: "1.0"
+name: "section_5_example"
+description: "Canonical Section 5.1/5.2 SKU_A/SKU_B single-shot reference scenario from warehouse_solver_interface_requirements.md."
+mode: "single_shot"
+
+inbound:
+  run_metadata:
+    run_id: "OPT-2026-11-18T08:00:00Z"
+    solver_strategy: "MILP"
+    time_limit_seconds: 60
+
+  horizon:
+    t_max: 4
+    t_bucket_duration: 15.0
+
+  warehouse_config:
+    total_capacity_s: 150
+    safety_limit_s_lim: 100
+    max_stations_a: 4
+    max_station_spread_z_delta: 1
+
+  policy:
+    objective_weights: [0.05, 0.65, 0.15, 0.15]
+    alpha_1_normal_penalty: 0.1
+    alpha_2_safety_penalty: 5.0
+    strict_deadline_mode: false
+
+  items:
+    SKU_A:
+      layer_proc_time_l: 2.5
+      max_pallets_per_bucket_k: 2
+      cases_per_pallet_cpp: 40
+      cases_per_layer_cpl: 8
+      initial_inventory_i0: 16
+      pio_demand_o:
+        "1": 8
+        "2": 24
+        "3": 16
+        "4": 24
+    SKU_B:
+      layer_proc_time_l: 3.0
+      max_pallets_per_bucket_k: 2
+      cases_per_pallet_cpp: 36
+      cases_per_layer_cpl: 6
+      initial_inventory_i0: 12
+      pio_demand_o:
+        "1": 12
+        "2": 18
+        "3": 24
+        "4": 18
+
+reference_outbound:
+  run_metadata:
+    run_id: "OPT-2026-11-18T08:00:00Z"
+    status: "OPTIMAL"
+    # Kept at 1.54 from Section 5.2 per ADR-V4-07 (enforce_objective_match: false below).
+    objective_value_j: 1.54
+    solve_time_seconds: 0.08
+
+  station_schedule:
+    min_active_stations: 2
+    max_active_stations: 2
+    active_stations_z:
+      "1": 2
+      "2": 2
+      "3": 2
+      "4": 2
+
+  reserve_utilization:
+    # Physically consistent values matching sum_i I_{i,t} = [22.0, 16.0, 16.0, 16.0]
+    # (correcting the illustrative 24.0/18.0/18.0 typo in Section 5.2 text while keeping J=1.54 per ADR-V4-07).
+    normal_utilization_theta1:
+      "1": 22.0
+      "2": 16.0
+      "3": 16.0
+      "4": 16.0
+    excess_utilization_theta2:
+      "1": 0.0
+      "2": 0.0
+      "3": 0.0
+      "4": 0.0
+
+  item_schedules:
+    SKU_A:
+      completed_layers_n:
+        "1": 1
+        "2": 3
+        "3": 2
+        "4": 3
+      replenished_cases_r:
+        "1": 8
+        "2": 24
+        "3": 16
+        "4": 24
+      full_pallets_p_full:
+        "1": 0
+        "2": 0
+        "3": 0
+        "4": 0
+      partial_pallets_p_part:
+        "1": 1
+        "2": 1
+        "3": 1
+        "4": 1
+      partial_pallet_layers_n_part:
+        "1": 1
+        "2": 3
+        "3": 2
+        "4": 3
+      effective_workload_w:
+        "1": 1.0
+        "2": 3.0
+        "3": 2.0
+        "4": 3.0
+      on_hand_inventory_i:
+        "1": 16.0
+        "2": 16.0
+        "3": 16.0
+        "4": 16.0
+      backlog_delta:
+        "1": 0.0
+        "2": 0.0
+        "3": 0.0
+        "4": 0.0
+
+    SKU_B:
+      completed_layers_n:
+        "1": 1
+        "2": 2
+        "3": 4
+        "4": 3
+      replenished_cases_r:
+        "1": 6
+        "2": 12
+        "3": 24
+        "4": 18
+      full_pallets_p_full:
+        "1": 0
+        "2": 0
+        "3": 0
+        "4": 0
+      partial_pallets_p_part:
+        "1": 1
+        "2": 1
+        "3": 1
+        "4": 1
+      partial_pallet_layers_n_part:
+        "1": 1
+        "2": 2
+        "3": 4
+        "4": 3
+      effective_workload_w:
+        "1": 1.0
+        "2": 2.0
+        "3": 4.0
+        "4": 3.0
+      on_hand_inventory_i:
+        "1": 6.0
+        "2": 0.0
+        "3": 0.0
+        "4": 0.0
+      backlog_delta:
+        "1": 0.0
+        "2": 0.0
+        "3": 0.0
+        "4": 0.0
+
+solver:
+  kind: "static"
+  enforce_objective_match: false

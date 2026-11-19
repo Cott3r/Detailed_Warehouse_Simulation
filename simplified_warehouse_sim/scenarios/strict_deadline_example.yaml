@@ -1,0 +1,55 @@
+schema_version: "1.0"
+name: "strict_deadline_example"
+description: "Single-shot strict_deadline_mode scenario exercising High Bay pre-pull capacity ahead of a demand spike."
+mode: "single_shot"
+
+inbound:
+  run_metadata:
+    run_id: "STRICT-DEADLINE-001"
+    solver_strategy: "BASELINE"
+    time_limit_seconds: 30
+
+  horizon:
+    t_max: 4
+    t_bucket_duration: 15.0
+
+  warehouse_config:
+    total_capacity_s: 120
+    safety_limit_s_lim: 70
+    max_stations_a: 3
+    max_station_spread_z_delta: 1
+
+  policy:
+    objective_weights: [0.10, 0.60, 0.15, 0.15]
+    alpha_1_normal_penalty: 0.1
+    alpha_2_safety_penalty: 4.0
+    strict_deadline_mode: true
+
+  items:
+    SKU_URGENT:
+      layer_proc_time_l: 2.5
+      max_pallets_per_bucket_k: 1
+      cases_per_pallet_cpp: 32
+      cases_per_layer_cpl: 8
+      initial_inventory_i0: 8
+      pio_demand_o:
+        "1": 8
+        "2": 16
+        "3": 48
+        "4": 16
+    SKU_BUFFER:
+      layer_proc_time_l: 3.0
+      max_pallets_per_bucket_k: 2
+      cases_per_pallet_cpp: 24
+      cases_per_layer_cpl: 6
+      initial_inventory_i0: 12
+      pio_demand_o:
+        "1": 6
+        "2": 18
+        "3": 12
+        "4": 24
+
+solver:
+  kind: "baseline"
+  baseline_status: "FEASIBLE"
+  enforce_objective_match: true

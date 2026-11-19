@@ -1,0 +1,63 @@
+schema_version: "1.0"
+name: "rolling_horizon_example"
+description: "Multi-step rolling-horizon scenario exercising both LPP_i == 1 partial-pallet zero-fixing and LPP_i > 1 partial pallets."
+mode: "rolling_horizon"
+
+inbound:
+  run_metadata:
+    run_id: "RH-EXAMPLE-001"
+    solver_strategy: "BASELINE"
+    time_limit_seconds: 30
+
+  horizon:
+    t_max: 4
+    t_bucket_duration: 15.0
+
+  warehouse_config:
+    total_capacity_s: 150
+    safety_limit_s_lim: 90
+    max_stations_a: 4
+    max_station_spread_z_delta: 1
+
+  policy:
+    objective_weights: [0.05, 0.65, 0.15, 0.15]
+    alpha_1_normal_penalty: 0.1
+    alpha_2_safety_penalty: 5.0
+    strict_deadline_mode: false
+
+  items:
+    SKU_SINGLE_LAYER:
+      layer_proc_time_l: 3.0
+      max_pallets_per_bucket_k: 2
+      cases_per_pallet_cpp: 10
+      cases_per_layer_cpl: 10
+      initial_inventory_i0: 10
+      pio_demand_o:
+        "1": 10
+        "2": 10
+        "3": 20
+        "4": 10
+    SKU_MULTI_LAYER:
+      layer_proc_time_l: 2.5
+      max_pallets_per_bucket_k: 2
+      cases_per_pallet_cpp: 32
+      cases_per_layer_cpl: 8
+      initial_inventory_i0: 16
+      pio_demand_o:
+        "1": 8
+        "2": 24
+        "3": 16
+        "4": 24
+
+rolling_horizon:
+  execution_buckets: 2
+  steps: 3
+  zero_pad_future_demand: false
+  future_demand:
+    SKU_SINGLE_LAYER: [10, 10, 20, 10, 10, 20, 10, 10]
+    SKU_MULTI_LAYER: [8, 24, 16, 24, 16, 8, 24, 16]
+
+solver:
+  kind: "baseline"
+  baseline_status: "FEASIBLE"
+  enforce_objective_match: true
