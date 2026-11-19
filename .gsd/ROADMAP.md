@@ -1,6 +1,6 @@
 # ROADMAP.md
 
-> **Current Phase**: Phase 2 (Complete)
+> **Current Phase**: Phase 3 (Complete)
 > **Milestone**: `v4.0` — Simplified Warehouse Simulator (`./simplified_warehouse_sim`)
 
 ## Archived Milestones
@@ -12,7 +12,7 @@
 - [x] Pydantic v2 Inbound (Section 5.1) & Outbound (Section 5.2) schemas, Section 2.5 pre-computation ($CO_{i,t}, NS_{i,t}^{pre}$), and all 5 Section 4 pre-flight validation checks with structured error codes
 - [x] Outbound schedule verifier enforcing all Section 3 physical/mathematical constraints and evaluating objective $J$
 - [x] Discrete time-bucket simulation engine supporting both single-shot ($1..T_{max}$) and rolling-horizon ($M \le T_{max}$ buckets/step) state evolution
-- [ ] External Python optimizer CLI adapter (`CLISolverAdapter`) + deterministic test/static adapters + rolling-horizon orchestrator
+- [x] External Python optimizer CLI adapter (`CLISolverAdapter`) + deterministic test/static adapters + rolling-horizon orchestrator
 - [ ] CLI runner, Section 5.1/5.2 reference scenarios, and comprehensive `pytest` verification suite under `./simplified_warehouse_sim`
 
 ## Phases
@@ -28,7 +28,7 @@
 **Requirements**: `REQ-V4-04`, `REQ-V4-05`
 
 ### Phase 3: External CLI Optimizer Adapter & Rolling-Horizon Orchestrator
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 **Objective**: Implement the subprocess-based `CLISolverAdapter` for invoking the external Python optimizer via CLI, static JSON / deterministic stub adapters for standalone verification, and the end-to-end rolling-horizon orchestrator.
 **Requirements**: `REQ-V4-06`, `REQ-V4-07`
 
