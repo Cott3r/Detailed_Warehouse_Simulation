@@ -133,6 +133,8 @@ class SimulationState(SQLModel, table=True):
     hours_of_supply: float = Field(default=0.0, ge=0.0)
     master_seed: int = Field(default=42)
     rng_state_json: str = Field(default="{}")
+    pio_config_json: str = Field(default="{}")
+    exact_wave_cursor: int = Field(default=0, ge=0)
     next_entity_seq: int = Field(default=1, ge=1)
     next_event_seq: int = Field(default=1, ge=1)
     state_digest: str = Field(default="")

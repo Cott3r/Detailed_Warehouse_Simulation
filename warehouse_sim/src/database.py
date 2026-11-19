@@ -97,6 +97,18 @@ class DatabaseManager:
                     if columns and "lane_index" not in columns:
                         conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN lane_index INTEGER")
 
+                simstate_result = conn.exec_driver_sql("PRAGMA table_info(simulationstate)")
+                simstate_columns = [row[1] for row in simstate_result.fetchall()]
+                if simstate_columns:
+                    if "pio_config_json" not in simstate_columns:
+                        conn.exec_driver_sql(
+                            "ALTER TABLE simulationstate ADD COLUMN pio_config_json TEXT NOT NULL DEFAULT '{}'"
+                        )
+                    if "exact_wave_cursor" not in simstate_columns:
+                        conn.exec_driver_sql(
+                            "ALTER TABLE simulationstate ADD COLUMN exact_wave_cursor INTEGER NOT NULL DEFAULT 0"
+                        )
+
     def get_session(self) -> Session:
         """Returns a new SQLModel Session."""
         return Session(self.engine, expire_on_commit=False)
@@ -523,6 +535,8 @@ class StateRepository:
             hours_of_supply=source_state.hours_of_supply,
             master_seed=source_state.master_seed,
             rng_state_json=source_state.rng_state_json,
+            pio_config_json=source_state.pio_config_json,
+            exact_wave_cursor=source_state.exact_wave_cursor,
             next_entity_seq=source_state.next_entity_seq,
             next_event_seq=source_state.next_event_seq,
             state_digest=source_state.state_digest,
@@ -637,6 +651,8 @@ class StateRepository:
         active_state.hours_of_supply = snapshot_state.hours_of_supply
         active_state.master_seed = snapshot_state.master_seed
         active_state.rng_state_json = snapshot_state.rng_state_json
+        active_state.pio_config_json = snapshot_state.pio_config_json
+        active_state.exact_wave_cursor = snapshot_state.exact_wave_cursor
         active_state.next_entity_seq = snapshot_state.next_entity_seq
         active_state.next_event_seq = snapshot_state.next_event_seq
         active_state.state_digest = snapshot_state.state_digest
@@ -945,9 +961,18 @@ class StateRepository:
             })
         ev_list.sort(key=lambda x: (x["sim_time"], x["priority"], x["sequence_id"]))
 
+        pio_cfg_obj: Any = {}
+        if state.pio_config_json:
+            try:
+                pio_cfg_obj = json.loads(state.pio_config_json)
+            except (json.JSONDecodeError, TypeError):
+                pio_cfg_obj = state.pio_config_json
+
         canonical_obj = {
             "sim_time": round(state.sim_time, 6),
             "rng_state_json": state.rng_state_json,
+            "pio_config": pio_cfg_obj,
+            "exact_wave_cursor": state.exact_wave_cursor,
             "next_entity_seq": state.next_entity_seq,
             "next_event_seq": state.next_event_seq,
             "storage_areas": sa_list,
