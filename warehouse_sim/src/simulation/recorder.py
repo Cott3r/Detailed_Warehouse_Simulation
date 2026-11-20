@@ -185,6 +185,8 @@ class SCPReserveZoneState(BaseModel):
     target_hours_of_supply: float
     health_level: Literal["EMERALD", "AMBER", "CRIMSON"]
     sku_tray_counts: Dict[str, int]
+    total_cases: int = 0
+    sku_case_counts: Dict[str, int] = Field(default_factory=dict)
     sample_trays: List[StationaryLUSummary]
 
 
@@ -196,6 +198,18 @@ class ShippingBufferZoneState(BaseModel):
     total_cases_shipped: int
     on_time_pct: float
     outbound_pallets: List[StationaryLUSummary]
+
+
+class ExtendedSimulationStatistics(BaseModel):
+    """Point-in-time snapshot of all 5 persisted extended simulation statistics."""
+
+    high_bay_pallets_total: int = 0
+    high_bay_pallets_by_item: Dict[str, int] = Field(default_factory=dict)
+    scp_reserve_cases_total: int = 0
+    scp_reserve_cases_by_item: Dict[str, int] = Field(default_factory=dict)
+    active_repacking_stations: int = 0
+    active_tpos: int = 0
+    active_picking_stations: int = 0
 
 
 class WarehouseSnapshotPayload(BaseModel):
@@ -217,6 +231,9 @@ class WarehouseSnapshotPayload(BaseModel):
     picking_stations: List[StationCardState]
     shipping_buffer_zone: ShippingBufferZoneState
     corridors: Dict[CorridorId, CorridorTelemetry]
+    extended_statistics: ExtendedSimulationStatistics = Field(
+        default_factory=ExtendedSimulationStatistics
+    )
 
 
 class TimelinePoint(BaseModel):
@@ -1158,6 +1175,62 @@ class MovementRecorder:
                 for ml in sorted_res_logs
             ]
 
+        # Resolve extended statistics: live entity state, persisted REPLAY sample, or MovementLog fallback
+        use_latest_sample = (
+            mode != "LIVE"
+            and latest_sample is not None
+            and not (not latest_sample.high_bay_pallets_by_item and hb_total_pallets > 0)
+        )
+        if mode == "LIVE":
+            ext_metrics = self._collect_extended_telemetry_metrics(
+                uow=uow,
+                state=state,
+                sim_time=T,
+                hb_area=areas.get(StorageAreaType.HIGH_BAY_RESERVE),
+                pr_trays=current_trays,
+            )
+            ext_hb_pallets_total = int(ext_metrics["high_bay_pallets"])
+            ext_hb_pallets_by_item = {
+                str(k): int(v)
+                for k, v in json.loads(ext_metrics["high_bay_pallets_by_item_json"]).items()
+            }
+            ext_scp_cases_total = int(ext_metrics["scp_reserve_cases"])
+            ext_scp_cases_by_item = {
+                str(k): int(v)
+                for k, v in json.loads(ext_metrics["scp_reserve_cases_by_item_json"]).items()
+            }
+            ext_active_repacking: Optional[int] = int(
+                ext_metrics["active_repacking_stations"]
+            )
+            ext_active_tpos: int = int(ext_metrics["active_tpos"])
+            ext_active_picking: Optional[int] = int(
+                ext_metrics["active_picking_stations"]
+            )
+        elif use_latest_sample:
+            ext_hb_pallets_total = latest_sample.high_bay_pallets_total
+            ext_hb_pallets_by_item = latest_sample.high_bay_pallets_by_item
+            ext_scp_cases_total = latest_sample.scp_reserve_cases_total
+            ext_scp_cases_by_item = latest_sample.scp_reserve_cases_by_item
+            ext_active_repacking = latest_sample.active_repacking_stations
+            ext_active_tpos = latest_sample.active_tpos
+            ext_active_picking = latest_sample.active_picking_stations
+        else:
+            ext_hb_pallets_by_item = {item.item_number: 0 for item in catalog_items}
+            for sb in sku_breakdown:
+                ext_hb_pallets_by_item[sb.item_number] = sb.pallet_count
+            ext_hb_pallets_total = sum(ext_hb_pallets_by_item.values())
+
+            ext_scp_cases_by_item = {item.item_number: 0 for item in catalog_items}
+            for ml in reserve_logs:
+                ext_scp_cases_by_item[ml.item_number] = (
+                    ext_scp_cases_by_item.get(ml.item_number, 0)
+                    + int(ml.quantity_cases or 0)
+                )
+            ext_scp_cases_total = sum(ext_scp_cases_by_item.values())
+            ext_active_repacking = None
+            ext_active_tpos = len(transit_logs)
+            ext_active_picking = None
+
         scp_reserve_zone = SCPReserveZoneState(
             current_trays=current_trays,
             inbound_reserved_trays=inbound_reserved,
@@ -1167,6 +1240,8 @@ class MovementRecorder:
             target_hours_of_supply=target_hos,
             health_level=health_level,
             sku_tray_counts=sku_tray_counts,
+            total_cases=ext_scp_cases_total,
+            sku_case_counts=ext_scp_cases_by_item,
             sample_trays=sample_trays,
         )
 
@@ -1347,6 +1422,25 @@ class MovementRecorder:
                 repacking_stations.append(card)
             else:
                 picking_stations.append(card)
+
+        if ext_active_repacking is None:
+            ext_active_repacking = sum(
+                1
+                for card in repacking_stations
+                if card.status
+                in (
+                    StationVisualStatus.REPACKING,
+                    StationVisualStatus.BLOCKED_BY_RESERVE_CAPACITY,
+                )
+                or card.active_order_id is not None
+            )
+        if ext_active_picking is None:
+            ext_active_picking = sum(
+                1
+                for card in picking_stations
+                if card.status == StationVisualStatus.PICKING
+                or card.active_order_id is not None
+            )
 
         # -------------------------------------------------------------
         # 5. Corridors Telemetry
@@ -1581,6 +1675,16 @@ class MovementRecorder:
                 queued_lus=q_lus,
             )
 
+        extended_statistics = ExtendedSimulationStatistics(
+            high_bay_pallets_total=ext_hb_pallets_total,
+            high_bay_pallets_by_item=ext_hb_pallets_by_item,
+            scp_reserve_cases_total=ext_scp_cases_total,
+            scp_reserve_cases_by_item=ext_scp_cases_by_item,
+            active_repacking_stations=ext_active_repacking,
+            active_tpos=ext_active_tpos,
+            active_picking_stations=ext_active_picking,
+        )
+
         return WarehouseSnapshotPayload(
             profile_id=profile_id_str,
             profile_name=profile_name,
@@ -1598,6 +1702,7 @@ class MovementRecorder:
             picking_stations=picking_stations,
             shipping_buffer_zone=shipping_buffer_zone,
             corridors=corridors_map,
+            extended_statistics=extended_statistics,
         )
 
     # -------------------------------------------------------------
@@ -1692,6 +1797,7 @@ class MovementRecorder:
 
 __all__ = [
     "CorridorTelemetry",
+    "ExtendedSimulationStatistics",
     "HighBayZoneState",
     "InTransitLU",
     "MovementRecorder",
