@@ -1,153 +1,184 @@
 ---
 phase: 1
-plan: "01"
+plan: 1
 wave: 1
 depends_on: []
 files_modified:
-  - warehouse_sim/backend/schemas.py
-  - warehouse_sim/src/services/sim_service.py
-  - warehouse_sim/backend/runtime.py
-  - warehouse_sim/tests/test_backend_schemas.py
-  - warehouse_sim/tests/test_sim_service.py
-  - warehouse_sim/tests/test_api_routes.py
+  - warehouse_sim/src/models.py
+  - warehouse_sim/src/database.py
+  - warehouse_sim/src/simulation/recorder.py
+  - warehouse_sim/tests/test_extended_statistics.py
 autonomous: true
 gap_closure: false
-
 must_haves:
   truths:
-    - "OrderTimelineStage exposes optional backward-compatible instance metadata (instance_id, label, entity_id, entity_code) defaulting to None."
-    - "SimulationManager.get_order_timeline emits one separate REPACKING OrderTimelineStage per linked RepackingOrder and one separate SHIPPING stage per Corridor D TransportOrder (plus a separate SHIPPED completion milestone) instead of collapsing them into [min(start), max(end)]."
-    - "All existing OrderTimelineItem summary fields (repacking_start_time, repacking_end_time, picking_start_time, picking_end_time, shipped_sim_time, linked_rpo_count, counts_by_stage) remain intact and consistent with emitted stage instances."
-    - "EntityInspectorDetail for PIO entities includes linked_rpos and shipping_tpos instance records in order_lineage so /orders drill-down shows individual RPO/TPO instances."
+    - "SimulationState and SimulationCheckpoint persist branch lineage fields (parent_state_id, parent_checkpoint_id) with backward-compatible None defaults."
+    - "TelemetrySample persists high_bay_pallets_by_item_json, scp_reserve_cases, scp_reserve_cases_by_item_json, active_repacking_stations, active_tpos, and active_picking_stations with backward-compatible defaults and parsed convenience properties."
+    - "DatabaseManager.create_db_and_tables() idempotently auto-migrates existing SQLite databases with all new columns and indexes on simulationstate, simulationcheckpoint, and telemetrysample."
+    - "MovementRecorder.record_telemetry_sample() accurately computes and persists all 5 extended statistics (per-item and total High Bay pallets, per-item and total SCP Reserve cases, active repacking stations, active TPOs, active picking stations) and surfaces them in TimelinePoint via get_timeline_response()."
   artifacts:
-    - "warehouse_sim/backend/schemas.py defines instance_id, label, entity_id, entity_code on OrderTimelineStage"
-    - "warehouse_sim/src/services/sim_service.py emits non-collapsed multi-instance stages in get_order_timeline"
-    - "warehouse_sim/backend/runtime.py attaches linked_rpos and shipping_tpos to PIO order_lineage"
-    - "warehouse_sim/tests/test_sim_service.py tests multi-RPO and multi-TPO non-collapsed timeline emission"
+    - "warehouse_sim/src/models.py defines lineage fields on SimulationState/SimulationCheckpoint and extended statistics fields/properties on TelemetrySample."
+    - "warehouse_sim/src/database.py upgrades legacy SQLite tables via PRAGMA table_info auto-migrations."
+    - "warehouse_sim/src/simulation/recorder.py populates extended statistics on TelemetrySample and TimelinePoint."
+    - "warehouse_sim/tests/test_extended_statistics.py verifies schema defaults, SQLite migrations, statistics calculation, and timeline response mapping."
   key_links:
-    - "sim_service.get_order_timeline constructs OrderTimelineStage objects using schemas.OrderTimelineStage with instance_id/label/entity_id/entity_code"
-    - "routes.get_order_timeline and runtime.inspect_entity surface the updated schemas and PIO lineage payloads"
+    - "MovementRecorder.record_telemetry_sample writes all 6 new TelemetrySample fields from state-scoped LoadingUnit/LoadingUnitItem, RepackingStation, and TransportOrder queries (with MovementLog fallbacks)."
+    - "MovementRecorder.get_timeline_response reads TelemetrySample properties and populates TimelinePoint extended fields."
 ---
 
-# Plan 1.1: Backend Schema & Multi-Instance Order Timeline Emission
+# Plan 1.1: Lineage & Telemetry Schemas, SQLite Auto-Migrations & Statistics Recording
 
 ## Objective
-Extend the backend `OrderTimelineStage` schema, `SimulationManager.get_order_timeline`, and PIO entity inspection payloads so that every linked `RepackingOrder` (`REPACKING`), `PICKING` span, Corridor D `SHIPPING` `TransportOrder`, and `SHIPPED` completion milestone is emitted as a distinct `OrderTimelineStage` instance with deterministic metadata (`instance_id`, `label`, `entity_id`, `entity_code`) rather than being collapsed into `[min(start), max(end)]` or dropped after the first TPO.
+Extend the SQLModel domain schemas (`SimulationState`, `SimulationCheckpoint`, `TelemetrySample`), add idempotent SQLite `PRAGMA table_info` auto-migrations, and upgrade `MovementRecorder` so all 5 required time-series statistics (per-item & total High Bay pallets, per-item & total SCP Reserve cases, active repacking stations, active TPOs, and active picking stations) are computed, persisted, and exposed on `TimelinePoint`.
 
 ## Context
 Load these files for context:
 - `.gsd/SPEC.md`
 - `.gsd/ROADMAP.md`
 - `.gsd/phases/1/RESEARCH.md`
-- `warehouse_sim/backend/schemas.py`
-- `warehouse_sim/src/services/sim_service.py`
-- `warehouse_sim/backend/runtime.py`
-- `warehouse_sim/tests/test_backend_schemas.py`
-- `warehouse_sim/tests/test_sim_service.py`
-- `warehouse_sim/tests/test_api_routes.py`
+- `warehouse_sim/src/models.py`
+- `warehouse_sim/src/database.py`
+- `warehouse_sim/src/simulation/recorder.py`
 
 ## Tasks
 
 <task type="auto">
-  <name>Extend OrderTimelineStage schema with optional instance metadata</name>
+  <name>Extend SimulationState, SimulationCheckpoint, and TelemetrySample schemas and SQLite auto-migrations</name>
   <files>
-    warehouse_sim/backend/schemas.py
-    warehouse_sim/tests/test_backend_schemas.py
+    warehouse_sim/src/models.py
+    warehouse_sim/src/database.py
   </files>
   <action>
-    Update `OrderTimelineStage` in `warehouse_sim/backend/schemas.py` (around lines 397-405) to add backward-compatible optional instance metadata fields:
-    - `instance_id: Optional[str] = None`
-    - `label: Optional[str] = None`
-    - `entity_id: Optional[UUID] = None`
-    - `entity_code: Optional[str] = None`
+    Extend the persistence models for branch lineage and time-series statistics, and register idempotent SQLite column/index migrations.
 
-    Add unit tests in `TestOrderTimelineSchemas` (`warehouse_sim/tests/test_backend_schemas.py`) verifying:
-    1. Minimal construction `OrderTimelineStage(stage="PLANNED", status="PENDING")` keeps all 4 new fields as `None`.
-    2. Full construction with `instance_id`, `label`, `entity_id`, `entity_code` serializes cleanly via `model_dump()` and `model_dump_json()`.
+    Steps:
+    1. In `warehouse_sim/src/models.py`:
+       - Import `json` at the top of the file.
+       - On `SimulationState`: add unconstrained optional lineage columns:
+         `parent_state_id: Optional[UUID] = Field(default=None, index=True)`
+         `parent_checkpoint_id: Optional[UUID] = Field(default=None, index=True)`
+       - On `SimulationCheckpoint`: add unconstrained optional lineage column:
+         `parent_checkpoint_id: Optional[UUID] = Field(default=None, index=True)`
+       - On `TelemetrySample`: append 6 columns with backward-compatible defaults after the existing corridor flow fields:
+         `high_bay_pallets_by_item_json: str = Field(default="{}")`
+         `scp_reserve_cases: int = Field(default=0)`
+         `scp_reserve_cases_by_item_json: str = Field(default="{}")`
+         `active_repacking_stations: int = Field(default=0)`
+         `active_tpos: int = Field(default=0)`
+         `active_picking_stations: int = Field(default=0)`
+       - Add a shared private JSON-dict-of-ints parser helper and convenience `@property` accessors on `TelemetrySample`:
+         `high_bay_pallets_total -> int` (`return self.high_bay_pallets`)
+         `high_bay_pallets_by_item -> dict[str, int]`
+         `scp_reserve_cases_total -> int` (returns `self.scp_reserve_cases` if `self.scp_reserve_cases` is non-zero or `self.scp_reserve_cases_by_item_json not in ("", "{}")`, else falls back to `self.scp_reserve_trays` for legacy rows)
+         `scp_reserve_cases_by_item -> dict[str, int]`
+    2. In `warehouse_sim/src/database.py` inside `DatabaseManager.create_db_and_tables()`:
+       - Refactor the `PRAGMA table_info(...)` SQLite auto-migration block to use a declarative mapping of `{table_name: [(column_name, column_sql_def, optional_index_name), ...]}` covering:
+         - `transportorder` and `movementlog`: `("lane_index", "INTEGER", None)`
+         - `simulationstate`: `pio_config_json TEXT NOT NULL DEFAULT '{}'`, `exact_wave_cursor INTEGER NOT NULL DEFAULT 0`, `parent_state_id CHAR(32)` (with `CREATE INDEX IF NOT EXISTS ix_simulationstate_parent_state_id ON simulationstate (parent_state_id)`), `parent_checkpoint_id CHAR(32)` (with `ix_simulationstate_parent_checkpoint_id`)
+         - `simulationcheckpoint`: `parent_checkpoint_id CHAR(32)` (with `ix_simulationcheckpoint_parent_checkpoint_id`)
+         - `telemetrysample`: `high_bay_pallets_by_item_json TEXT NOT NULL DEFAULT '{}'`, `scp_reserve_cases INTEGER NOT NULL DEFAULT 0`, `scp_reserve_cases_by_item_json TEXT NOT NULL DEFAULT '{}'`, `active_repacking_stations INTEGER NOT NULL DEFAULT 0`, `active_tpos INTEGER NOT NULL DEFAULT 0`, `active_picking_stations INTEGER NOT NULL DEFAULT 0`.
 
-    AVOID: Changing the `Literal[...]` sets on `OrderTimelineStage.stage` or `OrderTimelineStage.status`, or making any new field required, because existing schema, API route (`test_api_routes.py:438, 672`), and frontend tests depend on those exact 6 stage literals and 4 status literals plus default `None` behavior.
-    USE: Additive `Optional[...] = None` fields on `OrderTimelineStage`.
+    AVOID: Adding `foreign_key=...` constraints on `parent_state_id` or `parent_checkpoint_id` because circular or cascading FKs between `simulationstate` and `simulationcheckpoint` break pruning and sibling branch independence (follow `genesis_checkpoint_id` pattern).
+    AVOID: Changing existing positional/required fields on `TelemetrySample`, `SimulationState`, or `SimulationCheckpoint` because existing tests instantiate them without the new fields.
+    USE: A single table-to-columns mapping loop in `create_db_and_tables()` and a shared JSON parser helper on `TelemetrySample` to avoid duplicated logic.
   </action>
   <verify>
-    warehouse_sim/.venv/bin/pytest warehouse_sim/tests/test_backend_schemas.py -k "OrderTimeline"
+    warehouse_sim/.venv/bin/pytest warehouse_sim/tests/test_models.py warehouse_sim/tests/test_replay_models.py warehouse_sim/tests/test_state_repository.py -q
   </verify>
   <done>
-    `OrderTimelineStage` validates both minimal 2-field instances and metadata-rich instances, and all `TestOrderTimelineSchemas` tests pass.
+    All existing model, replay schema, and repository tests pass with zero regressions, and SQLModel metadata plus SQLite auto-migrations include all new lineage and telemetry columns.
   </done>
 </task>
 
 <task type="auto">
-  <name>Emit per-instance stages in get_order_timeline and PIO stage instances in runtime</name>
+  <name>Compute, persist, and surface extended statistics in MovementRecorder and TimelinePoint</name>
   <files>
-    warehouse_sim/src/services/sim_service.py
-    warehouse_sim/backend/runtime.py
+    warehouse_sim/src/simulation/recorder.py
   </files>
   <action>
-    1. Refactor `SimulationManager.get_order_timeline` in `warehouse_sim/src/services/sim_service.py` (lines 1827-2273) to emit individual non-collapsed `OrderTimelineStage` instances while preserving all `OrderTimelineItem` summary fields (`repacking_start_time`, `repacking_end_time`, `picking_start_time`, `picking_end_time`, `shipped_sim_time`, `linked_rpo_count`, `lifecycle_stage`, `counts_by_stage`):
-       - Use explicit `is not None` checks (via a local helper or ternary) instead of `or` when chaining numeric `sim_time` values so valid `0.0` timestamps are never skipped as falsy.
-       - **`PLANNED`**: Emit 1 span with `instance_id="PLANNED"`, `label="Planned"`, `entity_id=pio.id`, `entity_code=pio.pio_number`. Set `p_end` using the earliest actual execution start (`repacking_start_time` if not None, else `picking_start_time` if not None, else `float(pio.planned_start_time)`), clamped to `max(p_start, p_end)` for `COMPLETED` so `duration_s >= 0.0`.
-       - **`REPACKING`**: Sort `linked_rpos` deterministically by `(r.actual_start_time if r.actual_start_time is not None else r.planned_start_time, r.rpo_number)`. For EACH `rpo` in `linked_rpos`:
-         - Collect forward TPOs `[t for t in pio_tpos if t.related_rpo_id == rpo.id]` and Corridor B tray TPOs `corridor_b_tpos_by_rpo.get(rpo.id, [])`.
-         - Resolve per-RPO start `r_start`: collect `[float(rpo.actual_start_time)]` (if set) plus `[float(t.start_time) for t in r_forward if t.start_time is not None]` and `[float(t.release_time) for t in r_forward if t.start_time is None and t.release_time is not None]`. If non-empty, `r_start = min(start_candidates)`. Else if `rpo.status in (OrderStatus.RELEASED, OrderStatus.IN_PROGRESS, OrderStatus.COMPLETED)`, fall back to `float(rpo.planned_start_time)`. Else (`PLANNED`) `r_start = None` (`status="PENDING"`, `end=None`, `duration_s=None`).
-         - Resolve per-RPO completion: an individual RPO is `COMPLETED` when `rpo.status == OrderStatus.COMPLETED` and all its `b_tpos` have `bt.status == OrderStatus.COMPLETED` (note: an empty `b_tpos` list counts as completed). When completed, `r_end = max([r_start] + ([float(rpo.actual_finish_time)] if rpo.actual_finish_time is not None else []) + [float(bt.arrival_time) for bt in b_tpos if bt.arrival_time is not None] + [float(bt.start_time) for bt in b_tpos if bt.arrival_time is None and bt.start_time is not None])`. Otherwise, `r_status = "BLOCKED"` if `pio.status == OrderStatus.BLOCKED` else `"ACTIVE"`, and `r_end = max(r_start, current_sim_time)`.
-         - Emit `OrderTimelineStage(stage="REPACKING", status=r_status, start_sim_time=r_start, end_sim_time=r_end, duration_s=round(max(0.0, r_end - r_start), 3) if r_start is not None and r_end is not None else None, instance_id=rpo.rpo_number, label=f"{rpo.rpo_number} · {station_map[rpo.target_station_id]}" if rpo.target_station_id in station_map else rpo.rpo_number, entity_id=rpo.id, entity_code=rpo.rpo_number)`.
-         - Compute `OrderTimelineItem.repacking_start_time` as `min(r_starts)` across started RPOs (or `None`), and `repacking_end_time` as `max(r_ends)` only when `linked_rpos` is non-empty and all emitted RPO stages are `"COMPLETED"` (otherwise `None`).
-       - **`PICKING`**: Emit the PIO station picking stage with `instance_id=pio.pio_number`, `label=f"{pio.pio_number} · {target_station_code}" if target_station_code else pio.pio_number`, `entity_id=pio.id`, `entity_code=pio.pio_number` (clamping `k_end = max(k_start, k_end)` when `k_start` and `k_end` are both present).
-       - **`SHIPPING` and `SHIPPED`**: Collect ALL Corridor D TPOs `[t for t in pio_tpos if t.target_zone in ("SHIPPING_BUFFER", "ZONE_5_SHIPPING_BUFFER")]` sorted by `(t.start_time if t.start_time is not None else (t.release_time if t.release_time is not None else float("inf")), t.tpo_number)` (remove the `break`).
-         - Update `shipped_sim_time`: if `corridor_d_tpos` is non-empty and all have `t.status == OrderStatus.COMPLETED`, set `shipped_sim_time = max(float(t.arrival_time if t.arrival_time is not None else (t.start_time if t.start_time is not None else (pio.actual_finish_time if pio.actual_finish_time is not None else current_sim_time))) for t in corridor_d_tpos)`. Else if `not corridor_d_tpos` and `pio.status == OrderStatus.COMPLETED` and `picking_end_time is not None`, `shipped_sim_time = picking_end_time`.
-         - Update `lifecycle_stage` shipping checks to use `all(t.status == OrderStatus.COMPLETED for t in corridor_d_tpos)` vs `any(t.status in (OrderStatus.IN_PROGRESS, OrderStatus.WAITING_FOR_TRANSPORT) for t in corridor_d_tpos)` when `corridor_d_tpos` is non-empty.
-         - Emit `SHIPPING` separately from `SHIPPED`:
-           - If `corridor_d_tpos` is non-empty: emit one `OrderTimelineStage(stage="SHIPPING", ...)` per `d_tpo` (`instance_id=d_tpo.tpo_number`, `label=f"{d_tpo.tpo_number} · Shipping"`, `entity_id=d_tpo.id`, `entity_code=d_tpo.tpo_number`, using `d_tpo.arrival_time` only when `d_tpo.status == OrderStatus.COMPLETED` and `current_sim_time` when active/blocked, clamping `s_end >= s_start`). If all `corridor_d_tpos` are `COMPLETED` and `shipped_sim_time is not None`, also emit `OrderTimelineStage(stage="SHIPPED", status="COMPLETED", start_sim_time=shipped_sim_time, end_sim_time=shipped_sim_time, duration_s=0.0, instance_id="SHIPPED", label="Shipped", entity_id=pio.id, entity_code=pio.pio_number)`.
-           - If `corridor_d_tpos` is empty: if `picking_end_time is None`, emit `SHIPPING` (`PENDING`, `instance_id="SHIPPING"`, `label="Shipping"`, `entity_id=pio.id`, `entity_code=pio.pio_number`). Else if `shipped_sim_time is not None`, emit `SHIPPING` (`COMPLETED`, `[picking_end_time, shipped_sim_time]`) AND `SHIPPED` (`COMPLETED`, `[shipped_sim_time, shipped_sim_time]`, `duration_s=0.0`). Else emit `SHIPPING` (`ACTIVE`, `[picking_end_time, max(picking_end_time, current_sim_time)]`).
-       - **`BLOCKED`**: When `lifecycle_stage == "BLOCKED"`, emit `OrderTimelineStage(stage="BLOCKED", status="BLOCKED", start_sim_time=repacking_start_time if repacking_start_time is not None else float(pio.planned_start_time), end_sim_time=None, duration_s=None, instance_id="BLOCKED", label="Blocked", entity_id=pio.id, entity_code=pio.pio_number)`.
+    Update `MovementRecorder` and `TimelinePoint` so every recorded `TelemetrySample` and returned `TimelineResponse` carries accurate per-item and aggregate statistics.
 
-    2. In `warehouse_sim/backend/runtime.py` inside `_inspect_entity_sync` for `pio_obj is not None` (lines 581-651):
-       - Query `TransportOrder` rows with `related_pio_id == pio_obj.id` (`uow.orders.get_transport_orders(state_id)`), collect linked `RepackingOrder`s (`linked_rpos`) and Corridor D `shipping_tpos`, look up station codes from `RepackingStation`, and attach `order_lineage` containing `planned_start_time`, `planned_finish_time`, `latest_finish_time`, `actual_start_time`, `actual_finish_time`, `linked_rpos` (sorted list of dicts with `entity_id`, `rpo_number`, `status`, `target_station_code`, `layers_to_repack`, `cases_to_yield`, `actual_start_time`, `actual_finish_time`), and `shipping_tpos` (sorted list of dicts with `entity_id`, `tpo_number`, `status`, `source_zone`, `target_zone`, `start_time`, `arrival_time`).
+    Steps:
+    1. In `warehouse_sim/src/simulation/recorder.py`, extend `TimelinePoint` with backward-compatible defaults:
+       - `high_bay_pallets_total: int = 0`
+       - `high_bay_pallets_by_item: Dict[str, int] = Field(default_factory=dict)`
+       - `scp_reserve_cases_total: int = 0`
+       - `scp_reserve_cases_by_item: Dict[str, int] = Field(default_factory=dict)`
+       - `active_repacking_stations: int = 0`
+       - `active_tpos: int = 0`
+       - `active_picking_stations: int = 0`
+    2. Extract a clean helper on `MovementRecorder` (e.g. `_collect_extended_telemetry_metrics(self, uow, state, sim_time, hb_area, pr_trays) -> dict`) used by `record_telemetry_sample`:
+       - Query `Item` for `state.id` ordered by `Item.item_number`. Initialize `hb_pallets_by_item = {it.item_number: 0 for it in catalog_items}` and `scp_cases_by_item = {it.item_number: 0 for it in catalog_items}` so every catalog SKU always appears in both maps (even when 0). Build `item_id_to_number = {it.id: it.item_number for it in catalog_items}`.
+       - Query `LoadingUnit` joined with `LoadingUnitItem` for `LoadingUnit.state_id == state.id` and `LoadingUnit.current_area_type.in_([StorageAreaType.HIGH_BAY_RESERVE, StorageAreaType.PICKING_RESERVE])`.
+       - For `HIGH_BAY_RESERVE`: track distinct `(lu_id, item_number)` pairs to increment `hb_pallets_by_item[item_number] += 1`.
+       - For `PICKING_RESERVE`: accumulate `scp_cases_by_item[item_number] += int(case_quantity)`.
+       - Query `RepackingStation` for `state.id`. If stations exist:
+         `active_repacking_stations = sum(1 for st in stations if st.station_type == StationType.REPACKING and (st.is_busy or st.active_order_id is not None))`
+         `active_picking_stations = sum(1 for st in stations if st.station_type == StationType.PICKING and (st.is_busy or st.active_order_id is not None))`
+       - Query `TransportOrder` for `state.id`. If `tpos` exist:
+         `active_tpos = sum(1 for tpo in tpos if tpo.status == OrderStatus.IN_PROGRESS)`
+       - Synthetic `MovementLog`-only fallbacks (when live entity rows are absent in unit tests): lazily call `self.get_active_movement_logs(uow, state.id, sim_time)` only if needed:
+         - If no `HIGH_BAY_RESERVE` `LoadingUnitItem` rows were found, populate `hb_pallets_by_item` from active `IN_STORAGE` `MovementLog`s at `HIGH_BAY_RESERVE` (distinct `lu_id` per `item_number`).
+         - If no `PICKING_RESERVE` `LoadingUnitItem` rows were found, sum `ml.quantity_cases` per `item_number` from active `IN_STORAGE` `MovementLog`s at `PICKING_RESERVE`.
+         - If `not stations`, count distinct `location_or_source` among active `AT_STATION` `MovementLog`s matching repacking (`RS-`/`REP-`) vs picking (`PS-`/`PICK-`).
+         - If `not tpos`, count active `IN_TRANSIT` `MovementLog`s.
+       - Compute `hb_pallets_sum_lu = sum(hb_pallets_by_item.values())`: if `HIGH_BAY_RESERVE` `LoadingUnitItem` rows existed or `hb_area is None`, set `hb_pallets = hb_pallets_sum_lu`; otherwise preserve `hb_area.current_units_count`.
+       - Compute `scp_cases_sum = sum(scp_cases_by_item.values())`: if `PICKING_RESERVE` `LoadingUnitItem` rows existed or `scp_cases_sum > 0`, set `scp_reserve_cases = scp_cases_sum`; otherwise fall back to `pr_trays`.
+       - Persist all 6 new columns in both the update and insert paths of `record_telemetry_sample` (using `json.dumps(..., sort_keys=True)` for the two JSON maps).
+    3. Update `MovementRecorder.get_timeline_response()` to map all 7 new fields onto each `TimelinePoint` using `TelemetrySample` properties (`s.high_bay_pallets_total`, `s.high_bay_pallets_by_item`, `s.scp_reserve_cases_total`, `s.scp_reserve_cases_by_item`, `s.active_repacking_stations`, `s.active_tpos`, `s.active_picking_stations`).
 
-    AVOID: Emitting one `PICKING` bar per Corridor C single-case tray TPO (a 30-case PIO creates 30 tray TPOs inside `[actual_start_time, actual_finish_time]`, which would explode row height to 30+ sub-lanes), and avoid reading `arrival_time` on an `IN_PROGRESS` TPO as a completed end time because `engine.py` writes future scheduled `arrival_time` before `TPO_ARRIVAL` occurs.
-    USE: Per-RPO `REPACKING` spans, PIO `PICKING` span, per-Corridor-D-TPO `SHIPPING` spans, separate `SHIPPED` milestone, and explicit `is not None` timestamp checks.
+    AVOID: Counting queued outbound trays at an idle repacking station (`AT_STATION` `MovementLog` while `station.is_busy == False` and `station.active_order_id is None`) as an active station; only fall back to `AT_STATION` `MovementLog`s when no `RepackingStation` rows exist for `state.id`.
+    AVOID: Excluding zero-count catalog SKUs from `high_bay_pallets_by_item` or `scp_reserve_cases_by_item`; every catalog SKU must remain present with count `0` for consistent multi-series charting.
   </action>
   <verify>
-    warehouse_sim/.venv/bin/pytest warehouse_sim/tests/test_sim_service.py warehouse_sim/tests/test_api_routes.py -k "timeline or inspect_entity"
+    warehouse_sim/.venv/bin/pytest warehouse_sim/tests/test_recorder.py -q
   </verify>
   <done>
-    `get_order_timeline` emits separate `OrderTimelineStage` entries per linked RPO, per Corridor D shipping TPO, and separates `SHIPPING` from `SHIPPED`; PIO inspection returns `order_lineage.linked_rpos` and `order_lineage.shipping_tpos`.
+    `test_recorder.py` passes with zero regressions, and `record_telemetry_sample` + `get_timeline_response` persist and return all 5 extended statistics.
   </done>
 </task>
 
 <task type="auto">
-  <name>Add unit and API tests for multi-instance timeline emission and PIO lineage</name>
+  <name>Create unit tests for extended statistics persistence, SQLite auto-migrations, and timeline serialization</name>
   <files>
-    warehouse_sim/tests/test_sim_service.py
-    warehouse_sim/tests/test_api_routes.py
+    warehouse_sim/tests/test_extended_statistics.py
   </files>
   <action>
-    1. In `warehouse_sim/tests/test_sim_service.py`, add a dedicated test class (e.g., `TestOrderTimelineMultiInstance`) using `loaded_manager` (and direct `db.unit_of_work()` entity setup where deterministic overlapping/sequential RPOs + multi-TPO shipping are persisted) verifying:
-       - A PIO with 2+ linked `RepackingOrder`s having distinct start/finish times (e.g., overlapping `10..40` and `25..65`, or one `COMPLETED` and one `IN_PROGRESS`) emits 2 separate `REPACKING` `OrderTimelineStage` items with distinct `instance_id`, `entity_id`, `entity_code`, `label`, `start_sim_time`, `end_sim_time`, and `status` rather than collapsing them to `[10, 65]`.
-       - Summary fields `repacking_start_time` (`min`), `repacking_end_time` (`None` while one RPO is active, `max` once all complete), and `linked_rpo_count == 2` remain accurate.
-       - A completed PIO with 2 Corridor D `SHIPPING_BUFFER` TPOs emits 2 distinct `SHIPPING` `OrderTimelineStage` items plus a separate zero-duration `SHIPPED` milestone (`start_sim_time == end_sim_time == shipped_sim_time`, `duration_s == 0.0`).
-       - `0.0` `repacking_start_time` is preserved on `PLANNED.end_sim_time` (not skipped as falsy).
-    2. In `warehouse_sim/tests/test_api_routes.py`, extend timeline / entity inspection assertions (or add `test_get_order_timeline_multi_rpo_exact_order`) generating an exact multi-SKU order that requires repacking across 2+ RPOs, stepping the simulation, and asserting `GET /orders/timeline` returns distinct `REPACKING` stage items with `instance_id`/`entity_code`, and `GET /entities/{pio_number}` returns `order_lineage["linked_rpos"]`.
+    Create `warehouse_sim/tests/test_extended_statistics.py` to test schema defaults, SQLite `ALTER TABLE` upgrades, digest invariance, and all 5 extended statistics recorded via `MovementRecorder`.
 
-    AVOID: Relaxing or modifying existing assertions in `test_api_routes.py` (`test_get_order_timeline_success`, `high_throughput_warehouse` stage invariants).
-    USE: Deterministic test fixtures that test both synthetic overlapping RPO/TPO edge cases and real FastAPI stepped execution.
+    Steps:
+    1. Add `test_legacy_sqlite_migration_adds_lineage_and_telemetry_columns(tmp_path)`:
+       - Manually create a SQLite DB with legacy `simulationprofile`, `simulationstate` (without `parent_state_id`/`parent_checkpoint_id`/`pio_config_json`/`exact_wave_cursor`), `simulationcheckpoint` (without `parent_checkpoint_id`), and `telemetrysample` (without the 6 new statistics columns), insert legacy rows, and call `DatabaseManager.create_db_and_tables()` twice (idempotency).
+       - Verify `PRAGMA table_info(...)` shows all new columns and `CREATE INDEX` indexes exist, and verify legacy rows read back cleanly with expected defaults (`parent_state_id is None`, `scp_reserve_cases_total == legacy scp_reserve_trays`, empty maps, zeros for station/TPO counts).
+    2. Add `test_recorder_computes_all_five_extended_statistics(tmp_path)`:
+       - Seed a state with 2 SKUs (`SKU-A`, `SKU-B`), pallets in `HIGH_BAY_RESERVE` (only `SKU-A` present so `SKU-B` tests `0` presence), trays in `PICKING_RESERVE`, 1 busy repacking station + 1 idle repacking station, 1 busy picking station, and 2 `IN_PROGRESS` TPOs + 1 `WAITING_FOR_TRANSPORT` TPO + 1 `COMPLETED` TPO.
+       - Call `MovementRecorder().record_telemetry_sample(uow, state, 25.0)` and verify `TelemetrySample` and `get_timeline_response()`:
+         - `high_bay_pallets_total` equals High Bay pallets count and `high_bay_pallets_by_item == {"SKU-A": ..., "SKU-B": 0}`.
+         - `scp_reserve_cases_total` equals Reserve cases sum and `scp_reserve_cases_by_item` matches exact cases per SKU.
+         - `active_repacking_stations == 1`, `active_picking_stations == 1`, `active_tpos == 2` (excludes `WAITING_FOR_TRANSPORT` and `COMPLETED`).
+    3. Add `test_lineage_and_extended_telemetry_preserve_state_digest_invariance(tmp_path)`:
+       - Verify modifying `parent_state_id`/`parent_checkpoint_id` on `SimulationState` and inserting extended `TelemetrySample` rows leaves `compute_state_digest()` strictly unchanged.
+
+    AVOID: Duplicating or weakening existing tests in `test_replay_models.py` or `test_recorder.py` to accommodate the new fields; keep all existing tests intact so backward compatibility is proven empirically.
   </action>
   <verify>
-    warehouse_sim/.venv/bin/pytest warehouse_sim/tests/test_backend_schemas.py warehouse_sim/tests/test_sim_service.py warehouse_sim/tests/test_api_routes.py
+    warehouse_sim/.venv/bin/pytest warehouse_sim/tests/test_extended_statistics.py warehouse_sim/tests/test_models.py warehouse_sim/tests/test_replay_models.py warehouse_sim/tests/test_recorder.py -q
   </verify>
   <done>
-    All tests in `test_backend_schemas.py`, `test_sim_service.py`, and `test_api_routes.py` pass with 0 failures, verifying multi-instance stage emission and backward compatibility.
+    All tests in `test_extended_statistics.py`, `test_models.py`, `test_replay_models.py`, and `test_recorder.py` pass cleanly.
   </done>
 </task>
+
+</tasks>
 
 ## Must-Haves
 After all tasks complete, verify:
-- [ ] `OrderTimelineStage` supports optional `instance_id`, `label`, `entity_id`, `entity_code` with `None` defaults.
-- [ ] Multiple `RepackingOrder`s linked to one PIO emit separate `REPACKING` stages instead of collapsing into `[min(start), max(end)]`.
-- [ ] `SHIPPING` and `SHIPPED` emit as separate stage spans, and multiple Corridor D TPOs emit separate `SHIPPING` spans.
-- [ ] `test_backend_schemas.py`, `test_sim_service.py`, and `test_api_routes.py` pass without regressions.
+- [ ] `SimulationState` and `SimulationCheckpoint` expose `parent_state_id` / `parent_checkpoint_id` with `None` defaults and zero circular FKs.
+- [ ] `TelemetrySample` persists all 6 extended statistics fields and exposes `high_bay_pallets_total`, `high_bay_pallets_by_item`, `scp_reserve_cases_total`, and `scp_reserve_cases_by_item`.
+- [ ] Existing SQLite databases auto-migrate idempotently via `DatabaseManager.create_db_and_tables()`.
+- [ ] `MovementRecorder.record_telemetry_sample()` and `get_timeline_response()` populate all 5 statistics accurately while remaining backward-compatible with legacy tests.
 
 ## Success Criteria
-- [ ] All tasks verified passing
-- [ ] Must-haves confirmed
-- [ ] No regressions in tests
+- [ ] All tasks verified passing via targeted `pytest` runs.
+- [ ] Must-haves confirmed.
+- [ ] Zero regressions in `test_models.py`, `test_replay_models.py`, `test_state_repository.py`, and `test_recorder.py`.

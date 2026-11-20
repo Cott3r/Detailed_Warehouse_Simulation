@@ -1,149 +1,226 @@
-# Phase 1 Research: Multi-Lane & Multi-Instance Order Timeline
+# Phase 1 Research — Branching Checkpoints & Extended Statistics Persistence Core
 
-**Mode:** `research` | **Phase:** `1` | **Level:** `2`  
-**Scope:** Backend timeline emission (`sim_service.py`, `schemas.py`), domain entities & engine flow (`models.py`, `scheduler.py`, `engine.py`), frontend types/layout/rendering (`warehouse.ts`, `orderTimeline.ts`, `OrderTimelineChart.tsx`, `OrderTimelinePage.tsx`, `EntityInspector.tsx`), and affected `pytest` / `vitest` suites.
-
----
-
-## 1. Current `get_order_timeline` Construction & Simulation Entity Storage
-
-### 1.1 How `SimulationManager.get_order_timeline` Currently Builds Stages
-`SimulationManager.get_order_timeline` (`warehouse_sim/src/services/sim_service.py:1827-2273`) acquires `self._lock` and queries a single `UnitOfWork` batch (`sim_service.py:1846-1876`):
-- `pios = uow.orders.get_picking_orders(target_state_id)` (`sim_service.py:1856`)
-- `lines` (`PickingOrderLine`), `tpos` (`uow.orders.get_transport_orders`), `rpos` (`uow.orders.get_repacking_orders`), `stations` (`RepackingStation`), and `SimulationEventRecord` rows with `event_type == "PIO_BATCH_GENERATED"` (`sim_service.py:1857-1876`).
-
-For each `PickingOrder` (`pio`), it resolves linked entities and collapses stages into at most one `OrderTimelineStage` per stage type (`sim_service.py:1915-2221`):
-
-1. **Creation & `PLANNED`** (`sim_service.py:1917-1919, 2046-2080`):
-   - `created_sim_time` is looked up from `PIO_BATCH_GENERATED` event payloads (`creation_time_map[pio.pio_number]`), falling back to `max(0.0, float(pio.planned_start_time) - 120.0)`.
-   - Emits one `PLANNED` stage from `created_sim_time` to `repacking_start_time or picking_start_time or float(pio.planned_start_time)` (or `current_sim_time` if `ACTIVE`/`BLOCKED` with no repacking/picking start).
-
-2. **`REPACKING` (Collapsed across all linked RPOs)** (`sim_service.py:1886-1897, 1921-1969, 2082-2113`):
-   - Links `RepackingOrder` rows to a PIO exclusively via `TransportOrder` rows that carry `t.related_pio_id == pio.id` and `t.related_rpo_id is not None` (`sim_service.py:1922-1927`).
-   - Collects `corridor_b_tpos_by_rpo` (`t.related_rpo_id is not None` and `target_zone in ("PICKING_RESERVE", "ZONE_3_SCP_RESERVE")` or `source_zone` starts with `RS-`/`REP-`/`ZONE_2`) (`sim_service.py:1891-1897`).
-   - **Collapsing behavior:** If `linked_rpo_count > 0`, it computes a single `repacking_start_time = min(candidate_starts)` across all linked RPOs (using `r.actual_start_time`, or fallback to TPO `start_time`/`release_time`, or `pio.planned_start_time`) (`sim_service.py:1933-1949`). It computes `repacking_end_time = max(candidate_ends)` only when `all(r.status == OrderStatus.COMPLETED for r in linked_rpos)` (`sim_service.py:1951-1969`), otherwise `repacking_end_time = None`.
-   - Emits a single `OrderTimelineStage(stage="REPACKING", ...)` (`sim_service.py:2101-2113`), discarding per-RPO boundaries, per-RPO statuses, and overlaps when multiple RPOs execute concurrently or sequentially.
-
-3. **`PICKING`** (`sim_service.py:1971-1981, 2115-2145`):
-   - Uses `pio.actual_start_time` and `pio.actual_finish_time` directly.
-   - Emits one `PICKING` stage (`PENDING` if `picking_start_time is None`, `COMPLETED` if `picking_end_time is not None`, `BLOCKED` if `lifecycle_stage == "BLOCKED"`, else `ACTIVE` to `current_sim_time`).
-
-4. **`SHIPPING` / `SHIPPED`** (`sim_service.py:1983-2003, 2147-2176`):
-   - Selects only the **first** matching Corridor D TPO (`t.target_zone in ("SHIPPING_BUFFER", "ZONE_5_SHIPPING_BUFFER")`, `break` at `sim_service.py:1988`).
-   - `shipped_sim_time` is `corridor_d_tpo.arrival_time or corridor_d_tpo.start_time or pio.actual_finish_time or current_sim_time` when completed, or `picking_end_time` if `corridor_d_tpo is None` and `pio.status == OrderStatus.COMPLETED` (`sim_service.py:1990-2002`).
-   - Emits **either** a `SHIPPING` stage (`PENDING` or `ACTIVE`) **or** a `SHIPPED` stage (`COMPLETED`, spanning `[picking_end_time, shipped_sim_time]`), not separate `SHIPPING` + `SHIPPED` entries (`sim_service.py:2148-2176`).
-
-5. **`BLOCKED`** (`sim_service.py:2005-2006, 2178-2188`):
-   - When `pio.status == OrderStatus.BLOCKED`, appends one `OrderTimelineStage(stage="BLOCKED", status="BLOCKED", start_sim_time=repacking_start_time or float(pio.planned_start_time), end_sim_time=None, duration_s=None)`.
-
-### 1.2 SQLModel Storage & Multi-Instance Possibilities in the Engine
-
-#### SQLModel Entities (`warehouse_sim/src/models.py`)
-- **`RepackingOrder`** (`models.py:353-373`): `id`, `state_id`, `rpo_number`, `item_id`, `pkv_id`, `source_lu_id`, `target_station_id`, `layers_to_repack`, `cases_to_yield`, `layers_completed`, `status: OrderStatus`, `planned_start_time`, `estimated_duration`, `planned_finish_time`, `latest_finish_time`, `actual_start_time`, `actual_finish_time`. Note: `RepackingOrder` has **no** direct `pio_id` column; linkage to a PIO is stored on the initial `TransportOrder` (`related_rpo_id` + `related_pio_id`).
-- **`PickingOrder`** (`models.py:375-395`): `id`, `state_id`, `pio_number`, `target_station_id`, `outbound_lu_id`, `target_cubature_id`, `status: OrderStatus`, `total_cases_required`, `total_cases_picked`, `planned_start_time`, `estimated_duration`, `planned_finish_time`, `latest_finish_time`, `actual_start_time`, `actual_finish_time`, plus `lines: List[PickingOrderLine]`.
-- **`TransportOrder`** (`models.py:421-441`): `id`, `state_id`, `tpo_number`, `lu_id`, `related_rpo_id`, `related_pio_id`, `source_zone`, `target_zone`, `priority`, `transit_duration_s`, `status: OrderStatus`, `release_time`, `start_time`, `arrival_time`, `lane_index`.
-- **`MovementLog`** (`models.py:444-480`): Historical LU interval log (`lu_id`, `state_type`, `location_or_source`, `target_location`, `corridor_id`, `enter_sim_time`, `exit_sim_time`, `order_id`, `order_number`, `lane_index`).
-
-#### What Multiple Instances Exist per PIO in `scheduler.py` & `engine.py`
-1. **Multiple `RepackingOrder` (RPO) instances per PIO:**
-   - In `SCPScheduler.schedule_tick` (`warehouse_sim/src/simulation/scheduler.py:354-517`), each `PickingOrderLine` with an unallocated deficit `d_item > 0` (`scheduler.py:364`) can generate a `RepackingOrder` (`scheduler.py:435-454`). Multi-SKU PIOs create at least one RPO per SKU needing replenishment, and capacity/pallet constraints (`l_req = min(..., avail_pallet_layers, c_avail // m_cases_per_layer)` at `scheduler.py:409-413`) can also split a single SKU line across multiple RPOs over multiple scheduler ticks.
-   - Each RPO has its own lifecycle:
-     - **Corridor A Forward TPO** (`HIGH_BAY_RESERVE` -> `station.station_code`, `scheduler.py:460-476`): sets **both** `related_rpo_id=rpo.id` and `related_pio_id=pio.id`, `status=IN_PROGRESS`, `release_time=sim_time`, `start_time=sim_time`, `arrival_time=sim_time + high_bay_to_repacking_s`.
-     - **Repacking Station Execution** (`engine.py:436-472, 672-788`): on Corridor A arrival (`_handle_tpo_arrival`), `rpo.status = IN_PROGRESS` and `rpo.actual_start_time = event.sim_time` (`engine.py:450-451`). After all `layers_to_repack` complete in `_handle_rpo_layer_complete`, `rpo.status = COMPLETED` and `rpo.actual_finish_time = event.sim_time` (`engine.py:785-786`).
-     - **Corridor B Tray TPOs** (`station.station_code` -> `PICKING_RESERVE`, `engine.py:707-759`): creates `m_cases` single-case tray TPOs per layer with `related_rpo_id=rpo.id` and **`related_pio_id=None`**. Queued/dispatched across Corridor B parallel lanes (`WAITING_FOR_TRANSPORT` -> `IN_PROGRESS` -> `COMPLETED`).
-     - **Corridor A Return TPO** (`station.station_code` -> `HIGH_BAY_RESERVE`, `engine.py:809-827`): partial pallet return with `related_rpo_id=rpo.id`, `related_pio_id=None`.
-2. **Multiple `TransportOrder` (TPO) instances per PIO:**
-   - **Corridor A Forward TPOs:** 1 per linked RPO (`related_pio_id=pio.id`, `related_rpo_id=rpo.id`).
-   - **Corridor B TPOs:** `cases_to_yield` per linked RPO (linked via `related_rpo_id=rpo.id`, not `related_pio_id`).
-   - **Corridor C Tray TPOs (`PICKING_RESERVE` -> `PS-*`):** Created once per picked case (`total_cases_required` TPOs total per PIO): first tray in `scheduler.py:559-574` and subsequent trays in `engine.py:932-947`, all with `related_pio_id=pio.id` and `related_rpo_id=None`. Each has `tpo_number`, `status` (`WAITING_FOR_TRANSPORT`, `IN_PROGRESS`, `COMPLETED`), `release_time`, `start_time`, `arrival_time`, `lane_index`.
-   - **Corridor D Outbound TPO (`PS-*` -> `SHIPPING_BUFFER`):** Created in `engine.py:1049-1064` on `PIO_COMPLETE` with `related_pio_id=pio.id`, `related_rpo_id=None` (1 per completed PIO).
-3. **Picking & Blocked intervals:**
-   - `PickingOrder` only stores a single scalar pair (`actual_start_time`, `actual_finish_time`) (`models.py:389-390`). There is no separate `PickingSession` table or `BlockedInterval` table in `models.py`.
-   - `MovementLog` (`models.py:444-480`) stores LU-level station/transit/storage intervals (`order_id`/`order_number`), not PIO-level blocked intervals.
-   - In `scheduler.py:371-376`, a stockout sets `pio.status = OrderStatus.BLOCKED` once and subsequent ticks skip `pio.status == OrderStatus.BLOCKED` (`scheduler.py:292, 348`). Thus the current simulation produces at most one PIO-level `PICKING` span (`actual_start_time`..`actual_finish_time`) and one `BLOCKED` state, though multiple Corridor C tray TPOs execute during picking, and an order could still carry multiple `PICKING` / `SHIPPING` / `BLOCKED` `OrderTimelineStage` items in API payloads/tests.
+**Phase:** 1  
+**Discovery Level:** 2  
+**Status:** Complete  
 
 ---
 
-## 2. Schemas & TypeScript Types (`schemas.py` & `warehouse.ts`)
+## 1. Current Modeling, Auto-Migrations, and State Cloning/Restoration (`models.py` & `database.py`)
 
-### 2.1 Current Definitions
-- **Backend Pydantic v2** (`warehouse_sim/backend/schemas.py:397-432`):
-  - `OrderTimelineStage`:
-    - `stage: Literal["PLANNED", "REPACKING", "PICKING", "SHIPPING", "SHIPPED", "BLOCKED"]`
-    - `status: Literal["PENDING", "ACTIVE", "COMPLETED", "BLOCKED"]`
-    - `start_sim_time: Optional[float] = None`
-    - `end_sim_time: Optional[float] = None`
-    - `duration_s: Optional[float] = None`
-  - `OrderTimelineItem` (`schemas.py:407-432`): includes `pio_id`, `pio_number`, `status`, `lifecycle_stage`, `total_cases_required`, `total_cases_picked`, `sku_count`, `target_station_code`, `created_sim_time`, `planned_start_time`, `planned_finish_time`, `latest_finish_time`, `actual_start_time`, `actual_finish_time`, `repacking_start_time`, `repacking_end_time`, `picking_start_time`, `picking_end_time`, `shipped_sim_time`, `is_on_time`, `linked_rpo_count: int = 0`, `stages: list[OrderTimelineStage] = Field(default_factory=list)`.
-- **Frontend TypeScript** (`warehouse_sim/frontend/src/types/warehouse.ts:505-536`):
-  - `OrderTimelineStage` (`warehouse.ts:505-511`) mirrors `schemas.py` with `stage: OrderLifecycleStage`, `status: OrderStageStatus`, and optional `start_sim_time?: number | null`, `end_sim_time?: number | null`, `duration_s?: number | null`.
-  - `OrderTimelineItem` (`warehouse.ts:513-536`) mirrors `schemas.py:407-432`.
+### 1.1 Entity Schemas (`warehouse_sim/src/models.py`)
+- **`SimulationState` (`warehouse_sim/src/models.py:124-143`)**:
+  - Table `simulationstate`, primary key `id: UUID`.
+  - Tracks `profile_id: UUID` (FK `simulationprofile.id`), `genesis_checkpoint_id: Optional[UUID] = None` (unconstrained UUID reference to avoid circular foreign-key cascade conflicts with `simulationcheckpoint`), `state_name: str`, `is_checkpoint_snapshot: bool = False`, `sim_time: float = 0.0`, `speed_multiplier: float = 1.0`, `status: SimulationRunStatus = INITIALIZED`, `hours_of_supply: float = 0.0`, `master_seed: int = 42`, `rng_state_json: str = "{}"`, `pio_config_json: str = "{}"`, `exact_wave_cursor: int = 0`, `next_entity_seq: int = 1`, `next_event_seq: int = 1`, `state_digest: str = ""`, `created_at: datetime`, `updated_at: datetime`.
+  - **Missing for v7.0:** `parent_state_id: Optional[UUID] = Field(default=None, index=True)` and `parent_checkpoint_id: Optional[UUID] = Field(default=None, index=True)`.
+- **`SimulationCheckpoint` (`warehouse_sim/src/models.py:145-155`)**:
+  - Table `simulationcheckpoint`, primary key `id: UUID`.
+  - Tracks `active_state_id: UUID` (FK `simulationstate.id`, `ondelete="CASCADE"`), `snapshot_state_id: UUID` (FK `simulationstate.id`, `ondelete="CASCADE"`), `checkpoint_name: str`, `checkpoint_type: CheckpointType` (`GENESIS`, `AUTO`, `MANUAL`), `sim_time: float = 0.0`, `event_seq_at_snapshot: int = 0`, `state_digest: str = ""`, `created_at: datetime`.
+  - **Missing for v7.0:** `parent_checkpoint_id: Optional[UUID] = Field(default=None, index=True)`.
+- **`MovementLog` (`warehouse_sim/src/models.py:444-480`)**:
+  - Table `movementlog`, composite indexes `ix_movement_state_time (state_id, enter_sim_time, exit_sim_time)` and `ix_movement_lu (state_id, lu_id)`.
+  - Tracks `id: UUID`, `profile_id: UUID` (FK `simulationprofile.id` CASCADE), `state_id: UUID` (FK `simulationstate.id` CASCADE), `lu_id: UUID` (unconstrained FK so historical logs survive LU deletion/decommissioning), `lu_barcode: str`, `loading_aid_type: LoadingAidType`, `item_id: Optional[UUID]`, `item_number: str`, `pkv_code: str`, `quantity_cases: int`, `quantity_layers: float`, `is_full_pallet: bool`, `is_homogeneous: bool`, `is_robot_compatible: bool`, `state_type: LUStateType` (`IN_STORAGE`, `IN_TRANSIT`, `AT_STATION`, `DECOMMISSIONED`), `location_or_source: str`, `target_location: Optional[str]`, `corridor_id: Optional[CorridorId]`, `enter_sim_time: float`, `exit_sim_time: Optional[float]`, `order_id: Optional[UUID]`, `order_number: Optional[str]`, `lane_index: Optional[int]`.
+- **`TelemetrySample` (`warehouse_sim/src/models.py:482-505`)**:
+  - Table `telemetrysample`, `UniqueConstraint("state_id", "sim_time", name="uq_telemetry_state_sim_time")` and `Index("ix_telemetry_state_time", "state_id", "sim_time")`.
+  - Tracks `id: UUID`, `profile_id: UUID` (FK `simulationprofile.id` CASCADE), `state_id: UUID` (FK `simulationstate.id` CASCADE), `sim_time: float`, `high_bay_pallets: int`, `scp_reserve_trays: int`, `scp_reserve_max_trays: int`, `scp_reserve_utilization_pct: float`, `hours_of_supply: float`, `shipping_buffer_pallets: int`, and the 5 corridor flow rates (`corridor_a_fwd_lus_per_min` .. `corridor_d_lus_per_min`).
+  - **Missing for v7.0:** `high_bay_pallets_by_item_json`, `scp_reserve_cases`, `scp_reserve_cases_by_item_json`, `active_repacking_stations`, `active_tpos`, `active_picking_stations`.
 
-### 2.2 Safe Additive Extension Fields (Backward Compatibility)
-To support multiple instances per stage without breaking existing API consumers or tests (`test_backend_schemas.py:552`, `warehouse.test.ts:410-425`, `orderTimeline.test.ts:83, 171`, `OrderTimelinePage.test.tsx:144-178`, `App.test.tsx:582-604`):
-- All new fields on `OrderTimelineStage` **must be optional with `None` default** in Python (`Optional[...] = None`) and optional nullable (`?: ... | null`) in TypeScript:
-  - `instance_id: Optional[str] = None` — deterministic unique identifier within the order (e.g., RPO UUID/number, TPO UUID/number, or `"REPACKING-1"` / `"PICKING"`), usable for React keys and `data-testid` disambiguation.
-  - `label: Optional[str] = None` — compact human-readable label for sub-lane/bar/tooltip (e.g., `"RPO-000001"`, `"TPO-000012"`, `"PS-01"`).
-  - `entity_id: Optional[UUID] = None` (or `Optional[str]` if serialized as string in TS) — underlying entity UUID (e.g., `rpo.id`, `tpo.id`, `pio.id`) for inspection/cross-linking.
-  - `entity_code: Optional[str] = None` — human entity code (e.g., `rpo.rpo_number`, `tpo.tpo_number`, `station_code`).
-  - `sub_lane: Optional[int] = None` — optional explicit 0-indexed lane hint if emitted by backend (though frontend lane assignment should also deterministically assign lanes when `sub_lane` is omitted for legacy/mock payloads).
-- **Keep existing `OrderTimelineItem` scalar fields intact** (`repacking_start_time`, `repacking_end_time`, `picking_start_time`, `picking_end_time`, `shipped_sim_time`, `linked_rpo_count`), as E2E tests (`test_e2e_digital_twin.py:1128-1130`) assert on them directly.
-- **Note on `test_api_routes.py:437-439, 671-676`:** Existing API route tests validate that `st["stage"]` is one of the 6 `OrderLifecycleStage` literals (`PLANNED`, `REPACKING`, `PICKING`, `SHIPPING`, `SHIPPED`, `BLOCKED`) and `st["status"]` is one of the 4 `OrderStageStatus` literals (`PENDING`, `ACTIVE`, `COMPLETED`, `BLOCKED`), and that `end_sim_time >= start_sim_time` and `duration_s >= 0.0` when both are non-null. Keeping `stage` within those 6 literals (rather than inventing new `stage` enum values like `CORRIDOR_A`) ensures zero breakage in existing schema/API/summary-chip contracts.
+### 1.2 SQLite Auto-Migrations (`warehouse_sim/src/database.py:82-111`)
+- `DatabaseManager.create_db_and_tables()` calls `SQLModel.metadata.create_all(self.engine)` (`warehouse_sim/src/database.py:90`) and then executes idempotent `PRAGMA table_info(...)` column checks inside `with self.engine.begin() as conn:` (`warehouse_sim/src/database.py:93-111`).
+- It currently auto-migrates:
+  - `lane_index INTEGER` on `transportorder` and `movementlog` (`warehouse_sim/src/database.py:94-98`).
+  - `pio_config_json TEXT NOT NULL DEFAULT '{}'` and `exact_wave_cursor INTEGER NOT NULL DEFAULT 0` on `simulationstate` (`warehouse_sim/src/database.py:100-110`).
+- New columns on `simulationstate`, `simulationcheckpoint`, and `telemetrysample` must be added to this same `PRAGMA table_info(...)` auto-migration block so existing SQLite databases upgrade seamlessly.
 
----
-
-## 3. Frontend Consumption, Layout & Constraints
-
-### 3.1 `warehouse_sim/frontend/src/utils/orderTimeline.ts`
-- `STAGE_VISUAL_META` (`orderTimeline.ts:15-58`) defines `label`, `shortLabel`, `barClass`, `badgeClass`, `dotColor` for all 6 `OrderLifecycleStage` keys.
-- `computeTimelineBounds(orders, currentSimTime)` (`orderTimeline.ts:131-188`) iterates every `stage` in `order.stages` and pushes finite `stage.start_sim_time` and `stage.end_sim_time` (`orderTimeline.ts:156-159`). Multi-instance `order.stages` entries work automatically without modification.
-- `computeStageSegmentStyle(stage, bounds, currentSimTime)` (`orderTimeline.ts:242-281`) returns `{ visible: false }` for `PENDING` or null `start_sim_time`, and `{ visible: true, leftPct, widthPct, isZeroDuration, minWidthPx, startSimTime, endSimTime }` otherwise (extending open-ended `ACTIVE`/`BLOCKED` stages to `currentSimTime`). Existing unit tests in `orderTimeline.test.ts:165-274` assert exact deep-equality on this return object, so its signature and return shape should remain unchanged, with new sub-lane layout helpers added separately.
-
-### 3.2 `warehouse_sim/frontend/src/components/orders/OrderTimelineChart.tsx`
-- **Root & Canvas:** `<section data-testid="order-timeline-chart">` (`OrderTimelineChart.tsx:79-82`), horizontal scroll container (`overflow-x-auto`, line 119), zoomed canvas (`data-testid="order-timeline-canvas"`, `style={{ width: "${zoom * 100}%", minWidth: "100%" }}`, lines 120-124).
-- **Sticky Left Column Constraint:**
-  - Header left cell (`w-64 sm:w-72 shrink-0 sticky left-0 z-30 bg-slate-950 border-r border-slate-800`, line 127).
-  - Row container uses `flex items-stretch` (`line 237`), and the sticky left column uses `w-64 sm:w-72 shrink-0 sticky left-0 z-20 border-r border-slate-800 px-3 py-2 flex flex-col justify-center gap-1` (`lines 244-250`). Because the row is `flex items-stretch`, expanding the right track cell height for multiple vertical sub-lanes automatically stretches the sticky left column to the exact same height without breaking horizontal-scroll stickiness. (If sub-lane labels are rendered on the left or inside the track, left/right alignment must stay synchronized by fixed lane height + row padding.)
-- **Playhead, Replay Cursor & Gridlines Overlay Constraint:**
-  - Full-height overlay (`pointer-events-none absolute inset-0 flex z-10`, `lines 174-200`) has a spacer `<div className="w-64 sm:w-72 shrink-0" />` matching the sticky column width (`line 175`) and a `relative flex-1` track containing gridlines, `data-testid="timeline-playhead"` (`line 188`), and `data-testid="timeline-replay-cursor"` (`line 194`) with `top-0 bottom-0`. It automatically spans any vertical row height growth.
-- **SLA Deadline Marker Constraint:**
-  - Rendered inside the row's right track cell (`relative flex-1 ...`, `line 283`) as `data-testid="order-sla-marker-${order.pio_number}"` (`lines 285-302`) with `absolute top-1.5 bottom-1.5 w-0.5 pointer-events-none z-10`. It automatically spans all vertical sub-lanes of that PIO row.
-- **Current Single-Track Bottleneck (What Must Change):**
-  - Lines `305-344` map `order.stages` directly onto a single centered `min-h-[48px]` flex container using `key={stage.stage}`, `data-testid="order-stage-bar-${order.pio_number}-${stage.stage}"`, and `className="absolute top-1/2 -translate-y-1/2 h-6 ..."`.
-  - Consequence 1: Overlapping/concurrent stages (e.g., `PLANNED`, `REPACKING`, `PICKING`, `BLOCKED`) collide on the exact same vertical `top-1/2 -translate-y-1/2` axis.
-  - Consequence 2: Multiple instances of the same `stage.stage` (e.g., two `REPACKING` RPOs) produce duplicate React `key` warnings, duplicate `data-testid`s, and visually hide one behind the other.
-  - Note on `z-index` vs playhead: Playhead overlay is `z-10` (`line 174`), sticky column is `z-20` (`line 245`), SLA marker is `z-10` (`line 289`). Stage bars currently sit in the track without explicit `z-index` (or above/below playhead cleanly) and remain clickable `<button type="button">` elements that call `e.stopPropagation(); onSelectOrder(order.pio_id);` (`lines 320-327`).
-
-### 3.3 `OrderTimelinePage.tsx` & `EntityInspector.tsx`
-- `OrderTimelinePage.tsx` (`lines 57-420`) consumes `orderTimeline.counts_by_stage`, `order.lifecycle_stage`, `order.status`, `order.pio_number`, and `order.target_station_code` (`lines 131-148`). It does **not** iterate `order.stages` directly; it passes `displayedOrders` to `<OrderTimelineChart>` (`lines 376-385`).
-- `EntityInspector.tsx` (`lines 78-1058`) is the order detail drawer rendered in `App.tsx:129`. Clicking any PIO row or stage bar triggers `selectEntity(pioId, 'PIO')` (`OrderTimelinePage.tsx:384`), which calls `/api/simulation/{profile_id}/entities/{pioId}` (`runtime.py:581-651`). `EntityInspector.tsx` does **not** consume `order.stages` or `OrderTimelineStage` — it renders `general_info`, `cubature`, `order_lineage` timestamps, `items` (`PickingOrderLine` rows), and `raw_data`. (There is no separate order-stage drawer consuming `order.stages`.)
+### 1.3 State Cloning & Checkpoint Restoration (`warehouse_sim/src/database.py:249-717`)
+- **`StateRepository._copy_child_entities` (`warehouse_sim/src/database.py:249-514`)**:
+  - Copies all 13 operational child tables (`StorageArea`, `RepackingStation`, `LoadingAid`, `Item`, `LoadingUnitCubature`, `PackagingVersion`, `LoadingUnit`, `RepackingOrder`, `PickingOrder`, `LoadingUnitItem`, `PickingOrderLine`, `TransportOrder`, `SimulationEventRecord`) in 4 FK-safe stages.
+  - Uses deterministic UUID5 remapping: `new_id = UUID(target_id_override_map[str(old_id)])` if present, else `uuid5(target_state_id, str(old_id))` (`warehouse_sim/src/database.py:280-285`).
+  - When `is_checkpoint_snapshot=True`, persists `reverse_id_map` (`{str(new_id): str(old_id)}`) in a synthetic `SimulationEventRecord(event_type="_CHECKPOINT_ID_MAP")` (`warehouse_sim/src/database.py:502-511`).
+  - `_copy_child_entities` intentionally does **not** copy `MovementLog` or `TelemetrySample` rows into immutable checkpoint snapshot states (`is_checkpoint_snapshot=True`).
+- **`StateRepository.restore_checkpoint_into_active` (`warehouse_sim/src/database.py:595-683`)**:
+  - Deletes existing child entities of `active_state_id` in reverse FK order (`warehouse_sim/src/database.py:615-628`).
+  - Reads `_CHECKPOINT_ID_MAP` from `checkpoint.snapshot_state_id` (`warehouse_sim/src/database.py:631-638`) and passes `target_id_override_map` to `_copy_child_entities` so the restored entities in `active_state_id` recover their exact original UUIDs (`warehouse_sim/src/database.py:641-646`).
+  - Restores scalar fields on `active_state` (`sim_time`, `speed_multiplier`, `hours_of_supply`, `master_seed`, `rng_state_json`, `pio_config_json`, `exact_wave_cursor`, `next_entity_seq`, `next_event_seq`, `state_digest`, `status=SimulationRunStatus.PAUSED`) (`warehouse_sim/src/database.py:649-660`).
+  - If `prune_future_checkpoints=True`, deletes checkpoints on `active_state_id` with `sim_time > checkpoint.sim_time` (except `GENESIS`) and their backing `snapshot_state_id` rows (`warehouse_sim/src/database.py:663-681`).
 
 ---
 
-## 4. Test Coverage & Affected Assertions / `data-testid` Contracts
+## 2. Branch Lineage, Non-Destructive Checkpoint Branching, and Historical Checkpoint Creation
 
-### 4.1 Backend Tests (`pytest`)
-| File | Lines | What It Tests / Asserts | Impact / Compatibility Notes |
-|---|---|---|---|
-| `warehouse_sim/tests/test_backend_schemas.py` | 534–620 | `TestOrderTimelineSchemas`: constructs `OrderTimelineStage` with and without optional fields, `OrderTimelineItem`, `OrderTimelineResponse`. | New `OrderTimelineStage` fields must have `default=None` so minimal constructors (`OrderTimelineStage(stage="PLANNED", status="PENDING")`) remain valid. |
-| `warehouse_sim/tests/test_api_routes.py` | 407–486, 654–677 | `GET /orders/timeline`, `?stage=PLANNED`, pagination, 404, and `high_throughput_warehouse` stage invariants (`stage` in 6 literals, `status` in 4 literals, `end_sim_time >= start_sim_time`, `duration_s >= 0`). | Multi-instance stages pass as long as `stage` stays in the 6 literals and timestamps/durations remain non-negative. |
-| `warehouse_sim/tests/test_api_pio_orders.py` | 110–292, 800–913 | `total_orders`, `orders[i]["pio_number"]` on `/orders/timeline`. | Unaffected by multi-instance `stages`. |
-| `warehouse_sim/tests/test_e2e_digital_twin.py` | 519–563, 634–642, 1108–1131 | `counts_by_stage`, `shipped_sim_time`, `repacking_start_time`, `picking_start_time`, rewind parity. | Preserving `OrderTimelineItem` summary timestamps & `counts_by_stage` keeps all E2E assertions intact. |
-| *(Gap)* | — | No dedicated unit test currently tests `SimulationManager.get_order_timeline` multi-RPO/multi-TPO non-collapsing behavior. | Plan should add targeted `pytest` tests verifying multiple RPOs / TPOs emit separate `OrderTimelineStage` spans with instance metadata. |
+### 2.1 Lineage Schema & Digest Invariance
+- **`SimulationState` (`warehouse_sim/src/models.py:124`)**:
+  - Add `parent_state_id: Optional[UUID] = Field(default=None, index=True)` and `parent_checkpoint_id: Optional[UUID] = Field(default=None, index=True)`.
+  - Keep both unconstrained (like `genesis_checkpoint_id` at `warehouse_sim/src/models.py:127`) so there is no circular foreign key between `simulationstate` and `simulationcheckpoint` and deleting/pruning never cascades unexpectedly across sibling branches.
+- **`SimulationCheckpoint` (`warehouse_sim/src/models.py:145`)**:
+  - Add `parent_checkpoint_id: Optional[UUID] = Field(default=None, index=True)`.
+  - In `StateRepository.create_checkpoint(active_state_id, checkpoint_name, checkpoint_type, parent_checkpoint_id=None)` (`warehouse_sim/src/database.py:555-593`):
+    - If `parent_checkpoint_id` is not explicitly provided and `checkpoint_type != CheckpointType.GENESIS`, automatically resolve `parent_ckpt = self.find_nearest_checkpoint_before(active_state_id, active_state.sim_time)` prior to inserting the new checkpoint (falling back to `active_state.parent_checkpoint_id`), and set `checkpoint.parent_checkpoint_id = parent_ckpt.id if parent_ckpt else active_state.parent_checkpoint_id`.
+- **`compute_state_digest` Invariance (`warehouse_sim/src/database.py:718-993`)**:
+  - `parent_state_id` and `parent_checkpoint_id` **must not** be added to `canonical_obj` in `compute_state_digest` (`warehouse_sim/src/database.py:971-991`). A branched `SimulationState` at timestamp $T$ must produce the exact same SHA-256 `state_digest` as its source checkpoint and parent state at timestamp $T$.
 
-### 4.2 Frontend Tests (`vitest`)
-| File | Lines | What It Tests / Asserts | Impact / Compatibility Notes |
-|---|---|---|---|
-| `warehouse_sim/frontend/src/types/__tests__/warehouse.test.ts` | 408–465 | Constructs `OrderTimelineStage[]` with only the 5 existing fields. | New fields on `OrderTimelineStage` must be optional (`?: ... | null`). |
-| `warehouse_sim/frontend/src/utils/__tests__/orderTimeline.test.ts` | 1–294 | `STAGE_VISUAL_META`, `computeTimelineBounds`, `formatTimelineTime`, `formatDuration`, `timeToPercent`, exact object equality on `computeStageSegmentStyle`, `filterOrdersForDisplay`. | Keep existing `computeStageSegmentStyle` signature/output intact; add new tests for sub-lane layout calculation. |
-| `warehouse_sim/frontend/src/pages/__tests__/OrderTimelinePage.test.tsx` | 1–663 | **High-impact `data-testid` assertions:**<br>• `order-timeline-row-PIO-001`..`003` (`345, 374, 389, 482, 507, 525, 540, 548, 573, 645`)<br>• `order-sla-marker-PIO-001` (`367`)<br>• `order-stage-bar-PIO-001-PLANNED`, `-REPACKING`, `-PICKING`, `-SHIPPING`, `-SHIPPED` (`352–365`)<br>• `order-stage-bar-PIO-002-PLANNED`, `-PICKING` and `queryByTestId(...-REPACKING)`, `queryByTestId(...-SHIPPED)` (`377–387, 577`)<br>• `order-stage-bar-PIO-003-BLOCKED` (`392`)<br>• `order-stage-bar-PIO-000-PLANNED` (`437`, checks `parseFloat(zeroBar.style.minWidth) >= 4`, `left === '0%'`, `width === '0%'`)<br>• `timeline-playhead` (`343, 444, 460`), `timeline-replay-cursor` (`661`), `order-timeline-canvas` (`557`) | **Crucial constraint:** If single-instance stages (or the first instance when `instance_id` is absent) preserve `data-testid="order-stage-bar-${pio_number}-${stage.stage}"` and additional instances use a disambiguated testid (e.g. `order-stage-bar-${pio_number}-${stage.stage}-${instance_id}` or `-${index}` when `instance_id` is present / multiple instances exist), existing `getByTestId` assertions remain green while multi-instance bars have unique `data-testid`s. Note also: if `order-stage-bar-PIO-001-REPACKING` is expected to match single-instance `REPACKING` without `instance_id`, keep the base testid when `instance_id` is omitted or when count === 1 for that stage! |
-| `warehouse_sim/frontend/src/__tests__/App.test.tsx` | 273–310, 523–626 | Renders `/orders`, checks stage chips (`order-stage-chip-*`) and clicks `order-timeline-row-PIO-00999` to open `EntityInspector`. | Preserved as long as row `data-testid` and `onClick` selection remain on `order-timeline-row-${order.pio_number}`. |
-| `warehouse_sim/frontend/src/store/__tests__/useSimStore.test.ts` | 497–629 | `fetchOrderTimeline` store caching/reset. | Unaffected (mocks `OrderTimelineResponse` with `orders: []`). |
-| `warehouse_sim/frontend/src/services/__tests__/api.test.ts` | 550–580 | `api.getOrderTimeline` URL/query params. | Unaffected. |
+### 2.2 Non-Destructive Branching (`StateRepository.branch_from_checkpoint` & `SCPEngine.branch_from_checkpoint`)
+When branching from a `checkpoint_id` (at `T = round(checkpoint.sim_time, 6)`) into a new active `SimulationState` (`branch_state`):
+1. **Create `branch_state` (`SimulationState`)**:
+   - `is_checkpoint_snapshot=False`
+   - `profile_id=snapshot_state.profile_id`
+   - `state_name=new_state_name`
+   - `parent_state_id=checkpoint.active_state_id`
+   - `parent_checkpoint_id=checkpoint.id`
+   - Copy all simulation scalars from `snapshot_state` (`sim_time`, `speed_multiplier`, `status=SimulationRunStatus.PAUSED`, `hours_of_supply`, `master_seed`, `rng_state_json`, `pio_config_json`, `exact_wave_cursor`, `next_entity_seq`, `next_event_seq`, `state_digest`).
+2. **Consistent Entity ID Remapping between Child Entities and Historical `MovementLog` Rows**:
+   - In `checkpoint.active_state_id` (`source_active_state`), `MovementLog` rows store `lu_id`, `item_id`, and `order_id` using `source_active_state`'s entity UUIDs.
+   - Meanwhile, `checkpoint.snapshot_state_id` stores `_CHECKPOINT_ID_MAP` (`reverse_id_map: {str(snap_entity_id): str(source_active_entity_id)}`) (`warehouse_sim/src/database.py:502-511`).
+   - When `MovementRecorder._close_open_interval(uow, branch_state.id, lu.id, exit_time)` runs later on `branch_state` (`warehouse_sim/src/simulation/recorder.py:266-289`), it matches open `MovementLog` intervals by `MovementLog.lu_id == lu.id`. Similarly, `reconstruct_snapshot_at` matches `ml.item_id == item.id` and `ml.order_id` (`warehouse_sim/src/simulation/recorder.py:854, 1308`).
+   - Therefore, define a single deterministic remapping from `source_active_state` entity UUIDs to `branch_state` entity UUIDs:
+     `remap_source_to_branch(old_source_id) = uuid5(branch_state.id, str(old_source_id))`.
+   - Build `target_id_override_map` for `_copy_child_entities(source_state_id=snapshot_state.id, target_state_id=branch_state.id, ...)` from `snapshot_state`'s `_CHECKPOINT_ID_MAP`:
+     `target_id_override_map = {snap_id_str: str(uuid5(branch_state.id, orig_source_id_str)) for snap_id_str, orig_source_id_str in snap_reverse_map.items()}`.
+   - This guarantees every cloned entity in `branch_state` has `id = uuid5(branch_state.id, str(orig_source_id))`, and every cloned `MovementLog` row in `branch_state` remaps `lu_id`, `item_id`, and `order_id` via the exact same `uuid5(branch_state.id, str(orig_id))` function!
+3. **Clone Historical `MovementLog` and `TelemetrySample` Rows up to `T = checkpoint.sim_time` (`_clone_replay_history`)**:
+   - **`MovementLog` rows**:
+     - Query `MovementLog` for `source_active_state_id` with `MovementLog.enter_sim_time <= T` (ordered by `enter_sim_time`).
+     - If `T == 0.0`, filter to `ml.state_type == LUStateType.IN_STORAGE` (matching `prune_after_rewind` at `warehouse_sim/src/simulation/recorder.py:676-682`).
+     - For each row, if `ml.exit_sim_time is not None and ml.exit_sim_time > T`, set `exit_sim_time = None` (reopening intervals that were still active at timestamp `T`, matching `prune_after_rewind` at `warehouse_sim/src/simulation/recorder.py:684-693`).
+     - Remap `lu_id = uuid5(branch_state.id, str(ml.lu_id))`, `item_id = uuid5(branch_state.id, str(ml.item_id))` (if not `None`), and `order_id = uuid5(branch_state.id, str(ml.order_id))` (if not `None`).
+     - Insert cloned `MovementLog` for `state_id=branch_state.id`.
+   - **`TelemetrySample` rows**:
+     - Query `TelemetrySample` for `source_active_state_id` with `TelemetrySample.sim_time <= T` (ordered by `sim_time`).
+     - Insert cloned `TelemetrySample` rows for `state_id=branch_state.id`, preserving all legacy and new v7.0 statistics fields.
+4. **Self-Contained Ancestor & Genesis Checkpoints on `branch_state`**:
+   - Clone checkpoints from `source_active_state_id` with `sim_time <= T` (including the `GENESIS` checkpoint at `t = 0.0` and `checkpoint` itself at `t = T`) into `branch_state` (with each cloned snapshot's `_CHECKPOINT_ID_MAP` remapped to `branch_state`'s entity UUIDs and `parent_checkpoint_id` linking the chain), and set `branch_state.genesis_checkpoint_id` to the cloned `GENESIS` checkpoint.
+   - This makes `branch_state` 100% self-contained: calling `rewind_to_time(t_earlier)` for any $0 \le t_{earlier} \le T$ or `restart_from_genesis()` on `branch_state` works without depending on `source_active_state` remaining unmutated.
+
+### 2.3 Saving a Checkpoint or Branching at Any Historical `sim_time` (`SCPEngine`)
+- **`SCPEngine.create_checkpoint_at_time(checkpoint_name, target_sim_time=None, checkpoint_type=CheckpointType.MANUAL)`**:
+  - Validate `0.0 <= target_sim_time <= self.clock.sim_time` (raising `InvalidRewindTargetError` if out of bounds, matching `rewind_to_time` at `warehouse_sim/src/simulation/engine.py:1376-1379`).
+  - **If `target_sim_time is None` or `round(target_sim_time, 6) == round(self.clock.sim_time, 6)`**:
+    - Delegate directly to `self.create_checkpoint(checkpoint_name, checkpoint_type)`.
+  - **If `round(target_sim_time, 6) < round(self.clock.sim_time, 6)` (historical timestamp)**:
+    - Find `nearest_ckpt = uow.states.find_nearest_checkpoint_before(self.state_id, target_sim_time)`.
+    - **Exact hit (`round(nearest_ckpt.sim_time, 6) == round(target_sim_time, 6)`)**:
+      - Clone `nearest_ckpt.snapshot_state_id` (preserving its `_CHECKPOINT_ID_MAP`) into a new snapshot `SimulationState(is_checkpoint_snapshot=True)` and insert `SimulationCheckpoint(active_state_id=self.state_id, snapshot_state_id=new_snap.id, parent_checkpoint_id=nearest_ckpt.id, checkpoint_name=checkpoint_name, checkpoint_type=checkpoint_type, sim_time=target_sim_time, event_seq_at_snapshot=new_snap.next_event_seq, state_digest=nearest_ckpt.state_digest)`.
+    - **Intermediate timestamp (`nearest_ckpt.sim_time < target_sim_time`)**:
+      - Do **not** rewind or mutate `self.state_id` (which would destroy `self.state_id`'s live state at `self.clock.sim_time` or prune future history).
+      - Instead, clone `nearest_ckpt.snapshot_state_id` into a temporary state `temp_state` (`is_checkpoint_snapshot=False`), instantiate a temporary `SCPEngine(temp_state.id, self.config, self.db, auto_generate_pios=self._explicit_auto_generate_override)`, and run `temp_engine.run_slice(target_sim_time)`.
+      - Reconcile `_CHECKPOINT_ID_MAP` on `temp_state` so entities map back to `self.state_id`'s UUIDs (using `nearest_ckpt`'s reverse map plus natural-key matching against `self.state_id`'s entities/movement logs for any entities created between `nearest_ckpt.sim_time` and `target_sim_time`).
+      - Delete temporary `MovementLog`, `TelemetrySample`, and any auto-checkpoints generated on `temp_state`, mark `temp_state.is_checkpoint_snapshot = True`, compute `digest = uow.states.compute_state_digest(temp_state.id)`, and save the `SimulationCheckpoint` on `self.state_id` with `snapshot_state_id=temp_state.id` and `parent_checkpoint_id=nearest_ckpt.id`.
+- **`SCPEngine.branch_from_checkpoint(checkpoint_id, new_state_name=None)` & `SCPEngine.branch_at_time(target_sim_time, new_state_name=None, checkpoint_name=None)`**:
+  - `branch_from_checkpoint` delegates to `uow.states.branch_from_checkpoint(checkpoint_id, new_state_name)`.
+  - `branch_at_time` ensures or creates a checkpoint at `target_sim_time` via `create_checkpoint_at_time` and then calls `branch_from_checkpoint`.
 
 ---
 
-## 5. Unknowns / Items Not Determined
-- **Whether `PICKING` sub-instances should represent Corridor C tray transport TPOs or only PIO-level picking:** The simulation creates one Corridor C `TransportOrder` per case picked (`total_cases_required` TPOs per PIO, `scheduler.py:559-574`, `engine.py:932-947`), whereas `PickingOrder` itself has only one `(actual_start_time, actual_finish_time)` interval (`models.py:389-390`). Planner should decide whether `PICKING` emits only the PIO picking span (plus optional/separate `TRANSPORT` or tray-level sub-instances) or whether high-case-count PIOs should avoid creating 50+ sub-lanes for individual single-case Corridor C trays unless grouped/bounded.
-- **Exact backend representation of `SHIPPING` vs `SHIPPED`:** Currently `sim_service.py:2148-2176` emits `SHIPPING` (while active/pending) *or* `SHIPPED` (once completed, spanning `[picking_end_time, shipped_sim_time]`). Whether `SHIPPED` remains a completed span `[picking_end_time, shipped_sim_time]` or splits into `SHIPPING` `[picking_end_time, shipped_sim_time]` + milestone `SHIPPED` `[shipped_sim_time, shipped_sim_time]` is a design choice for the plan (note `test_api_routes.py:672-676` allows both).
-- **Exact `data-testid` convention for multi-instance bars:** Whether `order-stage-bar-${pio_number}-${stage.stage}` is kept for the 1st/untagged instance and `-2`/`-${instance_id}` is appended for subsequent instances (preserving existing `OrderTimelinePage.test.tsx` tests untouched), vs updating `OrderTimelinePage.test.tsx`, must be decided in the plan.
+## 3. Extended Time-Series Statistics Persistence & Reconstruction (`models.py`, `recorder.py`, `engine.py`)
+
+### 3.1 Required Statistics & Schema Additions
+To persist all 5 required statistics across every time sample and checkpoint branch:
+
+1. **`TelemetrySample` (`warehouse_sim/src/models.py:482-505`)**:
+   Add 6 columns with backward-compatible defaults:
+   - `high_bay_pallets_by_item_json: str = Field(default="{}")` (JSON dict mapping `item_number -> int`, supplementing existing `high_bay_pallets: int`)
+   - `scp_reserve_cases: int = Field(default=0)` (total cases in SCP Picking Reserve)
+   - `scp_reserve_cases_by_item_json: str = Field(default="{}")` (JSON dict mapping `item_number -> int`)
+   - `active_repacking_stations: int = Field(default=0)`
+   - `active_tpos: int = Field(default=0)`
+   - `active_picking_stations: int = Field(default=0)`
+   Add convenience properties on `TelemetrySample`:
+   - `high_bay_pallets_total -> int` (`return self.high_bay_pallets`)
+   - `high_bay_pallets_by_item -> dict[str, int]` (parses `high_bay_pallets_by_item_json`)
+   - `scp_reserve_cases_total -> int` (`return self.scp_reserve_cases if (self.scp_reserve_cases or self.scp_reserve_cases_by_item_json not in ("", "{}")) else self.scp_reserve_trays`)
+   - `scp_reserve_cases_by_item -> dict[str, int]` (parses `scp_reserve_cases_by_item_json`)
+
+2. **SQLite Auto-Migration (`warehouse_sim/src/database.py:92-111`)**:
+   Inspect `PRAGMA table_info(telemetrysample)` and add any missing columns:
+   - `high_bay_pallets_by_item_json TEXT NOT NULL DEFAULT '{}'`
+   - `scp_reserve_cases INTEGER NOT NULL DEFAULT 0`
+   - `scp_reserve_cases_by_item_json TEXT NOT NULL DEFAULT '{}'`
+   - `active_repacking_stations INTEGER NOT NULL DEFAULT 0`
+   - `active_tpos INTEGER NOT NULL DEFAULT 0`
+   - `active_picking_stations INTEGER NOT NULL DEFAULT 0`
+
+3. **`TimelinePoint` (`warehouse_sim/src/simulation/recorder.py:221-228`)**:
+   Extend `TimelinePoint` with default values so existing callers remain backward-compatible:
+   ```python
+   class TimelinePoint(BaseModel):
+       sim_time: float
+       scp_reserve_trays: int
+       scp_reserve_utilization_pct: float
+       hours_of_supply: float
+       high_bay_pallets_total: int = 0
+       high_bay_pallets_by_item: Dict[str, int] = Field(default_factory=dict)
+       scp_reserve_cases_total: int = 0
+       scp_reserve_cases_by_item: Dict[str, int] = Field(default_factory=dict)
+       active_repacking_stations: int = 0
+       active_tpos: int = 0
+       active_picking_stations: int = 0
+   ```
+   Update `MovementRecorder.get_timeline_response` (`warehouse_sim/src/simulation/recorder.py:1481-1489`) to populate all new fields from each `TelemetrySample`.
+
+### 3.2 Computing the 5 Statistics in `MovementRecorder.record_telemetry_sample` (`warehouse_sim/src/simulation/recorder.py:556-643`)
+1. **Catalog SKU Baseline**:
+   - Query `Item` rows for `state.id` ordered by `Item.item_number` (`warehouse_sim/src/models.py:172-185`).
+   - Initialize `hb_pallets_by_item = {it.item_number: 0 for it in catalog_items}` and `scp_cases_by_item = {it.item_number: 0 for it in catalog_items}` so every catalog SKU is always present in the JSON map at every timestamp (even when count is `0`).
+2. **(1) High Bay Reserve Pallets per Item & Total Sum**:
+   - Query `LoadingUnit` joined with `LoadingUnitItem` for `LoadingUnit.state_id == state.id` and `LoadingUnit.current_area_type == StorageAreaType.HIGH_BAY_RESERVE`.
+   - Group by `item_id` -> count distinct `LoadingUnit.id` per `item_number` into `hb_pallets_by_item`.
+   - Fallback for synthetic unit tests that only populate `MovementLog` without `LoadingUnitItem`: if `sum(hb_pallets_by_item.values()) == 0`, check active `MovementLog` rows at `sim_time` (`state_type == LUStateType.IN_STORAGE`, `location_or_source == StorageAreaType.HIGH_BAY_RESERVE.value`).
+   - `hb_pallets = sum(hb_pallets_by_item.values()) if sum(hb_pallets_by_item.values()) > 0 else (hb_area.current_units_count if hb_area else 0)`.
+3. **(2) SCP Picking Reserve Cases per Item & Total Sum**:
+   - Query `LoadingUnit` joined with `LoadingUnitItem` for `LoadingUnit.state_id == state.id` and `LoadingUnit.current_area_type == StorageAreaType.PICKING_RESERVE` (note: in `SCPEngine._dispatch_or_queue_corridor_tpo` at `warehouse_sim/src/simulation/engine.py:196, 237, 370-377`, `current_area_type` remains `PICKING_RESERVE` if queued in Corridor C and becomes `None` only when actually dispatched into transit, matching `pr_area.current_units_count` and active `MovementLog` rows).
+   - Group by `item_id` -> sum `LoadingUnitItem.case_quantity` per `item_number` into `scp_cases_by_item`.
+   - Fallback for synthetic unit tests: if `sum(scp_cases_by_item.values()) == 0`, check active `MovementLog` rows at `sim_time` (`state_type == LUStateType.IN_STORAGE`, `location_or_source == StorageAreaType.PICKING_RESERVE.value`) and sum `ml.quantity_cases`.
+   - `scp_reserve_cases = sum(scp_cases_by_item.values()) if sum(scp_cases_by_item.values()) > 0 else pr_trays`.
+4. **(3) Active Repacking Stations & (5) Active Picking Stations**:
+   - Query `RepackingStation` for `state.id` (`warehouse_sim/src/models.py:255-267`).
+   - Count stations with `station_type == StationType.REPACKING` and `(st.is_busy or st.active_order_id is not None)` -> `active_repacking_stations`.
+   - Count stations with `station_type == StationType.PICKING` and `(st.is_busy or st.active_order_id is not None)` -> `active_picking_stations`.
+   - Fallback if `0` in synthetic `MovementLog`-only tests: count distinct `location_or_source` among active `LUStateType.AT_STATION` `MovementLog` rows matching repacking/picking station codes.
+5. **(4) Active TPOs (`active_tpos`)**:
+   - Query `TransportOrder` for `state.id` where `TransportOrder.status == OrderStatus.IN_PROGRESS` (`warehouse_sim/src/simulation/engine.py:164-166`).
+   - Fallback if `0` in synthetic `MovementLog`-only tests: count active `MovementLog` rows at `sim_time` with `state_type == LUStateType.IN_TRANSIT`.
+
+### 3.3 Recording Telemetry Samples Across All Simulation Events (`warehouse_sim/src/simulation/engine.py`)
+- Currently, `SCPEngine` only calls `self.recorder.record_telemetry_sample(uow, state, event.sim_time)` inside `_handle_scheduler_tick` (`warehouse_sim/src/simulation/engine.py:379`), plus at `t = 0.0` in `bootstrap.py:443` and `_rebuild_in_memory_state` (`warehouse_sim/src/simulation/engine.py:1292`).
+- Material flow events (`TPO_ARRIVAL`, `RPO_LAYER_COMPLETE`, `PIO_CASE_PICKED`, `PIO_COMPLETE`) can occur at timestamps between scheduler ticks and mutate High Bay pallets, SCP Reserve cases, station busy states, and active TPOs.
+- In `SCPEngine.handle_event(self, event: SimEvent, uow: UnitOfWork)` (`warehouse_sim/src/simulation/engine.py:1089-1106`):
+  - After dispatching to the event handler (for any event other than `AUTO_SAVE_CHECKPOINT`), check whether another state-mutating event is queued at the exact same `event.sim_time`:
+    ```python
+    has_more_at_same_time = bool(
+        self.events
+        and round(self.events[0].sim_time, 6) == round(event.sim_time, 6)
+        and self.events[0].event_type != EventType.AUTO_SAVE_CHECKPOINT
+    )
+    if not has_more_at_same_time:
+        state = uow.states.get_by_id(self.state_id)
+        if state is not None:
+            self.recorder.record_telemetry_sample(uow, state, event.sim_time)
+    ```
+  - Because `self.events` is a min-heap ordered by `(sim_time, priority, sequence_id)` and `AUTO_SAVE_CHECKPOINT` has priority `90` (highest number), this $O(1)$ check ensures `record_telemetry_sample` is executed **once per distinct event timestamp** after all state mutations at `event.sim_time` have settled and **before** any `AUTO_SAVE_CHECKPOINT` at `event.sim_time` runs.
+
+---
+
+## 4. Existing Tests & Backward-Compatibility Invariants
+
+### 4.1 Relevant Test Files (`warehouse_sim/tests/`)
+- `warehouse_sim/tests/test_models.py`: Tests SQLite pragmas, foreign key cascades, multi-state isolation, and table names.
+- `warehouse_sim/tests/test_replay_models.py`:
+  - `test_replay_models_schema_and_indexes` (`test_replay_models.py:25-53`): Verifies `movementlog` and `telemetrysample` indexes and unique constraints.
+  - `test_cascade_delete_with_state` (`test_replay_models.py:145-217`) & `test_compute_state_digest_invariance` (`test_replay_models.py:219-297`): Directly construct `TelemetrySample(...)` without the new v7.0 fields and assert `compute_state_digest` is strictly invariant to `MovementLog` and `TelemetrySample` rows.
+- `warehouse_sim/tests/test_state_repository.py`:
+  - Tests `generate_deterministic_id`, PRNG serialization, `clone_state_as_checkpoint`, `create_checkpoint`, `restore_checkpoint_into_active`, `reset_to_genesis`, `find_nearest_checkpoint_before`, `lane_index` and `pio_config_json` digest inclusion, and `test_sqlite_legacy_simulationstate_alter_table_migration` (`test_state_repository.py:548-640`).
+- `warehouse_sim/tests/test_recorder.py`:
+  - Tests `MovementRecorder` storage/transit/station intervals, `prune_after_rewind` (`test_recorder.py:602-723`), `reconstruct_snapshot_at`, corridor lane counts, and queued LUs.
+- `warehouse_sim/tests/test_engine_recorder_integration.py`:
+  - `test_engine_telemetry_samples_recorded` (`test_engine_recorder_integration.py:104-135`): Asserts `len(samples) >= 20` for a 120s run and checks sample attributes.
+  - `test_rewind_pruning_and_replay_consistency` (`test_engine_recorder_integration.py:137-188`): Asserts `engine.rewind_to_time(150.0)` prunes `MovementLog` and `TelemetrySample` rows with `sim_time > 150.0` on the rewound state and reopens spanning intervals.
+  - `test_restart_genesis_cleans_replay` (`test_engine_recorder_integration.py:190-223`): Asserts `engine.restart_from_genesis()` leaves only `t = 0.0` `IN_STORAGE` movement logs and 1 `TelemetrySample` at `sim_time == 0.0`.
+- `warehouse_sim/tests/test_engine_rewind_determinism.py`:
+  - Tests manual/auto checkpoints, `max_retained_auto_checkpoints` pruning, cross-speed digest equality, arbitrary timestamp rewind digest preservation, corridor B/C queuing across rewinds, and live PIO config updates across rewinds.
+- `warehouse_sim/tests/test_simulation_engine.py` & `warehouse_sim/tests/test_simulation_bootstrap.py`:
+  - Tests event heap initialization, audit event preservation (`_sync_heap_to_db`), material flow handlers, and bootstrap genesis checkpoint creation.
+
+### 4.2 Critical Backward-Compatibility Invariants to Preserve
+1. **Default values on all new SQLModel & Pydantic fields**: `TelemetrySample`, `SimulationState`, `SimulationCheckpoint`, `TimelinePoint`, and `TimelineEventMarker` must define defaults on all new fields so existing positional/keyword constructors in `test_replay_models.py:184, 273` and `test_backend_schemas.py` succeed unchanged.
+2. **`compute_state_digest` canonical structure (`warehouse_sim/src/database.py:971-993`)**: Must remain strictly invariant to `MovementLog`, `TelemetrySample`, `parent_state_id`, and `parent_checkpoint_id`.
+3. **In-place `rewind_to_time` and `restart_from_genesis` behavior**: Existing `engine.rewind_to_time(target_sim_time)` and `engine.restart_from_genesis()` must continue to prune `MovementLog` and `TelemetrySample` rows `> target_sim_time` on `self.state_id` (`test_engine_recorder_integration.py:166-223`), whereas the new `create_checkpoint_at_time` and `branch_from_checkpoint` / `branch_at_time` operations are non-destructive to the parent state and its history.
