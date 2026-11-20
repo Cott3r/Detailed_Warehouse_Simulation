@@ -508,6 +508,10 @@ export interface OrderTimelineStage {
   start_sim_time?: number | null;
   end_sim_time?: number | null;
   duration_s?: number | null;
+  instance_id?: string | null;
+  label?: string | null;
+  entity_id?: string | null;
+  entity_code?: string | null;
 }
 
 export interface OrderTimelineItem {
