@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, waitFor, fireEvent, cleanup } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, cleanup, act } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { App } from '../App';
 import { useSimStore } from '../store/useSimStore';
@@ -140,6 +140,12 @@ describe('App Application Shell', () => {
       mode: 'LIVE',
       speedMultiplier: 1.0,
       isSavingState: false,
+      isBranchingState: false,
+      isReplayTimelineOpen: false,
+      checkpoints: [],
+      replaySimTime: null,
+      isReplayPlaying: false,
+      replaySpeed: 1.0,
       isOrderModalOpen: false,
       orderModalTab: 'manual',
       ordersConfig: null,
@@ -932,6 +938,91 @@ describe('App Application Shell', () => {
     } finally {
       cleanup();
       useSimStore.setState({ selectEntity: originalSelectEntity });
+    }
+  });
+
+  it('toggles collapsible ReplayTimeline drawer via ControlHeader button', () => {
+    renderApp(['/']);
+
+    expect(screen.queryByTestId('replay-timeline-slot')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('toggle-replay-timeline-btn'));
+    expect(screen.getByTestId('replay-timeline-slot')).toBeInTheDocument();
+    expect(screen.getByTestId('replay-timeline')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('toggle-replay-timeline-btn'));
+    expect(screen.queryByTestId('replay-timeline-slot')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('replay-timeline')).not.toBeInTheDocument();
+  });
+
+  it('automatically mounts ReplayTimeline drawer in REPLAY mode even when isReplayTimelineOpen is false', () => {
+    useSimStore.setState({
+      mode: 'REPLAY',
+      replaySimTime: 90,
+      isReplayTimelineOpen: false,
+    });
+
+    renderApp(['/']);
+
+    const slot = screen.getByTestId('replay-timeline-slot');
+    expect(slot).toBeInTheDocument();
+    expect(screen.getByTestId('replay-timeline')).toBeInTheDocument();
+    expect(screen.getByText('HISTORICAL REPLAY')).toBeInTheDocument();
+    expect(screen.getByTestId('branch-here-btn')).toBeInTheDocument();
+    expect(screen.getByTestId('return-to-live-btn')).toBeInTheDocument();
+  });
+
+  it('renders unified Profile and State Selector and Save Checkpoint popover cleanly across routes', async () => {
+    const originalCreateCheckpoint = useSimStore.getState().createCheckpoint;
+    const createCheckpointSpy = vi.fn().mockResolvedValue({
+      checkpoint_id: 'ckpt-app-1',
+    });
+    const fetchOrderTimelineSpy = vi.fn().mockResolvedValue(undefined);
+
+    try {
+      useSimStore.setState({
+        createCheckpoint: createCheckpointSpy,
+        fetchOrderTimeline: fetchOrderTimelineSpy,
+      });
+
+      renderApp(['/']);
+
+      const selectorTrigger = screen.getByRole('button', {
+        name: 'Profile and State Selector',
+      });
+      fireEvent.click(selectorTrigger);
+      expect(screen.getByTestId('profile-selector-popover')).toBeInTheDocument();
+      expect(
+        screen.getByTestId('profile-group-default_warehouse'),
+      ).toBeInTheDocument();
+
+      // Close popover via Escape and navigate to /orders
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(
+        screen.queryByTestId('profile-selector-popover'),
+      ).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('link', { name: 'Order Timeline' }));
+      expect(screen.getByTestId('order-timeline-page')).toBeInTheDocument();
+
+      // Open Save Checkpoint popover on /orders and submit
+      fireEvent.click(screen.getByTestId('save-checkpoint-btn'));
+      expect(screen.getByTestId('save-checkpoint-popover')).toBeInTheDocument();
+      fireEvent.change(screen.getByTestId('checkpoint-name-input'), {
+        target: { value: 'Route Checkpoint' },
+      });
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('confirm-save-checkpoint-btn'));
+      });
+
+      expect(createCheckpointSpy).toHaveBeenCalledWith({
+        checkpointName: 'Route Checkpoint',
+        targetSimTime: undefined,
+      });
+    } finally {
+      cleanup();
+      useSimStore.setState({ createCheckpoint: originalCreateCheckpoint });
     }
   });
 });

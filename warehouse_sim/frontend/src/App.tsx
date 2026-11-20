@@ -5,6 +5,7 @@ import { ControlHeader } from './components/ControlHeader';
 import { WarehouseMap } from './components/WarehouseMap';
 import { EntityInspector } from './components/EntityInspector';
 import { OrderGeneratorModal } from './components/OrderGeneratorModal';
+import { ReplayTimeline } from './components/ReplayTimeline';
 import { ZoneDetailPage } from './pages/ZoneDetailPage';
 import { OrderTimelinePage } from './pages/OrderTimelinePage';
 import { ZONE_ROUTES, ORDER_TIMELINE_PATH } from './constants/routes';
@@ -16,9 +17,14 @@ export const App: React.FC = () => {
     lastError,
     activeProfileId,
     selectedEntityId,
+    mode,
+    isReplayTimelineOpen,
     fetchProfiles,
     loadProfile,
   } = useSimStore();
+
+  const showReplayTimeline =
+    snapshot !== null && (isReplayTimelineOpen || mode === 'REPLAY');
 
   useEffect(() => {
     let isMounted = true;
@@ -129,6 +135,16 @@ export const App: React.FC = () => {
           <EntityInspector />
         </aside>
       </div>
+
+      {showReplayTimeline && (
+        <footer
+          id="replay-timeline-slot"
+          data-testid="replay-timeline-slot"
+          className="shrink-0 z-20"
+        >
+          <ReplayTimeline />
+        </footer>
+      )}
 
       {/* Order Generator Modal */}
       <OrderGeneratorModal />
