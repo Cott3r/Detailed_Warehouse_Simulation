@@ -6,6 +6,9 @@ import {
   Pause,
   StepForward,
   PlusCircle,
+  BookmarkPlus,
+  History,
+  Check,
   AlertTriangle,
   X,
   LayoutGrid,
@@ -15,6 +18,10 @@ import {
 import { useSimStore } from '../store/useSimStore';
 import { ZONE_ROUTES, ORDER_TIMELINE_PATH } from '../constants/routes';
 import { formatTimelineTime } from '../utils/orderTimeline';
+import {
+  ProfileStateSelector,
+  RUN_STATUS_BADGE_CLASSES,
+} from './ProfileStateSelector';
 import type { PIOConfigResponse, SimulationRunStatus } from '../types/warehouse';
 
 const navLinkClass = ({ isActive }: { isActive: boolean }) =>
@@ -46,7 +53,6 @@ function getAutoModeLabel(config: PIOConfigResponse): string {
 
 export const ControlHeader: React.FC = () => {
   const {
-    profiles,
     activeProfileId,
     activeStateId,
     snapshot,
@@ -54,21 +60,56 @@ export const ControlHeader: React.FC = () => {
     isReconnecting,
     reconnectAttempt,
     lastError,
+    mode,
+    replaySimTime,
     speedMultiplier,
+    isSavingState,
+    isReplayTimelineOpen,
     ordersConfig,
     isUpdatingOrdersConfig,
-    loadProfile,
     play,
     pause,
     step,
     setSpeed,
+    createCheckpoint,
+    toggleReplayTimeline,
     setOrderModalOpen,
     fetchOrdersConfig,
     updateOrdersConfig,
   } = useSimStore();
 
   const [dismissedError, setDismissedError] = useState<string | null>(null);
+  const [isSaveCheckpointOpen, setIsSaveCheckpointOpen] = useState(false);
+  const [checkpointName, setCheckpointName] = useState('');
+  const [isSubmittingCheckpoint, setIsSubmittingCheckpoint] = useState(false);
+  const saveCheckpointContainerRef = useRef<HTMLDivElement>(null);
   const lastRefreshedWaveTimeRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!isSaveCheckpointOpen) return;
+
+    const handleMouseDown = (event: MouseEvent) => {
+      if (
+        saveCheckpointContainerRef.current &&
+        !saveCheckpointContainerRef.current.contains(event.target as Node)
+      ) {
+        setIsSaveCheckpointOpen(false);
+      }
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsSaveCheckpointOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isSaveCheckpointOpen]);
 
   useEffect(() => {
     lastRefreshedWaveTimeRef.current = null;
@@ -117,37 +158,33 @@ export const ControlHeader: React.FC = () => {
     ).catch(() => undefined);
   };
 
-  const handleProfileChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
-    const value = e.target.value;
-    if (!value) return;
+  const handleSaveCheckpointSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!createCheckpoint) return;
 
-    if (value.includes('::')) {
-      const [profileName, stateId] = value.split('::');
-      void loadProfile(profileName, stateId);
-    } else {
-      void loadProfile(value);
+    setIsSubmittingCheckpoint(true);
+    try {
+      await createCheckpoint({
+        checkpointName: checkpointName.trim() || undefined,
+        targetSimTime:
+          mode === 'REPLAY' && replaySimTime !== null
+            ? replaySimTime
+            : undefined,
+      });
+      setCheckpointName('');
+      setIsSaveCheckpointOpen(false);
+    } catch {
+      // Store sets lastError
+    } finally {
+      setIsSubmittingCheckpoint(false);
     }
   };
 
-  const getStatusBadgeClass = (status: SimulationRunStatus) => {
-    switch (status) {
-      case 'RUNNING':
-        return 'bg-emerald-950 text-emerald-300 border-emerald-600/50';
-      case 'PAUSED':
-        return 'bg-amber-950 text-amber-300 border-amber-600/50';
-      case 'SAVED':
-        return 'bg-blue-950 text-blue-300 border-blue-600/50';
-      case 'COMPLETED':
-        return 'bg-purple-950 text-purple-300 border-purple-600/50';
-      case 'INITIALIZED':
-      default:
-        return 'bg-slate-800 text-slate-300 border-slate-700';
-    }
-  };
-
-  const currentSelectionValue = `${activeProfileId || snapshot?.profile_name || ''}${
-    activeStateId ? `::${activeStateId}` : ''
-  }`;
+  const targetCheckpointTimeLabel =
+    mode === 'REPLAY' && replaySimTime !== null
+      ? formatTimelineTime(replaySimTime)
+      : (snapshot?.sim_time_formatted ?? '00:00:00');
+  const isTimelineButtonActive = Boolean(isReplayTimelineOpen || mode === 'REPLAY');
 
   return (
     <header className="flex flex-col bg-slate-900 border-b border-slate-800 text-slate-200 select-none shadow-md">
@@ -167,40 +204,12 @@ export const ControlHeader: React.FC = () => {
             </div>
           </div>
 
-          {/* Profile Dropdown */}
+          {/* Unified Hierarchical Profile / State / Checkpoint Selector */}
           <div className="flex items-center gap-1.5">
             <label htmlFor="profile-select" className="text-xs text-slate-400 font-medium">
               Profile:
             </label>
-            <select
-              id="profile-select"
-              aria-label="Profile and State Selector"
-              className="bg-slate-950 border border-slate-700 text-slate-200 text-xs rounded px-2.5 py-1.5 focus:outline-none focus:ring-1 focus:ring-sky-500 font-mono"
-              value={currentSelectionValue}
-              onChange={handleProfileChange}
-            >
-              {profiles.length === 0 ? (
-                <option value={snapshot?.profile_name || activeProfileId || 'default_warehouse'}>
-                  {snapshot?.profile_name || activeProfileId || 'default_warehouse'}
-                </option>
-              ) : (
-                profiles.map((p) => (
-                  <optgroup key={p.profile_name} label={`Profile: ${p.profile_name}`}>
-                    <option value={p.profile_name}>
-                      {p.profile_name} (Latest / Genesis)
-                    </option>
-                    {p.saved_states?.map((s) => (
-                      <option
-                        key={s.state_id}
-                        value={`${p.profile_name}::${s.state_id}`}
-                      >
-                        ↳ {s.state_name || s.state_id.slice(0, 8)} ({s.status})
-                      </option>
-                    ))}
-                  </optgroup>
-                ))
-              )}
-            </select>
+            <ProfileStateSelector />
           </div>
         </div>
 
@@ -362,6 +371,98 @@ export const ControlHeader: React.FC = () => {
             </div>
           )}
 
+          {/* Save Checkpoint Trigger & Popover */}
+          <div ref={saveCheckpointContainerRef} className="relative">
+            <button
+              type="button"
+              data-testid="save-checkpoint-btn"
+              title="Save Checkpoint"
+              aria-expanded={isSaveCheckpointOpen}
+              disabled={!activeProfileId && !snapshot}
+              onClick={() => {
+                setIsSaveCheckpointOpen((prev) => !prev);
+                if (!isSaveCheckpointOpen) {
+                  setCheckpointName('');
+                }
+              }}
+              className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed px-2.5 py-1.5 rounded text-xs transition"
+            >
+              <BookmarkPlus className="w-3.5 h-3.5 text-sky-400" />
+              <span>Save Checkpoint</span>
+            </button>
+
+            {isSaveCheckpointOpen && (
+              <div
+                data-testid="save-checkpoint-popover"
+                className="absolute right-0 top-full mt-1.5 z-40 w-80 bg-slate-900 border border-slate-700 rounded-lg shadow-2xl p-3 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-100">
+                    Save Checkpoint
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono text-[11px] text-sky-300">
+                      {targetCheckpointTimeLabel}
+                    </span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded border text-[9px] font-mono font-bold uppercase ${
+                        mode === 'REPLAY'
+                          ? 'bg-amber-950/70 border-amber-500/50 text-amber-300'
+                          : 'bg-emerald-950/70 border-emerald-500/50 text-emerald-300'
+                      }`}
+                    >
+                      {mode === 'REPLAY' ? 'REPLAY' : 'LIVE'}
+                    </span>
+                  </div>
+                </div>
+
+                <form
+                  onSubmit={(e) => void handleSaveCheckpointSubmit(e)}
+                  className="space-y-2"
+                >
+                  <input
+                    type="text"
+                    value={checkpointName}
+                    onChange={(e) => setCheckpointName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.stopPropagation();
+                        setIsSaveCheckpointOpen(false);
+                      }
+                    }}
+                    data-testid="checkpoint-name-input"
+                    aria-label="Checkpoint name"
+                    placeholder="Checkpoint name (optional)..."
+                    className="w-full bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:ring-1 focus:ring-sky-500"
+                  />
+                  <div className="flex items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="cancel-save-checkpoint-btn"
+                      onClick={() => {
+                        setCheckpointName('');
+                        setIsSaveCheckpointOpen(false);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs transition"
+                    >
+                      <X className="w-3 h-3" />
+                      <span>Cancel</span>
+                    </button>
+                    <button
+                      type="submit"
+                      data-testid="confirm-save-checkpoint-btn"
+                      disabled={Boolean(isSavingState || isSubmittingCheckpoint)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-semibold transition"
+                    >
+                      <Check className="w-3 h-3" />
+                      <span>Save</span>
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+          </div>
+
           {/* Order Generator Modal Trigger */}
           <button
             onClick={() => setOrderModalOpen(true)}
@@ -383,9 +484,10 @@ export const ControlHeader: React.FC = () => {
               </span>
             </div>
             <span
-              className={`text-[11px] font-mono px-2 py-0.5 rounded border uppercase font-bold tracking-wider ${getStatusBadgeClass(
-                currentStatus
-              )}`}
+              className={`text-[11px] font-mono px-2 py-0.5 rounded border uppercase font-bold tracking-wider ${
+                RUN_STATUS_BADGE_CLASSES[currentStatus] ??
+                RUN_STATUS_BADGE_CLASSES.INITIALIZED
+              }`}
             >
               {currentStatus}
             </span>
@@ -427,6 +529,29 @@ export const ControlHeader: React.FC = () => {
           <GanttChart className="w-3.5 h-3.5" />
           <span>Order Timeline</span>
         </NavLink>
+
+        <button
+          type="button"
+          data-testid="toggle-replay-timeline-btn"
+          aria-pressed={isTimelineButtonActive}
+          title="Toggle Historical Replay & Checkpoint Timeline"
+          onClick={() => toggleReplayTimeline?.()}
+          className={`ml-auto inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-xs transition whitespace-nowrap ${
+            mode === 'REPLAY'
+              ? 'bg-amber-950/60 text-amber-200 border-amber-500/60 font-semibold'
+              : isReplayTimelineOpen
+              ? 'bg-sky-600/20 text-sky-300 border-sky-500/60 font-semibold'
+              : 'text-slate-300 hover:text-white bg-slate-900/70 hover:bg-slate-800 border-slate-700'
+          }`}
+        >
+          <History className="w-3.5 h-3.5" />
+          <span>Timeline / Replay</span>
+          {mode === 'REPLAY' && (
+            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-300 text-[9px] font-mono font-bold uppercase">
+              REPLAY
+            </span>
+          )}
+        </button>
       </nav>
 
       {/* Amber Reconnecting Warning Banner */}
