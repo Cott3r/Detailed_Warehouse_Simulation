@@ -402,6 +402,10 @@ class OrderTimelineStage(BaseModel):
     start_sim_time: Optional[float] = None
     end_sim_time: Optional[float] = None
     duration_s: Optional[float] = None
+    instance_id: Optional[str] = None
+    label: Optional[str] = None
+    entity_id: Optional[UUID] = None
+    entity_code: Optional[str] = None
 
 
 class OrderTimelineItem(BaseModel):

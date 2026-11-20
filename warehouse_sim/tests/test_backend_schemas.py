@@ -553,6 +553,32 @@ class TestOrderTimelineSchemas:
         assert st.start_sim_time is None
         assert st.end_sim_time is None
         assert st.duration_s is None
+        assert st.instance_id is None
+        assert st.label is None
+        assert st.entity_id is None
+        assert st.entity_code is None
+
+    def test_order_timeline_stage_with_instance_metadata(self):
+        entity_uuid = uuid4()
+        st = OrderTimelineStage(
+            stage="REPACKING",
+            status="ACTIVE",
+            start_sim_time=12.0,
+            end_sim_time=45.0,
+            duration_s=33.0,
+            instance_id="RPO-0001",
+            label="RPO-0001 · RS-01",
+            entity_id=entity_uuid,
+            entity_code="RPO-0001",
+        )
+        dumped = st.model_dump()
+        assert dumped["instance_id"] == "RPO-0001"
+        assert dumped["label"] == "RPO-0001 · RS-01"
+        assert dumped["entity_id"] == entity_uuid
+        assert dumped["entity_code"] == "RPO-0001"
+        json_data = st.model_dump_json()
+        assert "RPO-0001" in json_data
+        assert str(entity_uuid) in json_data
 
     def test_order_timeline_item_valid(self):
         pio_id = uuid4()
