@@ -75,6 +75,68 @@ function formatSimTime(seconds: unknown): string {
   return String(seconds);
 }
 
+function formatOptionalSimTime(seconds: unknown): string {
+  if (seconds == null || seconds === '') {
+    return '--';
+  }
+  if (typeof seconds === 'number' && !Number.isFinite(seconds)) {
+    return '--';
+  }
+  return formatSimTime(seconds);
+}
+
+interface StageInstanceRowProps {
+  code: string;
+  status: string | null;
+  subtitle: string;
+  timeRange: string;
+  testId: string;
+  buttonClassName: string;
+  onInspect: () => void;
+}
+
+const StageInstanceRow: React.FC<StageInstanceRowProps> = ({
+  code,
+  status,
+  subtitle,
+  timeRange,
+  testId,
+  buttonClassName,
+  onInspect,
+}) => (
+  <div className="p-2 rounded bg-slate-900/80 border border-slate-800 space-y-1">
+    <div className="flex items-center justify-between gap-2">
+      <div className="flex items-center gap-1.5 min-w-0">
+        <span className="font-mono text-[11px] font-medium text-slate-200 truncate">
+          {code}
+        </span>
+        {status && (
+          <span
+            className={`px-1.5 py-0.5 text-[10px] font-mono rounded border shrink-0 ${getStatusBadgeClass(
+              status
+            )}`}
+          >
+            {status}
+          </span>
+        )}
+      </div>
+      <button
+        type="button"
+        data-testid={testId}
+        onClick={onInspect}
+        className={`px-2 py-0.5 rounded border font-mono text-[11px] flex items-center gap-1 shrink-0 transition ${buttonClassName}`}
+      >
+        <ExternalLink className="w-3 h-3" />
+        Inspect
+      </button>
+    </div>
+    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] font-mono text-slate-400">
+      <span className="truncate">{subtitle}</span>
+      <span className="text-slate-300 shrink-0">{timeRange}</span>
+    </div>
+  </div>
+);
+
 export const EntityInspector: React.FC = () => {
   const selectedEntityId = useSimStore((s) => s.selectedEntityId);
   const selectedEntityType = useSimStore((s) => s.selectedEntityType);
@@ -151,6 +213,21 @@ export const EntityInspector: React.FC = () => {
     latestFinish != null ||
     actualStart != null ||
     actualFinish != null;
+
+  const linkedRpos =
+    entityType === 'PIO' && Array.isArray(lineage?.linked_rpos)
+      ? lineage.linked_rpos.filter(
+          (item): item is Record<string, unknown> =>
+            Boolean(item && typeof item === 'object')
+        )
+      : [];
+  const shippingTpos =
+    entityType === 'PIO' && Array.isArray(lineage?.shipping_tpos)
+      ? lineage.shipping_tpos.filter(
+          (item): item is Record<string, unknown> =>
+            Boolean(item && typeof item === 'object')
+        )
+      : [];
 
   return (
     <aside
@@ -942,6 +1019,111 @@ export const EntityInspector: React.FC = () => {
                       <span className="font-mono text-slate-200">
                         {formatSimTime(actualFinish)}
                       </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* PIO Stage Instances: Linked RPOs & Shipping TPOs */}
+              {(linkedRpos.length > 0 || shippingTpos.length > 0) && (
+                <div
+                  data-testid="section-pio-stage-instances"
+                  className="pt-2 border-t border-slate-800/80 space-y-2"
+                >
+                  {linkedRpos.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-300/90">
+                        Linked RPOs ({linkedRpos.length})
+                      </div>
+                      {linkedRpos.map((rpo, idx) => {
+                        const rpoCode = String(
+                          rpo.rpo_number ?? rpo.entity_id ?? `RPO-${idx + 1}`
+                        );
+                        const rpoStatus =
+                          rpo.status != null ? String(rpo.status) : null;
+                        const stationPart =
+                          rpo.target_station_code != null
+                            ? String(rpo.target_station_code)
+                            : 'Unassigned';
+                        const casesPart =
+                          rpo.cases_to_yield != null &&
+                          Number.isFinite(Number(rpo.cases_to_yield))
+                            ? `${Number(rpo.cases_to_yield)} cases`
+                            : null;
+                        const subtitle = casesPart
+                          ? `${stationPart} · ${casesPart}`
+                          : stationPart;
+                        const timeRange = `${formatOptionalSimTime(
+                          rpo.actual_start_time
+                        )} → ${formatOptionalSimTime(rpo.actual_finish_time)}`;
+
+                        return (
+                          <StageInstanceRow
+                            key={`rpo-${String(
+                              rpo.entity_id ?? rpo.rpo_number ?? idx
+                            )}`}
+                            code={rpoCode}
+                            status={rpoStatus}
+                            subtitle={subtitle}
+                            timeRange={timeRange}
+                            testId={`btn-inspect-pio-rpo-${rpoCode}`}
+                            buttonClassName="bg-amber-950 hover:bg-amber-900 border-amber-800 text-amber-300"
+                            onInspect={() =>
+                              selectEntity(
+                                String(rpo.entity_id ?? rpo.rpo_number),
+                                'RPO'
+                              )
+                            }
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {shippingTpos.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-indigo-300/90">
+                        Shipping TPOs ({shippingTpos.length})
+                      </div>
+                      {shippingTpos.map((tpo, idx) => {
+                        const tpoCode = String(
+                          tpo.tpo_number ?? tpo.entity_id ?? `TPO-${idx + 1}`
+                        );
+                        const tpoStatus =
+                          tpo.status != null ? String(tpo.status) : null;
+                        const sourceZone =
+                          tpo.source_zone != null
+                            ? String(tpo.source_zone)
+                            : '--';
+                        const targetZone =
+                          tpo.target_zone != null
+                            ? String(tpo.target_zone)
+                            : '--';
+                        const subtitle = `${sourceZone} → ${targetZone}`;
+                        const timeRange = `${formatOptionalSimTime(
+                          tpo.start_time
+                        )} → ${formatOptionalSimTime(tpo.arrival_time)}`;
+
+                        return (
+                          <StageInstanceRow
+                            key={`tpo-${String(
+                              tpo.entity_id ?? tpo.tpo_number ?? idx
+                            )}`}
+                            code={tpoCode}
+                            status={tpoStatus}
+                            subtitle={subtitle}
+                            timeRange={timeRange}
+                            testId={`btn-inspect-pio-tpo-${tpoCode}`}
+                            buttonClassName="bg-indigo-950 hover:bg-indigo-900 border-indigo-800 text-indigo-300"
+                            onInspect={() =>
+                              selectEntity(
+                                String(tpo.entity_id ?? tpo.tpo_number),
+                                'TPO'
+                              )
+                            }
+                          />
+                        );
+                      })}
                     </div>
                   )}
                 </div>
