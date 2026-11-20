@@ -6,13 +6,20 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
+import warehouse_sim.backend.schemas as backend_schemas
 from warehouse_sim.backend.schemas import (
     AvailableCatalogItemSchema,
+    BranchAtTimeRequest,
+    BranchCheckpointRequest,
+    BranchStateResponse,
+    CheckpointResponse,
     CheckpointSummaryDTO,
     CorridorTelemetry,
+    CreateCheckpointRequest,
     EntityInspectorDetail,
     ExactOrderLineSchema,
     ExactOrderSpecSchema,
+    ExtendedSimulationStatistics,
     GenerateOrdersRequest,
     GenerateOrdersResponse,
     HighBayZoneState,
@@ -26,7 +33,9 @@ from warehouse_sim.backend.schemas import (
     ShippingBufferZoneState,
     SimulationControlRequest,
     SimulationRunStatus,
+    SimulationStatisticsResponse,
     SKUBreakdownItem,
+    StateSummaryDTO,
     StationaryLUSummary,
     StationCardState,
     TargetCubatureSummarySchema,
@@ -457,6 +466,24 @@ def test_reexports_availability():
     assert OrderTimelineStage is not None
     assert OrderTimelineItem is not None
     assert OrderTimelineResponse is not None
+    assert ExtendedSimulationStatistics is not None
+    assert CreateCheckpointRequest is not None
+    assert CheckpointResponse is not None
+    assert BranchCheckpointRequest is not None
+    assert BranchAtTimeRequest is not None
+    assert BranchStateResponse is not None
+    assert SimulationStatisticsResponse is not None
+
+    expected_phase2_exports = {
+        "ExtendedSimulationStatistics",
+        "CreateCheckpointRequest",
+        "CheckpointResponse",
+        "BranchCheckpointRequest",
+        "BranchAtTimeRequest",
+        "BranchStateResponse",
+        "SimulationStatisticsResponse",
+    }
+    assert expected_phase2_exports.issubset(set(backend_schemas.__all__))
 
 
 class TestZoneDetailSchemas:
@@ -949,3 +976,262 @@ class TestExtendedGenerateOrdersRequest:
     def test_invalid_mode_or_exact_orders_rejected(self, invalid_payload):
         with pytest.raises(ValidationError):
             GenerateOrdersRequest.model_validate(invalid_payload)
+
+
+class TestPhase2BranchingAndCheckpointSchemas:
+    def test_load_profile_request_checkpoint_create_new_and_conflicts(self):
+        cid = uuid4()
+        sid = uuid4()
+
+        req_ckpt = LoadProfileRequest(
+            profile_name="default_warehouse",
+            checkpoint_id=cid,
+            new_state_name="branch_from_ckpt",
+        )
+        assert req_ckpt.checkpoint_id == cid
+        assert req_ckpt.state_id is None
+        assert req_ckpt.create_new is False
+        assert req_ckpt.master_seed is None
+
+        req_new = LoadProfileRequest(
+            profile_name="default_warehouse",
+            create_new=True,
+            new_state_name="genesis_run",
+            master_seed=99,
+        )
+        assert req_new.create_new is True
+        assert req_new.master_seed == 99
+
+        with pytest.raises(ValidationError):
+            LoadProfileRequest(
+                profile_name="default_warehouse",
+                state_id=sid,
+                checkpoint_id=cid,
+            )
+
+        with pytest.raises(ValidationError):
+            LoadProfileRequest(
+                profile_name="default_warehouse",
+                create_new=True,
+                state_id=sid,
+            )
+
+        with pytest.raises(ValidationError):
+            LoadProfileRequest(
+                profile_name="default_warehouse",
+                create_new=True,
+                checkpoint_id=cid,
+            )
+
+    def test_simulation_control_branch_action_and_fields(self):
+        cid = uuid4()
+        req = SimulationControlRequest(
+            action="branch",
+            checkpoint_id=cid,
+            new_state_name="branched_run",
+            checkpoint_name="ckpt_1",
+            target_sim_time=45.0,
+        )
+        assert req.action == "branch"
+        assert req.checkpoint_id == cid
+        assert req.new_state_name == "branched_run"
+        assert req.checkpoint_name == "ckpt_1"
+        assert req.target_sim_time == 45.0
+
+    def test_saved_state_and_profile_lineage_defaults_and_round_trip(self):
+        sid = uuid4()
+        pid = uuid4()
+        parent_sid = uuid4()
+        parent_cid = uuid4()
+        genesis_cid = uuid4()
+        ckpt_id = uuid4()
+        snap_id = uuid4()
+        now = datetime.now(timezone.utc)
+
+        legacy_item = SavedStateItem(
+            state_id=sid,
+            state_name="legacy_state",
+            sim_time=0.0,
+            status=SimulationRunStatus.INITIALIZED,
+            created_at=now,
+            updated_at=now,
+        )
+        assert legacy_item.parent_state_id is None
+        assert legacy_item.parent_checkpoint_id is None
+        assert legacy_item.genesis_checkpoint_id is None
+        assert legacy_item.speed_multiplier == 1.0
+        assert legacy_item.master_seed is None
+
+        legacy_profile = ProfileWithStatesDTO(profile_name="default_warehouse")
+        assert legacy_profile.profile_id is None
+        assert legacy_profile.active_state_id is None
+
+        populated_item = SavedStateItem(
+            state_id=sid,
+            state_name="branched_state",
+            sim_time=120.0,
+            status=SimulationRunStatus.PAUSED,
+            created_at=now,
+            updated_at=now,
+            parent_state_id=parent_sid,
+            parent_checkpoint_id=parent_cid,
+            genesis_checkpoint_id=genesis_cid,
+            speed_multiplier=5.0,
+            master_seed=123,
+            checkpoints=[
+                CheckpointSummaryDTO(
+                    checkpoint_id=ckpt_id,
+                    active_state_id=sid,
+                    snapshot_state_id=snap_id,
+                    checkpoint_name="MANUAL-120",
+                    checkpoint_type="MANUAL",
+                    sim_time=120.0,
+                    event_seq_at_snapshot=42,
+                    state_digest="digest_120",
+                    created_at=now,
+                    parent_checkpoint_id=parent_cid,
+                )
+            ],
+        )
+        populated_profile = ProfileWithStatesDTO(
+            profile_id=pid,
+            profile_name="default_warehouse",
+            active_state_id=sid,
+            config_yaml="profile: {name: default_warehouse}",
+            saved_states=[populated_item],
+        )
+
+        round_tripped = ProfileWithStatesDTO.model_validate_json(
+            populated_profile.model_dump_json()
+        )
+        assert round_tripped.profile_id == pid
+        assert round_tripped.active_state_id == sid
+        assert round_tripped.saved_states[0].parent_state_id == parent_sid
+        assert round_tripped.saved_states[0].parent_checkpoint_id == parent_cid
+        assert round_tripped.saved_states[0].genesis_checkpoint_id == genesis_cid
+        assert round_tripped.saved_states[0].speed_multiplier == 5.0
+        assert round_tripped.saved_states[0].master_seed == 123
+        assert round_tripped.saved_states[0].checkpoints[0].parent_checkpoint_id == parent_cid
+
+    def test_checkpoint_and_branch_request_response_schemas(self):
+        now = datetime.now(timezone.utc)
+        snapshot = _make_dummy_snapshot()
+        ckpt = CheckpointSummaryDTO(
+            checkpoint_id=uuid4(),
+            active_state_id=snapshot.state_id,
+            snapshot_state_id=uuid4(),
+            checkpoint_name="MANUAL-60",
+            checkpoint_type="MANUAL",
+            sim_time=60.0,
+            event_seq_at_snapshot=10,
+            state_digest="digest_60",
+            created_at=now,
+            parent_checkpoint_id=uuid4(),
+        )
+
+        create_req = CreateCheckpointRequest(
+            checkpoint_name="MANUAL-60",
+            target_sim_time=60.0,
+            state_id=snapshot.state_id,
+        )
+        assert create_req.target_sim_time == 60.0
+
+        with pytest.raises(ValidationError):
+            CreateCheckpointRequest(target_sim_time=-0.01)
+
+        ckpt_resp = CheckpointResponse(checkpoint=ckpt, snapshot=snapshot)
+        ckpt_rt = CheckpointResponse.model_validate_json(ckpt_resp.model_dump_json())
+        assert ckpt_rt.checkpoint.checkpoint_id == ckpt.checkpoint_id
+        assert ckpt_rt.snapshot.state_id == snapshot.state_id
+
+        branch_ckpt_req = BranchCheckpointRequest(new_state_name="branch_a", activate=False)
+        assert branch_ckpt_req.new_state_name == "branch_a"
+        assert branch_ckpt_req.activate is False
+        assert BranchCheckpointRequest().activate is True
+
+        branch_time_req = BranchAtTimeRequest(
+            target_sim_time=0.0,
+            new_state_name="branch_t0",
+            checkpoint_name="ckpt_t0",
+            state_id=snapshot.state_id,
+            activate=True,
+        )
+        assert branch_time_req.target_sim_time == 0.0
+
+        with pytest.raises(ValidationError):
+            BranchAtTimeRequest(target_sim_time=-1.0)
+
+        state_dto = StateSummaryDTO(
+            state_id=uuid4(),
+            profile_name="default_warehouse",
+            state_name="branch_a",
+            sim_time=60.0,
+            speed_multiplier=1.0,
+            status=SimulationRunStatus.PAUSED,
+            hours_of_supply=4.5,
+            master_seed=42,
+            state_digest="digest_60",
+            created_at=now,
+            updated_at=now,
+            parent_state_id=snapshot.state_id,
+            parent_checkpoint_id=ckpt.checkpoint_id,
+            genesis_checkpoint_id=uuid4(),
+        )
+        branch_resp = BranchStateResponse(
+            state=state_dto,
+            source_checkpoint_id=ckpt.checkpoint_id,
+            snapshot=snapshot,
+        )
+        branch_rt = BranchStateResponse.model_validate_json(branch_resp.model_dump_json())
+        assert branch_rt.source_checkpoint_id == ckpt.checkpoint_id
+        assert branch_rt.state.parent_checkpoint_id == ckpt.checkpoint_id
+        assert branch_rt.snapshot.state_id == snapshot.state_id
+
+    def test_simulation_statistics_response_schema(self):
+        sid = uuid4()
+        stats = ExtendedSimulationStatistics(
+            high_bay_pallets_total=12,
+            high_bay_pallets_by_item={"SKU-1001": 7, "SKU-2001": 5},
+            scp_reserve_cases_total=90,
+            scp_reserve_cases_by_item={"SKU-1001": 40, "SKU-2001": 50},
+            active_repacking_stations=2,
+            active_tpos=4,
+            active_picking_stations=3,
+        )
+        point = TimelinePoint(
+            sim_time=30.0,
+            scp_reserve_trays=10,
+            scp_reserve_utilization_pct=5.0,
+            hours_of_supply=4.0,
+            high_bay_pallets_total=12,
+            high_bay_pallets_by_item={"SKU-1001": 7, "SKU-2001": 5},
+            scp_reserve_cases_total=90,
+            scp_reserve_cases_by_item={"SKU-1001": 40, "SKU-2001": 50},
+            active_repacking_stations=2,
+            active_tpos=4,
+            active_picking_stations=3,
+        )
+        marker = TimelineEventMarker(
+            sim_time=30.0,
+            marker_type="CHECKPOINT",
+            label="MANUAL-30",
+        )
+        resp = SimulationStatisticsResponse(
+            profile_id="default_warehouse",
+            state_id=sid,
+            sim_time=30.0,
+            mode="REPLAY",
+            current=stats,
+            min_sim_time=0.0,
+            max_sim_time=30.0,
+            series=[point],
+            markers=[marker],
+        )
+        rt = SimulationStatisticsResponse.model_validate_json(resp.model_dump_json())
+        assert rt.profile_id == "default_warehouse"
+        assert rt.state_id == sid
+        assert rt.mode == "REPLAY"
+        assert rt.current.high_bay_pallets_total == 12
+        assert rt.current.active_tpos == 4
+        assert len(rt.series) == 1
+        assert len(rt.markers) == 1

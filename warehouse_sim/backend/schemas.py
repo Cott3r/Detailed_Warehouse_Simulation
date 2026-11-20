@@ -20,6 +20,7 @@ from warehouse_sim.src.services.sim_service import (
 )
 from warehouse_sim.src.simulation.recorder import (
     CorridorTelemetry,
+    ExtendedSimulationStatistics,
     HighBayZoneState,
     InTransitLU,
     QueuedLU,
@@ -40,16 +41,30 @@ from warehouse_sim.src.simulation.recorder import (
 
 
 class LoadProfileRequest(BaseModel):
-    """Payload to load or create a simulation state for a warehouse profile."""
+    """Payload to load, branch, or create a simulation state for a warehouse profile."""
 
     profile_name: str
     yaml_path: Optional[str] = None
     state_id: Optional[UUID] = None
+    checkpoint_id: Optional[UUID] = None
     new_state_name: Optional[str] = None
+    create_new: bool = False
+    master_seed: Optional[int] = None
+
+    @model_validator(mode="after")
+    def validate_load_target(self) -> LoadProfileRequest:
+        """Reject conflicting state_id, checkpoint_id, and create_new load targets."""
+        if self.state_id is not None and self.checkpoint_id is not None:
+            raise ValueError("Cannot specify both state_id and checkpoint_id.")
+        if self.create_new and (self.state_id is not None or self.checkpoint_id is not None):
+            raise ValueError(
+                "Cannot specify create_new=True together with state_id or checkpoint_id."
+            )
+        return self
 
 
 class SimulationControlRequest(BaseModel):
-    """Payload for lifecycle, speed, stepping, saving, or rewind actions."""
+    """Payload for lifecycle, speed, stepping, saving, rewind, or branching actions."""
 
     action: Literal[
         "start",
@@ -60,11 +75,14 @@ class SimulationControlRequest(BaseModel):
         "set_speed",
         "rewind",
         "restart",
+        "branch",
     ]
     speed: Optional[float] = None
     step_seconds: Optional[float] = None
     checkpoint_name: Optional[str] = None
     target_sim_time: Optional[float] = None
+    checkpoint_id: Optional[UUID] = None
+    new_state_name: Optional[str] = None
 
 
 class ExactOrderLineSchema(BaseModel):
@@ -318,7 +336,7 @@ class GenerateOrdersResponse(BaseModel):
 
 
 class SavedStateItem(BaseModel):
-    """Summary of a saved simulation state including its checkpoints."""
+    """Summary of a saved simulation state including its checkpoints and branch lineage."""
 
     state_id: UUID
     state_name: str
@@ -326,15 +344,76 @@ class SavedStateItem(BaseModel):
     status: SimulationRunStatus
     created_at: datetime
     updated_at: datetime
+    parent_state_id: Optional[UUID] = None
+    parent_checkpoint_id: Optional[UUID] = None
+    genesis_checkpoint_id: Optional[UUID] = None
+    speed_multiplier: float = 1.0
+    master_seed: Optional[int] = None
     checkpoints: list[CheckpointSummaryDTO] = Field(default_factory=list)
 
 
 class ProfileWithStatesDTO(BaseModel):
     """Profile metadata alongside all persisted simulation states."""
 
+    profile_id: Optional[UUID] = None
     profile_name: str
+    active_state_id: Optional[UUID] = None
     config_yaml: Optional[str] = None
     saved_states: list[SavedStateItem] = Field(default_factory=list)
+
+
+class CreateCheckpointRequest(BaseModel):
+    """Payload to save a manual checkpoint at live or historical simulation time."""
+
+    checkpoint_name: Optional[str] = None
+    target_sim_time: Optional[float] = Field(default=None, ge=0.0)
+    state_id: Optional[UUID] = None
+
+
+class CheckpointResponse(BaseModel):
+    """Response payload returned after creating a checkpoint."""
+
+    checkpoint: CheckpointSummaryDTO
+    snapshot: WarehouseSnapshotPayload
+
+
+class BranchCheckpointRequest(BaseModel):
+    """Payload to branch non-destructively from an existing checkpoint."""
+
+    new_state_name: Optional[str] = None
+    activate: bool = True
+
+
+class BranchAtTimeRequest(BaseModel):
+    """Payload to branch non-destructively at an arbitrary historical simulation time."""
+
+    target_sim_time: float = Field(..., ge=0.0)
+    new_state_name: Optional[str] = None
+    checkpoint_name: Optional[str] = None
+    state_id: Optional[UUID] = None
+    activate: bool = True
+
+
+class BranchStateResponse(BaseModel):
+    """Response payload returned after branching from a checkpoint or timestamp."""
+
+    state: StateSummaryDTO
+    source_checkpoint_id: UUID
+    snapshot: WarehouseSnapshotPayload
+
+
+class SimulationStatisticsResponse(BaseModel):
+    """Combined current point-in-time and time-series extended simulation statistics."""
+
+    profile_id: str
+    state_id: UUID
+    sim_time: float
+    mode: Literal["LIVE", "REPLAY"]
+    current: ExtendedSimulationStatistics
+    min_sim_time: float
+    max_sim_time: float
+    series: list[TimelinePoint] = Field(default_factory=list)
+    markers: list[TimelineEventMarker] = Field(default_factory=list)
 
 
 # =============================================================================
@@ -479,6 +558,7 @@ class EntityInspectorDetail(BaseModel):
 __all__ = [
     # Re-exported from recorder
     "WarehouseSnapshotPayload",
+    "ExtendedSimulationStatistics",
     "StationCardState",
     "HighBayZoneState",
     "SCPReserveZoneState",
@@ -501,6 +581,12 @@ __all__ = [
     # Backend REST / WS models
     "LoadProfileRequest",
     "SimulationControlRequest",
+    "CreateCheckpointRequest",
+    "CheckpointResponse",
+    "BranchCheckpointRequest",
+    "BranchAtTimeRequest",
+    "BranchStateResponse",
+    "SimulationStatisticsResponse",
     "ExactOrderLineSchema",
     "ExactOrderSpecSchema",
     "AvailableCatalogItemSchema",
