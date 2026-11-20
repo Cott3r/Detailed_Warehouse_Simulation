@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from pathlib import Path
-from typing import Optional
+from typing import NoReturn, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi import status as http_status
 
-from warehouse_sim.backend.runtime import EntityNotFoundError, RunnerRegistry
+from warehouse_sim.backend.runtime import (
+    EntityNotFoundError,
+    ProfileRunner,
+    RunnerRegistry,
+)
 from warehouse_sim.backend.schemas import (
+    BranchAtTimeRequest,
+    BranchCheckpointRequest,
+    BranchStateResponse,
+    CheckpointResponse,
+    CheckpointSummaryDTO,
+    CreateCheckpointRequest,
     EntityInspectorDetail,
     GenerateOrdersRequest,
     GenerateOrdersResponse,
@@ -21,6 +30,7 @@ from warehouse_sim.backend.schemas import (
     PIOConfigResponse,
     ProfileWithStatesDTO,
     SimulationControlRequest,
+    SimulationStatisticsResponse,
     TimelineResponse,
     UpdatePIOConfigRequest,
     WarehouseSnapshotPayload,
@@ -60,6 +70,30 @@ def get_registry(request: Request) -> RunnerRegistry:
     return registry
 
 
+def _require_runner(registry: RunnerRegistry, profile_id: str) -> ProfileRunner:
+    """Resolve an active ProfileRunner or raise HTTP 404."""
+    runner = registry.get_runner(profile_id)
+    if runner is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Profile runner '{profile_id}' not found.",
+        )
+    return runner
+
+
+def _raise_http_for_domain_error(exc: Exception) -> NoReturn:
+    """Map domain exceptions consistently to HTTP 404, 409, or 422."""
+    if isinstance(exc, (StateNotFoundError, CheckpointNotFoundError, ProfileNotFoundError)):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    if isinstance(exc, SimulationStateConflictError):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    if isinstance(exc, (ValueError, InvalidRewindTargetError)):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+    raise exc
+
+
 # =============================================================================
 # REST Endpoints
 # =============================================================================
@@ -78,7 +112,7 @@ async def load_profile(
     payload: LoadProfileRequest,
     registry: RunnerRegistry = Depends(get_registry),
 ) -> WarehouseSnapshotPayload:
-    """Loads a warehouse configuration and either creates a new state or resumes an existing one."""
+    """Loads a warehouse configuration, creates a new t=0 state, resumes a state, or branches a checkpoint."""
     if payload.yaml_path:
         target_path = Path(payload.yaml_path).resolve()
         config_dir_resolved = registry.config_dir.resolve()
@@ -103,24 +137,23 @@ async def load_profile(
     except ProfileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 
-    async with runner.lock:
-        try:
-            if payload.state_id is not None:
-                await asyncio.to_thread(runner.manager.resume_state, payload.state_id)
-            else:
-                new_name = payload.new_state_name or f"{payload.profile_name}_{int(time.time())}"
-                await asyncio.to_thread(
-                    runner.manager.create_state,
-                    profile_name=payload.profile_name,
-                    state_name=new_name,
-                )
-            return await asyncio.to_thread(runner.manager.get_snapshot)
-        except (StateNotFoundError, ProfileNotFoundError) as exc:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
-        except SimulationStateConflictError as exc:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
-        except ValueError as exc:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    try:
+        return await runner.load_state(
+            state_id=payload.state_id,
+            checkpoint_id=payload.checkpoint_id,
+            new_state_name=payload.new_state_name,
+            create_new=payload.create_new,
+            master_seed=payload.master_seed,
+        )
+    except (
+        StateNotFoundError,
+        CheckpointNotFoundError,
+        ProfileNotFoundError,
+        SimulationStateConflictError,
+        ValueError,
+        InvalidRewindTargetError,
+    ) as exc:
+        _raise_http_for_domain_error(exc)
 
 
 @api_router.post(
@@ -132,7 +165,7 @@ async def control_simulation(
     payload: SimulationControlRequest,
     registry: RunnerRegistry = Depends(get_registry),
 ) -> WarehouseSnapshotPayload:
-    """Dispatches lifecycle, stepping, saving, speed, and rewind commands to the profile simulation."""
+    """Dispatches lifecycle, stepping, saving, speed, rewind, and branching commands to the profile simulation."""
     runner = registry.get_runner(profile_id)
     if runner is None:
         raise HTTPException(
@@ -147,13 +180,18 @@ async def control_simulation(
             step_seconds=payload.step_seconds,
             checkpoint_name=payload.checkpoint_name,
             target_sim_time=payload.target_sim_time,
+            checkpoint_id=payload.checkpoint_id,
+            new_state_name=payload.new_state_name,
         )
-    except SimulationStateConflictError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
-    except (ValueError, InvalidRewindTargetError) as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
-    except (StateNotFoundError, CheckpointNotFoundError, ProfileNotFoundError) as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except (
+        StateNotFoundError,
+        CheckpointNotFoundError,
+        ProfileNotFoundError,
+        SimulationStateConflictError,
+        ValueError,
+        InvalidRewindTargetError,
+    ) as exc:
+        _raise_http_for_domain_error(exc)
 
 
 @api_router.get(
@@ -302,15 +340,12 @@ async def get_simulation_state(
             detail="sim_time must be >= 0.0",
         )
 
-    runner = registry.get_runner(profile_id)
-    if runner is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Profile runner '{profile_id}' not found.",
-        )
+    runner = _require_runner(registry, profile_id)
 
     mode = "REPLAY" if sim_time is not None else "LIVE"
     try:
+        if state_id is not None:
+            await asyncio.to_thread(runner.validate_state_belongs_to_profile, state_id)
         return await asyncio.to_thread(
             runner.manager.get_snapshot,
             state_id=state_id,
@@ -332,14 +367,11 @@ async def get_timeline(
     registry: RunnerRegistry = Depends(get_registry),
 ) -> TimelineResponse:
     """Returns timeline time-series metrics and event markers for the replay slider."""
-    runner = registry.get_runner(profile_id)
-    if runner is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Profile runner '{profile_id}' not found.",
-        )
+    runner = _require_runner(registry, profile_id)
 
     try:
+        if state_id is not None:
+            await asyncio.to_thread(runner.validate_state_belongs_to_profile, state_id)
         return await asyncio.to_thread(
             runner.manager.get_timeline,
             state_id=state_id,
@@ -347,6 +379,159 @@ async def get_timeline(
         )
     except StateNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+
+
+@api_router.get(
+    "/simulation/{profile_id}/checkpoints",
+    response_model=list[CheckpointSummaryDTO],
+)
+async def list_checkpoints(
+    profile_id: str,
+    state_id: Optional[UUID] = Query(default=None, description="Optional target state UUID"),
+    registry: RunnerRegistry = Depends(get_registry),
+) -> list[CheckpointSummaryDTO]:
+    """Lists all checkpoints for the active state or a validated profile state."""
+    runner = _require_runner(registry, profile_id)
+
+    try:
+        return await runner.list_checkpoints(state_id=state_id)
+    except (
+        StateNotFoundError,
+        CheckpointNotFoundError,
+        ProfileNotFoundError,
+        SimulationStateConflictError,
+        ValueError,
+        InvalidRewindTargetError,
+    ) as exc:
+        _raise_http_for_domain_error(exc)
+
+
+@api_router.post(
+    "/simulation/{profile_id}/checkpoints",
+    response_model=CheckpointResponse,
+)
+async def create_checkpoint(
+    profile_id: str,
+    payload: CreateCheckpointRequest,
+    registry: RunnerRegistry = Depends(get_registry),
+) -> CheckpointResponse:
+    """Saves a MANUAL checkpoint at live or historical sim_time without mutating live progress."""
+    runner = _require_runner(registry, profile_id)
+
+    try:
+        return await runner.save_checkpoint(
+            checkpoint_name=payload.checkpoint_name,
+            target_sim_time=payload.target_sim_time,
+            state_id=payload.state_id,
+        )
+    except (
+        StateNotFoundError,
+        CheckpointNotFoundError,
+        ProfileNotFoundError,
+        SimulationStateConflictError,
+        ValueError,
+        InvalidRewindTargetError,
+    ) as exc:
+        _raise_http_for_domain_error(exc)
+
+
+@api_router.post(
+    "/simulation/{profile_id}/checkpoints/{checkpoint_id}/branch",
+    response_model=BranchStateResponse,
+)
+async def branch_from_checkpoint(
+    profile_id: str,
+    checkpoint_id: UUID,
+    payload: Optional[BranchCheckpointRequest] = None,
+    registry: RunnerRegistry = Depends(get_registry),
+) -> BranchStateResponse:
+    """Non-destructively creates a branched simulation state from an existing checkpoint."""
+    runner = _require_runner(registry, profile_id)
+    req = payload or BranchCheckpointRequest()
+
+    try:
+        return await runner.branch_from_checkpoint(
+            checkpoint_id,
+            new_state_name=req.new_state_name,
+            activate=req.activate,
+        )
+    except (
+        StateNotFoundError,
+        CheckpointNotFoundError,
+        ProfileNotFoundError,
+        SimulationStateConflictError,
+        ValueError,
+        InvalidRewindTargetError,
+    ) as exc:
+        _raise_http_for_domain_error(exc)
+
+
+@api_router.post(
+    "/simulation/{profile_id}/states/branch",
+    response_model=BranchStateResponse,
+)
+async def branch_at_time(
+    profile_id: str,
+    payload: BranchAtTimeRequest,
+    registry: RunnerRegistry = Depends(get_registry),
+) -> BranchStateResponse:
+    """Non-destructively creates a checkpoint (if needed) and branches at a historical sim_time."""
+    runner = _require_runner(registry, profile_id)
+
+    try:
+        return await runner.branch_at_time(
+            target_sim_time=payload.target_sim_time,
+            new_state_name=payload.new_state_name,
+            checkpoint_name=payload.checkpoint_name,
+            state_id=payload.state_id,
+            activate=payload.activate,
+        )
+    except (
+        StateNotFoundError,
+        CheckpointNotFoundError,
+        ProfileNotFoundError,
+        SimulationStateConflictError,
+        ValueError,
+        InvalidRewindTargetError,
+    ) as exc:
+        _raise_http_for_domain_error(exc)
+
+
+@api_router.get(
+    "/simulation/{profile_id}/statistics",
+    response_model=SimulationStatisticsResponse,
+)
+async def get_simulation_statistics(
+    profile_id: str,
+    state_id: Optional[UUID] = Query(default=None, description="Optional target state UUID"),
+    sim_time: Optional[float] = Query(default=None, description="Point-in-time timestamp for replay statistics"),
+    max_points: int = Query(default=500, ge=10, le=5000),
+    registry: RunnerRegistry = Depends(get_registry),
+) -> SimulationStatisticsResponse:
+    """Returns current point-in-time extended statistics alongside historical time-series data."""
+    if sim_time is not None and sim_time < 0.0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="sim_time must be >= 0.0",
+        )
+
+    runner = _require_runner(registry, profile_id)
+
+    try:
+        return await runner.get_statistics(
+            state_id=state_id,
+            sim_time=sim_time,
+            max_points=max_points,
+        )
+    except (
+        StateNotFoundError,
+        CheckpointNotFoundError,
+        ProfileNotFoundError,
+        SimulationStateConflictError,
+        ValueError,
+        InvalidRewindTargetError,
+    ) as exc:
+        _raise_http_for_domain_error(exc)
 
 
 @api_router.get(
@@ -360,12 +545,7 @@ async def get_entity_detail(
     registry: RunnerRegistry = Depends(get_registry),
 ) -> EntityInspectorDetail:
     """Returns deep entity inspection details (LU, Station, Order, or Zone)."""
-    runner = registry.get_runner(profile_id)
-    if runner is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Profile runner '{profile_id}' not found.",
-        )
+    runner = _require_runner(registry, profile_id)
 
     try:
         return await runner.inspect_entity(entity_id=entity_id, sim_time=sim_time)
@@ -396,14 +576,11 @@ async def get_zone_detail(
             detail="sim_time must be greater than or equal to 0.0",
         )
 
-    runner = registry.get_runner(profile_id)
-    if runner is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Profile runner '{profile_id}' not found.",
-        )
+    runner = _require_runner(registry, profile_id)
 
     try:
+        if state_id is not None:
+            await asyncio.to_thread(runner.validate_state_belongs_to_profile, state_id)
         return await runner.get_zone_detail(
             zone_id=zone_id,
             sim_time=sim_time,
@@ -429,14 +606,11 @@ async def get_order_timeline(
     registry: RunnerRegistry = Depends(get_registry),
 ) -> OrderTimelineResponse:
     """Returns all Picking Orders (PIOs) with continuous sim_time stage spans and essential summary info."""
-    runner = registry.get_runner(profile_id)
-    if runner is None:
-        raise HTTPException(
-            status_code=http_status.HTTP_404_NOT_FOUND,
-            detail=f"Profile runner '{profile_id}' not found.",
-        )
+    runner = _require_runner(registry, profile_id)
 
     try:
+        if state_id is not None:
+            await asyncio.to_thread(runner.validate_state_belongs_to_profile, state_id)
         return await runner.get_order_timeline(
             state_id=state_id,
             status=status,
