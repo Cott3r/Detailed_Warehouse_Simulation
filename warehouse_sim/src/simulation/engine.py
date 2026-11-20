@@ -376,8 +376,6 @@ class SCPEngine:
                             picking_reserve.current_units_count += 1
                             uow.inventory.save_storage_area(picking_reserve)
 
-        self.recorder.record_telemetry_sample(uow, state, event.sim_time)
-
         next_tick = round(event.sim_time + self.config.clock.scheduler_tick_interval_sim_s, 6)
         seq = uow.states.next_event_sequence_id(state)
         self.schedule_event(
@@ -1105,6 +1103,17 @@ class SCPEngine:
         else:
             raise ValueError(f"Unknown or unhandled event type: {event.event_type}")
 
+        if event.event_type != EventType.AUTO_SAVE_CHECKPOINT:
+            has_more_at_same_time = bool(
+                self.events
+                and round(self.events[0].sim_time, 6) == round(event.sim_time, 6)
+                and self.events[0].event_type != EventType.AUTO_SAVE_CHECKPOINT
+            )
+            if not has_more_at_same_time:
+                state = uow.states.get_by_id(self.state_id)
+                if state is not None:
+                    self.recorder.record_telemetry_sample(uow, state, event.sim_time)
+
     def run_slice(self, target_sim_time: float) -> EngineBatchSummary:
         """Executes all discrete events up to target_sim_time in strict chronological order."""
         start_wall = time.perf_counter()
@@ -1329,6 +1338,9 @@ class SCPEngine:
         uow.states.save(state)
 
         self._sync_heap_to_db(uow)
+
+        if uow.replay.get_telemetry_sample_at(self.state_id, state.sim_time) is None:
+            self.recorder.record_telemetry_sample(uow, state, state.sim_time)
 
         ckpt = uow.states.create_checkpoint(
             active_state_id=self.state_id,
