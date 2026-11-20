@@ -2,7 +2,7 @@ import React from 'react';
 import type { OrderLifecycleStage, OrderTimelineItem } from '../../types/warehouse';
 import {
   STAGE_VISUAL_META,
-  computeStageSegmentStyle,
+  computeOrderRowLayout,
   computeTimelineBounds,
   formatDuration,
   formatTimelineTime,
@@ -216,6 +216,11 @@ export const OrderTimelineChart: React.FC<OrderTimelineChartProps> = ({
                   STAGE_VISUAL_META.PLANNED;
                 const slaPill = getSlaStatusPill(order);
                 const slaPct = timeToPercent(order.latest_finish_time, bounds);
+                const rowLayout = computeOrderRowLayout(
+                  order,
+                  bounds,
+                  currentSimTime,
+                );
 
                 return (
                   <div
@@ -249,9 +254,19 @@ export const OrderTimelineChart: React.FC<OrderTimelineChartProps> = ({
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-xs font-bold text-slate-100 truncate">
-                          {order.pio_number}
-                        </span>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-mono text-xs font-bold text-slate-100 truncate">
+                            {order.pio_number}
+                          </span>
+                          {rowLayout.laneCount > 1 && (
+                            <span
+                              data-testid={`order-lane-count-${order.pio_number}`}
+                              className="px-1 py-0.5 rounded bg-slate-800/80 border border-slate-700/70 text-[9px] font-mono text-slate-400 shrink-0"
+                            >
+                              {rowLayout.laneCount} lanes
+                            </span>
+                          )}
+                        </div>
                         <span
                           className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold uppercase tracking-wide shrink-0 ${stageMeta.badgeClass}`}
                         >
@@ -280,7 +295,10 @@ export const OrderTimelineChart: React.FC<OrderTimelineChartProps> = ({
                     </div>
 
                     {/* Continuous Stage Track Cell */}
-                    <div className="relative flex-1 min-h-[48px] flex items-center">
+                    <div
+                      className="relative flex-1"
+                      style={{ minHeight: `${rowLayout.rowHeightPx}px` }}
+                    >
                       {/* Subtle SLA Deadline Marker */}
                       <div
                         data-testid={`order-sla-marker-${order.pio_number}`}
@@ -301,45 +319,81 @@ export const OrderTimelineChart: React.FC<OrderTimelineChartProps> = ({
                         />
                       </div>
 
-                      {/* Stage Interval Bars */}
-                      {order.stages.map((stage) => {
-                        const seg = computeStageSegmentStyle(
-                          stage,
-                          bounds,
-                          currentSimTime,
-                        );
-                        if (!seg.visible) {
-                          return null;
-                        }
+                      {/* Subtle Sub-Lane Guide Bands */}
+                      {rowLayout.laneCount > 1 &&
+                        rowLayout.lanes.map((lane) => (
+                          <div
+                            key={`${lane.reactKey}-guide`}
+                            style={{
+                              top: `${lane.topPx}px`,
+                              height: `${lane.heightPx}px`,
+                            }}
+                            className="pointer-events-none absolute left-0 right-0 rounded-sm bg-slate-950/25 border-y border-slate-800/35"
+                          />
+                        ))}
+
+                      {/* Multi-Lane Stage Interval Bars */}
+                      {rowLayout.lanes.map((lane) => {
+                        const { stage, segment } = lane;
                         const meta =
                           STAGE_VISUAL_META[stage.stage] ??
                           STAGE_VISUAL_META.PLANNED;
-                        const tooltip = `${meta.label} (${stage.status}): ${formatTimelineTime(seg.startSimTime)} → ${formatTimelineTime(seg.endSimTime)} (${formatDuration(stage.duration_s)})`;
+                        const instanceLabel =
+                          stage.label?.trim() ||
+                          stage.entity_code?.trim() ||
+                          null;
+                        const tooltipBase = instanceLabel
+                          ? `${meta.label} (${instanceLabel}) (${stage.status})`
+                          : `${meta.label} (${stage.status})`;
+                        const tooltip = `${tooltipBase}: ${formatTimelineTime(segment.startSimTime)} → ${formatTimelineTime(segment.endSimTime)} (${formatDuration(stage.duration_s)})`;
+                        const showAdjacentLabel =
+                          Boolean(instanceLabel) &&
+                          segment.widthPct < 10 &&
+                          segment.leftPct < 88;
 
                         return (
-                          <button
-                            key={stage.stage}
-                            type="button"
-                            data-testid={`order-stage-bar-${order.pio_number}-${stage.stage}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onSelectOrder(order.pio_id);
-                            }}
-                            title={tooltip}
-                            aria-label={`${order.pio_number} ${tooltip}`}
-                            style={{
-                              left: `${seg.leftPct}%`,
-                              width: `${seg.widthPct}%`,
-                              minWidth: `${seg.minWidthPx}px`,
-                            }}
-                            className={`absolute top-1/2 -translate-y-1/2 h-6 rounded-sm border px-1.5 flex items-center overflow-hidden text-[10px] font-semibold tracking-tight transition-opacity hover:opacity-95 focus:outline-none focus:ring-2 focus:ring-sky-400 ${meta.barClass} ${
-                              stage.status === 'ACTIVE'
-                                ? 'ring-1 ring-white/25'
-                                : ''
-                            }`}
-                          >
-                            <span className="truncate">{meta.shortLabel}</span>
-                          </button>
+                          <React.Fragment key={lane.reactKey}>
+                            <button
+                              type="button"
+                              data-testid={lane.testId}
+                              data-stage-type={stage.stage}
+                              data-lane-index={lane.laneIndex}
+                              data-stage-instance={lane.instanceKey}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSelectOrder(order.pio_id);
+                              }}
+                              title={tooltip}
+                              aria-label={`${order.pio_number} ${tooltip}`}
+                              style={{
+                                top: `${lane.topPx}px`,
+                                height: `${lane.heightPx}px`,
+                                left: `${segment.leftPct}%`,
+                                width: `${segment.widthPct}%`,
+                                minWidth: `${segment.minWidthPx}px`,
+                              }}
+                              className={`absolute rounded-sm border px-1.5 flex items-center overflow-hidden text-[10px] font-semibold tracking-tight transition-opacity hover:opacity-95 focus:outline-none focus:ring-2 focus:ring-sky-400 ${meta.barClass} ${
+                                stage.status === 'ACTIVE'
+                                  ? 'ring-1 ring-white/25'
+                                  : ''
+                              }`}
+                            >
+                              <span className="truncate">{lane.barLabel}</span>
+                            </button>
+                            {showAdjacentLabel && (
+                              <span
+                                aria-hidden="true"
+                                style={{
+                                  top: `${lane.topPx}px`,
+                                  height: `${lane.heightPx}px`,
+                                  left: `calc(${segment.leftPct + segment.widthPct}% + 6px)`,
+                                }}
+                                className="pointer-events-none absolute flex items-center text-[10px] font-mono text-slate-300 whitespace-nowrap"
+                              >
+                                {instanceLabel}
+                              </span>
+                            )}
+                          </React.Fragment>
                         );
                       })}
                     </div>
