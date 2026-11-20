@@ -9,6 +9,7 @@ import { create } from 'zustand';
 import { api } from '../services/api';
 import { SimWebSocketClient } from '../services/websocket';
 import type {
+  BranchStateResponse,
   CheckpointSummaryDTO,
   EntityInspectorDetail,
   EntityType,
@@ -92,6 +93,24 @@ export interface SimActions {
   step: (stepSeconds?: number) => Promise<void>;
   setSpeed: (speed: number) => Promise<void>;
   saveState: (checkpointName: string) => Promise<void>;
+  createCheckpoint: (options?: {
+    checkpointName?: string;
+    targetSimTime?: number;
+    stateId?: string;
+  }) => Promise<CheckpointSummaryDTO>;
+  branchFromCheckpoint: (
+    checkpointId: string,
+    options?: { newStateName?: string; activate?: boolean },
+  ) => Promise<BranchStateResponse>;
+  branchAtTime: (
+    targetSimTime: number,
+    options?: {
+      newStateName?: string;
+      checkpointName?: string;
+      stateId?: string;
+      activate?: boolean;
+    },
+  ) => Promise<BranchStateResponse>;
   generateOrders: (req: GenerateOrdersRequest) => Promise<GenerateOrdersResponse>;
   setMode: (mode: SimMode) => Promise<void>;
   setReplaySpeed: (speed: number) => void;
@@ -214,6 +233,27 @@ export const useSimStore = create<SimStore>((set, get) => {
     void get().fetchTimeline();
     void get().fetchOrdersConfig();
     void get().fetchCheckpoints(snapshot.state_id, { silent: true });
+  };
+
+  const executeBranch = async (
+    activeProfileId: string,
+    activate: boolean,
+    runBranch: (shouldActivate: boolean) => Promise<BranchStateResponse>,
+  ): Promise<BranchStateResponse> => {
+    set({ isBranchingState: true, lastError: null });
+    try {
+      const res = await runBranch(activate);
+      if (activate) {
+        applyActivatedSnapshot(res.snapshot, activeProfileId);
+      }
+      await refreshProfilesSilently();
+      set({ isBranchingState: false });
+      return res;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      set({ isBranchingState: false, lastError: message });
+      throw err;
+    }
   };
 
   return {
@@ -538,11 +578,112 @@ export const useSimStore = create<SimStore>((set, get) => {
       });
       set({ snapshot: updated, isSavingState: false });
       void get().fetchTimeline();
+      void get().fetchCheckpoints(undefined, { silent: true });
+      void refreshProfilesSilently();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       set({ isSavingState: false, lastError: message });
       throw err;
     }
+  },
+
+  createCheckpoint: async (options?: {
+    checkpointName?: string;
+    targetSimTime?: number;
+    stateId?: string;
+  }) => {
+    const { activeProfileId } = get();
+    if (!activeProfileId) {
+      throw new Error('Cannot create checkpoint: no active profile.');
+    }
+
+    set({ isSavingState: true, lastError: null });
+    try {
+      const preCallState = get();
+      const resolvedTargetSimTime =
+        options?.targetSimTime !== undefined
+          ? options.targetSimTime
+          : preCallState.mode === 'REPLAY' && preCallState.replaySimTime !== null
+            ? preCallState.replaySimTime
+            : undefined;
+
+      const res = await api.createCheckpoint(activeProfileId, {
+        ...(options?.checkpointName
+          ? { checkpoint_name: options.checkpointName }
+          : {}),
+        ...(resolvedTargetSimTime !== undefined
+          ? { target_sim_time: resolvedTargetSimTime }
+          : {}),
+        ...(options?.stateId ? { state_id: options.stateId } : {}),
+      });
+
+      const state = get();
+      const shouldApplyLiveSnapshot =
+        state.mode === 'LIVE' &&
+        resolvedTargetSimTime === undefined &&
+        (!options?.stateId || options.stateId === state.activeStateId);
+
+      set({
+        isSavingState: false,
+        lastError: null,
+        ...(shouldApplyLiveSnapshot ? { snapshot: res.snapshot } : {}),
+      });
+
+      void get().fetchTimeline();
+      void get().fetchCheckpoints(undefined, { silent: true });
+      await refreshProfilesSilently();
+      return res.checkpoint;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      set({ isSavingState: false, lastError: message });
+      throw err;
+    }
+  },
+
+  branchFromCheckpoint: async (
+    checkpointId: string,
+    options?: { newStateName?: string; activate?: boolean },
+  ) => {
+    const { activeProfileId } = get();
+    if (!activeProfileId) {
+      throw new Error('Cannot branch checkpoint: no active profile.');
+    }
+
+    const activate = options?.activate ?? true;
+    return executeBranch(activeProfileId, activate, (shouldActivate) =>
+      api.branchFromCheckpoint(activeProfileId, checkpointId, {
+        ...(options?.newStateName ? { new_state_name: options.newStateName } : {}),
+        activate: shouldActivate,
+      }),
+    );
+  },
+
+  branchAtTime: async (
+    targetSimTime: number,
+    options?: {
+      newStateName?: string;
+      checkpointName?: string;
+      stateId?: string;
+      activate?: boolean;
+    },
+  ) => {
+    const { activeProfileId } = get();
+    if (!activeProfileId) {
+      throw new Error('Cannot branch at time: no active profile.');
+    }
+
+    const activate = options?.activate ?? true;
+    return executeBranch(activeProfileId, activate, (shouldActivate) =>
+      api.branchAtTime(activeProfileId, {
+        target_sim_time: targetSimTime,
+        ...(options?.newStateName ? { new_state_name: options.newStateName } : {}),
+        ...(options?.checkpointName
+          ? { checkpoint_name: options.checkpointName }
+          : {}),
+        ...(options?.stateId ? { state_id: options.stateId } : {}),
+        activate: shouldActivate,
+      }),
+    );
   },
 
   generateOrders: async (req: GenerateOrdersRequest) => {
