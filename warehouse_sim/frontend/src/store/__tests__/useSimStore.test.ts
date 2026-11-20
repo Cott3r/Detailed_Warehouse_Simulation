@@ -9,6 +9,7 @@ import type {
   OrderTimelineResponse,
   PIOConfigResponse,
   ProfileWithStatesDTO,
+  SimulationStatisticsResponse,
   TimelineResponse,
   WarehouseSnapshotPayload,
   ZoneDetailResponse,
@@ -1900,5 +1901,349 @@ describe('Zustand Simulation Store (src/store/useSimStore.ts)', () => {
       expect(listCkptsSpy).toHaveBeenCalledWith('default_warehouse', 'state-uuid-2');
       expect(getProfilesSpy).toHaveBeenCalled();
     });
+  });
+
+  it('initializes statistics state cleanly and fetchStatistics forwards options including simTime: 0', async () => {
+    expect(useSimStore.getState().statistics).toBeNull();
+    expect(useSimStore.getState().isLoadingStatistics).toBe(false);
+
+    const getStatsSpy = vi.spyOn(api, 'getStatistics');
+    expect(await useSimStore.getState().fetchStatistics()).toBeNull();
+    expect(getStatsSpy).not.toHaveBeenCalled();
+
+    useSimStore.setState({
+      activeProfileId: 'default_warehouse',
+      activeStateId: 'state-uuid-1',
+    });
+
+    let resolveStats!: (value: SimulationStatisticsResponse) => void;
+    const pendingStats = new Promise<SimulationStatisticsResponse>((resolve) => {
+      resolveStats = resolve;
+    });
+    getStatsSpy.mockReturnValueOnce(pendingStats);
+
+    const mockStats: SimulationStatisticsResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      sim_time: 0,
+      mode: 'REPLAY',
+      current: {
+        high_bay_pallets_total: 40,
+        high_bay_pallets_by_item: { 'SKU-1001': 40 },
+        scp_reserve_cases_total: 120,
+        scp_reserve_cases_by_item: { 'SKU-1001': 120 },
+        active_repacking_stations: 1,
+        active_tpos: 2,
+        active_picking_stations: 1,
+      },
+      min_sim_time: 0,
+      max_sim_time: 100,
+      series: [
+        {
+          sim_time: 0,
+          scp_reserve_trays: 12,
+          scp_reserve_utilization_pct: 10,
+          hours_of_supply: 2.0,
+          high_bay_pallets_total: 40,
+          high_bay_pallets_by_item: { 'SKU-1001': 40 },
+          scp_reserve_cases_total: 120,
+          scp_reserve_cases_by_item: { 'SKU-1001': 120 },
+          active_repacking_stations: 1,
+          active_tpos: 2,
+          active_picking_stations: 1,
+        },
+      ],
+      markers: [],
+    };
+
+    const fetchPromise = useSimStore
+      .getState()
+      .fetchStatistics({ simTime: 0, maxPoints: 250 });
+
+    expect(useSimStore.getState().isLoadingStatistics).toBe(true);
+    expect(getStatsSpy).toHaveBeenCalledWith('default_warehouse', {
+      stateId: 'state-uuid-1',
+      simTime: 0,
+      maxPoints: 250,
+    });
+
+    resolveStats(mockStats);
+    const result = await fetchPromise;
+
+    expect(result).toEqual(mockStats);
+    expect(useSimStore.getState().statistics).toEqual(mockStats);
+    expect(useSimStore.getState().isLoadingStatistics).toBe(false);
+    expect(useSimStore.getState().lastError).toBeNull();
+  });
+
+  it('fetchStatistics drops stale responses across loadProfile, branchFromCheckpoint, reset, and newer requests', async () => {
+    const staleStats: SimulationStatisticsResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      sim_time: 50,
+      mode: 'LIVE',
+      current: {
+        high_bay_pallets_total: 99,
+        high_bay_pallets_by_item: {},
+        scp_reserve_cases_total: 99,
+        scp_reserve_cases_by_item: {},
+        active_repacking_stations: 1,
+        active_tpos: 1,
+        active_picking_stations: 1,
+      },
+      min_sim_time: 0,
+      max_sim_time: 50,
+      series: [],
+      markers: [],
+    };
+    const newerStats: SimulationStatisticsResponse = {
+      ...staleStats,
+      state_id: 'state-uuid-2',
+      sim_time: 120,
+      current: {
+        ...staleStats.current,
+        high_bay_pallets_total: 55,
+      },
+    };
+
+    vi.spyOn(api, 'getTimeline').mockResolvedValue({
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-2',
+      min_sim_time: 0,
+      max_sim_time: 120,
+      current_sim_time: 120,
+      max_trays: 200,
+      target_hours_of_supply: 2.0,
+      series: [],
+      markers: [],
+    });
+    vi.spyOn(api, 'getOrdersConfig').mockRejectedValue(new Error('ignore'));
+    vi.spyOn(api, 'listCheckpoints').mockResolvedValue([]);
+    vi.spyOn(api, 'getProfiles').mockResolvedValue([]);
+
+    // 1. loadProfile invalidates in-flight fetchStatistics
+    useSimStore.setState({
+      activeProfileId: 'default_warehouse',
+      activeStateId: 'state-uuid-1',
+    });
+
+    let resolve1!: (val: SimulationStatisticsResponse) => void;
+    const p1 = new Promise<SimulationStatisticsResponse>((r) => {
+      resolve1 = r;
+    });
+    const getStatsSpy = vi.spyOn(api, 'getStatistics').mockReturnValueOnce(p1);
+
+    const inflight1 = useSimStore.getState().fetchStatistics();
+    expect(useSimStore.getState().isLoadingStatistics).toBe(true);
+
+    vi.spyOn(api, 'loadProfile').mockResolvedValueOnce({
+      ...mockSnapshot,
+      state_id: 'state-uuid-2',
+    });
+    await useSimStore.getState().loadProfile('default_warehouse', 'state-uuid-2');
+
+    resolve1(staleStats);
+    expect(await inflight1).toBeNull();
+    expect(useSimStore.getState().statistics).toBeNull();
+    expect(useSimStore.getState().isLoadingStatistics).toBe(false);
+
+    // 2. branchFromCheckpoint invalidates in-flight fetchStatistics
+    let resolve2!: (val: SimulationStatisticsResponse) => void;
+    const p2 = new Promise<SimulationStatisticsResponse>((r) => {
+      resolve2 = r;
+    });
+    getStatsSpy.mockReturnValueOnce(p2);
+
+    const inflight2 = useSimStore.getState().fetchStatistics();
+    expect(useSimStore.getState().isLoadingStatistics).toBe(true);
+
+    vi.spyOn(api, 'branchFromCheckpoint').mockResolvedValueOnce({
+      state: {
+        state_id: 'state-branch-2',
+        profile_name: 'default_warehouse',
+        state_name: 'Branch 2',
+        sim_time: 40,
+        speed_multiplier: 1,
+        status: 'PAUSED',
+        hours_of_supply: 2.0,
+        master_seed: 1,
+        state_digest: 'd2',
+        created_at: '2026-11-20T12:00:00Z',
+        updated_at: '2026-11-20T12:00:00Z',
+      },
+      source_checkpoint_id: 'ckpt-2',
+      snapshot: {
+        ...mockSnapshot,
+        state_id: 'state-branch-2',
+      },
+    });
+    await useSimStore.getState().branchFromCheckpoint('ckpt-2');
+
+    resolve2(staleStats);
+    expect(await inflight2).toBeNull();
+    expect(useSimStore.getState().statistics).toBeNull();
+    expect(useSimStore.getState().isLoadingStatistics).toBe(false);
+
+    // 3. Overlapping fetchStatistics on same state preserves newer response
+    let resolveSlow!: (val: SimulationStatisticsResponse) => void;
+    let resolveFast!: (val: SimulationStatisticsResponse) => void;
+    getStatsSpy
+      .mockReturnValueOnce(
+        new Promise<SimulationStatisticsResponse>((r) => {
+          resolveSlow = r;
+        }),
+      )
+      .mockReturnValueOnce(
+        new Promise<SimulationStatisticsResponse>((r) => {
+          resolveFast = r;
+        }),
+      );
+
+    const slowCall = useSimStore.getState().fetchStatistics();
+    const fastCall = useSimStore.getState().fetchStatistics();
+
+    resolveFast(newerStats);
+    expect(await fastCall).toEqual(newerStats);
+    expect(useSimStore.getState().statistics).toEqual(newerStats);
+    expect(useSimStore.getState().isLoadingStatistics).toBe(false);
+
+    resolveSlow(staleStats);
+    expect(await slowCall).toBeNull();
+    expect(useSimStore.getState().statistics).toEqual(newerStats);
+
+    // 4. reset() invalidates in-flight fetchStatistics and clears statistics
+    let resolveReset!: (val: SimulationStatisticsResponse) => void;
+    getStatsSpy.mockReturnValueOnce(
+      new Promise<SimulationStatisticsResponse>((r) => {
+        resolveReset = r;
+      }),
+    );
+    const inflightBeforeReset = useSimStore.getState().fetchStatistics();
+    useSimStore.getState().reset();
+
+    resolveReset(staleStats);
+    expect(await inflightBeforeReset).toBeNull();
+    expect(useSimStore.getState().statistics).toBeNull();
+    expect(useSimStore.getState().isLoadingStatistics).toBe(false);
+  });
+
+  it('clears stale statistics on branchFromCheckpoint, rewindToTime, and WebSocket stateChanged', async () => {
+    const existingStats: SimulationStatisticsResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      sim_time: 100,
+      mode: 'LIVE',
+      current: {
+        high_bay_pallets_total: 80,
+        high_bay_pallets_by_item: { 'SKU-1001': 80 },
+        scp_reserve_cases_total: 200,
+        scp_reserve_cases_by_item: { 'SKU-1001': 200 },
+        active_repacking_stations: 2,
+        active_tpos: 3,
+        active_picking_stations: 1,
+      },
+      min_sim_time: 0,
+      max_sim_time: 100,
+      series: [],
+      markers: [],
+    };
+
+    vi.spyOn(api, 'loadProfile').mockResolvedValueOnce(mockSnapshot);
+    vi.spyOn(api, 'getTimeline').mockResolvedValue({
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      min_sim_time: 0,
+      max_sim_time: 100,
+      current_sim_time: 100,
+      max_trays: 200,
+      target_hours_of_supply: 2.0,
+      series: [],
+      markers: [],
+    });
+    vi.spyOn(api, 'getOrdersConfig').mockRejectedValue(new Error('ignore'));
+    vi.spyOn(api, 'listCheckpoints').mockResolvedValue([]);
+    vi.spyOn(api, 'getProfiles').mockResolvedValue([]);
+
+    await useSimStore.getState().loadProfile('default_warehouse');
+
+    // 1. rewindToTime clears stale statistics
+    useSimStore.setState({ statistics: existingStats, isLoadingStatistics: true });
+    vi.spyOn(api, 'controlSimulation').mockResolvedValueOnce({
+      ...mockSnapshot,
+      sim_time: 20,
+    });
+    await useSimStore.getState().rewindToTime(20);
+    expect(useSimStore.getState().statistics).toBeNull();
+    expect(useSimStore.getState().isLoadingStatistics).toBe(false);
+
+    // 2. branchFromCheckpoint clears stale statistics
+    useSimStore.setState({ statistics: existingStats, isLoadingStatistics: true });
+    vi.spyOn(api, 'branchFromCheckpoint').mockResolvedValueOnce({
+      state: {
+        state_id: 'state-branch-clear',
+        profile_name: 'default_warehouse',
+        state_name: 'Branch Clear',
+        sim_time: 20,
+        speed_multiplier: 1,
+        status: 'PAUSED',
+        hours_of_supply: 2.0,
+        master_seed: 1,
+        state_digest: 'd-clear',
+        created_at: '2026-11-20T12:00:00Z',
+        updated_at: '2026-11-20T12:00:00Z',
+      },
+      source_checkpoint_id: 'ckpt-clear',
+      snapshot: {
+        ...mockSnapshot,
+        state_id: 'state-branch-clear',
+      },
+    });
+    await useSimStore.getState().branchFromCheckpoint('ckpt-clear');
+    expect(useSimStore.getState().statistics).toBeNull();
+    expect(useSimStore.getState().isLoadingStatistics).toBe(false);
+
+    // 3. WebSocket stateChanged clears stale statistics
+    useSimStore.setState({ statistics: existingStats, isLoadingStatistics: true });
+    const latestWs =
+      MockWebSocketForStore.instances[MockWebSocketForStore.instances.length - 1];
+    latestWs.simulateSnapshot({
+      ...mockSnapshot,
+      state_id: 'state-ws-next',
+    });
+    expect(useSimStore.getState().statistics).toBeNull();
+    expect(useSimStore.getState().isLoadingStatistics).toBe(false);
+  });
+
+  it('fetchStatistics handles errors cleanly without leaking stale rejections', async () => {
+    useSimStore.setState({
+      activeProfileId: 'default_warehouse',
+      activeStateId: 'state-uuid-1',
+    });
+
+    const getStatsSpy = vi
+      .spyOn(api, 'getStatistics')
+      .mockRejectedValueOnce(new Error('Statistics endpoint unavailable'));
+
+    const res = await useSimStore.getState().fetchStatistics();
+    expect(res).toBeNull();
+    expect(useSimStore.getState().isLoadingStatistics).toBe(false);
+    expect(useSimStore.getState().lastError).toBe(
+      'Statistics endpoint unavailable',
+    );
+
+    // Stale rejection after reset must not set lastError
+    let rejectStale!: (reason?: unknown) => void;
+    getStatsSpy.mockReturnValueOnce(
+      new Promise<SimulationStatisticsResponse>((_, reject) => {
+        rejectStale = reject;
+      }),
+    );
+
+    const inflightErr = useSimStore.getState().fetchStatistics();
+    useSimStore.getState().reset();
+    rejectStale(new Error('Late stale error'));
+    expect(await inflightErr).toBeNull();
+    expect(useSimStore.getState().lastError).toBeNull();
+    expect(useSimStore.getState().isLoadingStatistics).toBe(false);
   });
 });

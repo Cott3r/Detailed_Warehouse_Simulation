@@ -21,6 +21,7 @@ import type {
   PIOConfigResponse,
   ProfileWithStatesDTO,
   SimMode,
+  SimulationStatisticsResponse,
   TimelineResponse,
   UpdatePIOConfigRequest,
   WarehouseSnapshotPayload,
@@ -47,6 +48,8 @@ export interface SimState {
   isLoadingZoneDetail: boolean;
   orderTimeline: OrderTimelineResponse | null;
   isLoadingOrderTimeline: boolean;
+  statistics: SimulationStatisticsResponse | null;
+  isLoadingStatistics: boolean;
   ordersConfig: PIOConfigResponse | null;
   isLoadingOrdersConfig: boolean;
   isUpdatingOrdersConfig: boolean;
@@ -130,6 +133,10 @@ export interface SimActions {
     limit?: number;
     offset?: number;
   }) => Promise<void>;
+  fetchStatistics: (options?: {
+    simTime?: number;
+    maxPoints?: number;
+  }) => Promise<SimulationStatisticsResponse | null>;
   reset: () => void;
   getWsClient: () => SimWebSocketClient | null;
 }
@@ -156,6 +163,8 @@ const initialState: SimState = {
   isLoadingZoneDetail: false,
   orderTimeline: null,
   isLoadingOrderTimeline: false,
+  statistics: null,
+  isLoadingStatistics: false,
   ordersConfig: null,
   isLoadingOrdersConfig: false,
   isUpdatingOrdersConfig: false,
@@ -175,6 +184,7 @@ let activeWsClient: SimWebSocketClient | null = null;
 let storeResetSeq = 0;
 let ordersConfigResetSeq = 0;
 let ordersConfigFetchSeq = 0;
+let statisticsFetchSeq = 0;
 
 function createStateSwitchPatch(state: SimState, snapshot: WarehouseSnapshotPayload) {
   return {
@@ -194,6 +204,8 @@ function createStateSwitchPatch(state: SimState, snapshot: WarehouseSnapshotPayl
     isLoadingZoneDetail: false,
     orderTimeline: null,
     isLoadingOrderTimeline: false,
+    statistics: null,
+    isLoadingStatistics: false,
     ordersConfig: null,
     isLoadingOrdersConfig: false,
     isUpdatingOrdersConfig: false,
@@ -220,6 +232,7 @@ export const useSimStore = create<SimStore>((set, get) => {
   ) => {
     ordersConfigResetSeq += 1;
     ordersConfigFetchSeq += 1;
+    statisticsFetchSeq += 1;
     const resolvedProfileId =
       snapshot.profile_name || fallbackProfileId || get().activeProfileId || '';
 
@@ -269,6 +282,7 @@ export const useSimStore = create<SimStore>((set, get) => {
       storeResetSeq += 1;
       ordersConfigResetSeq += 1;
       ordersConfigFetchSeq += 1;
+      statisticsFetchSeq += 1;
       set({ ...initialState });
     },
 
@@ -432,6 +446,7 @@ export const useSimStore = create<SimStore>((set, get) => {
           if (stateChanged) {
             ordersConfigResetSeq += 1;
             ordersConfigFetchSeq += 1;
+            statisticsFetchSeq += 1;
             set((state) => ({
               ...createStateSwitchPatch(state, snapshot),
               isConnected: true,
@@ -758,6 +773,7 @@ export const useSimStore = create<SimStore>((set, get) => {
       });
       ordersConfigResetSeq += 1;
       ordersConfigFetchSeq += 1;
+      statisticsFetchSeq += 1;
       set({
         snapshot: updated,
         mode: 'LIVE',
@@ -766,6 +782,8 @@ export const useSimStore = create<SimStore>((set, get) => {
         selectedEntityType: null,
         selectedEntityDetail: null,
         isLoadingEntityDetail: false,
+        statistics: null,
+        isLoadingStatistics: false,
         ordersConfig: null,
         isLoadingOrdersConfig: false,
         dataRevision: get().dataRevision + 1,
@@ -995,6 +1013,49 @@ export const useSimStore = create<SimStore>((set, get) => {
       if (get().activeProfileId === activeProfileId && get().activeStateId === activeStateId) {
         set({ isLoadingOrderTimeline: false, lastError: message });
       }
+    }
+  },
+
+  fetchStatistics: async (options?: {
+    simTime?: number;
+    maxPoints?: number;
+  }) => {
+    const { activeProfileId, activeStateId } = get();
+    if (!activeProfileId) {
+      return null;
+    }
+
+    const fetchSeq = ++statisticsFetchSeq;
+    const resetSeq = storeResetSeq;
+    set({ isLoadingStatistics: true, lastError: null });
+
+    try {
+      const statistics = await api.getStatistics(activeProfileId, {
+        stateId: activeStateId || undefined,
+        simTime: options?.simTime,
+        maxPoints: options?.maxPoints,
+      });
+      if (
+        fetchSeq === statisticsFetchSeq &&
+        resetSeq === storeResetSeq &&
+        get().activeProfileId === activeProfileId &&
+        get().activeStateId === activeStateId
+      ) {
+        set({ statistics, isLoadingStatistics: false });
+        return statistics;
+      }
+      return null;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (
+        fetchSeq === statisticsFetchSeq &&
+        resetSeq === storeResetSeq &&
+        get().activeProfileId === activeProfileId &&
+        get().activeStateId === activeStateId
+      ) {
+        set({ isLoadingStatistics: false, lastError: message });
+      }
+      return null;
     }
   },
   };
