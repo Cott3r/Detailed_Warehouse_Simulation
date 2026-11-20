@@ -186,6 +186,94 @@ class StateRepository:
     def __init__(self, session: Session) -> None:
         self.session = session
 
+    @staticmethod
+    def _remap_payload_json(
+        payload_json: str,
+        lookup: dict[UUID, Any],
+        stringify: bool = True,
+    ) -> str:
+        """Remaps UUID string values inside a JSON dict payload using lookup; leaves unmatched/non-dict payloads unchanged."""
+        if not payload_json or not lookup:
+            return payload_json
+        try:
+            parsed = json.loads(payload_json)
+        except (TypeError, ValueError):
+            return payload_json
+        if not isinstance(parsed, dict):
+            return payload_json
+
+        changed = False
+
+        def _transform(value: Any) -> Any:
+            nonlocal changed
+            if isinstance(value, str):
+                try:
+                    uid = UUID(value)
+                except (ValueError, TypeError, AttributeError):
+                    return value
+                if uid in lookup:
+                    changed = True
+                    replacement = lookup[uid]
+                    return str(replacement) if stringify else replacement
+                return value
+            if isinstance(value, dict):
+                return {k: _transform(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [_transform(item) for item in value]
+            return value
+
+        remapped = _transform(parsed)
+        if not changed:
+            return payload_json
+        return json.dumps(remapped, sort_keys=True)
+
+    def _get_checkpoint_id_map(self, snapshot_state_id: UUID) -> dict[str, str]:
+        """Loads the _CHECKPOINT_ID_MAP payload stored on a checkpoint snapshot state."""
+        map_event = self.session.exec(
+            select(SimulationEventRecord).where(
+                SimulationEventRecord.state_id == snapshot_state_id,
+                SimulationEventRecord.event_type == "_CHECKPOINT_ID_MAP",
+            )
+        ).first()
+        if not map_event or not map_event.payload_json:
+            return {}
+        try:
+            parsed = json.loads(map_event.payload_json)
+        except (TypeError, ValueError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    @staticmethod
+    def _build_cloned_state(
+        source_state: SimulationState,
+        state_name: str,
+        is_checkpoint_snapshot: bool,
+        parent_state_id: Optional[UUID] = None,
+        parent_checkpoint_id: Optional[UUID] = None,
+        genesis_checkpoint_id: Optional[UUID] = None,
+        status: Optional[SimulationRunStatus] = None,
+    ) -> SimulationState:
+        """Creates an unpersisted SimulationState copying simulation scalars from source_state."""
+        return SimulationState(
+            profile_id=source_state.profile_id,
+            genesis_checkpoint_id=genesis_checkpoint_id,
+            parent_state_id=parent_state_id,
+            parent_checkpoint_id=parent_checkpoint_id,
+            state_name=state_name,
+            is_checkpoint_snapshot=is_checkpoint_snapshot,
+            sim_time=source_state.sim_time,
+            speed_multiplier=source_state.speed_multiplier,
+            status=status if status is not None else source_state.status,
+            hours_of_supply=source_state.hours_of_supply,
+            master_seed=source_state.master_seed,
+            rng_state_json=source_state.rng_state_json,
+            pio_config_json=source_state.pio_config_json,
+            exact_wave_cursor=source_state.exact_wave_cursor,
+            next_entity_seq=source_state.next_entity_seq,
+            next_event_seq=source_state.next_event_seq,
+            state_digest=source_state.state_digest,
+        )
+
     def get_by_id(self, state_id: UUID) -> Optional[SimulationState]:
         return self.session.get(SimulationState, state_id)
 
@@ -219,6 +307,19 @@ class StateRepository:
         return checkpoint
 
     def delete_checkpoint(self, checkpoint: SimulationCheckpoint) -> None:
+        children = list(
+            self.session.exec(
+                select(SimulationCheckpoint).where(
+                    SimulationCheckpoint.active_state_id == checkpoint.active_state_id,
+                    SimulationCheckpoint.parent_checkpoint_id == checkpoint.id,
+                )
+            ).all()
+        )
+        for child in children:
+            child.parent_checkpoint_id = checkpoint.parent_checkpoint_id
+            self.session.add(child)
+        self.session.flush()
+
         snap_id = checkpoint.snapshot_state_id
         self.session.delete(checkpoint)
         self.session.flush()
@@ -518,7 +619,7 @@ class StateRepository:
                 priority=ev.priority,
                 event_type=ev.event_type,
                 entity_id=remap(ev.entity_id),
-                payload_json=ev.payload_json,
+                payload_json=self._remap_payload_json(ev.payload_json, id_map, stringify=True),
             ))
 
         if is_checkpoint_snapshot:
@@ -546,22 +647,11 @@ class StateRepository:
         if not source_state:
             raise ValueError(f"Source state {source_state_id} not found")
 
-        target_state = SimulationState(
-            profile_id=source_state.profile_id,
-            genesis_checkpoint_id=source_state.genesis_checkpoint_id,
+        target_state = self._build_cloned_state(
+            source_state=source_state,
             state_name=new_state_name,
             is_checkpoint_snapshot=is_checkpoint_snapshot,
-            sim_time=source_state.sim_time,
-            speed_multiplier=source_state.speed_multiplier,
-            status=source_state.status,
-            hours_of_supply=source_state.hours_of_supply,
-            master_seed=source_state.master_seed,
-            rng_state_json=source_state.rng_state_json,
-            pio_config_json=source_state.pio_config_json,
-            exact_wave_cursor=source_state.exact_wave_cursor,
-            next_entity_seq=source_state.next_entity_seq,
-            next_event_seq=source_state.next_event_seq,
-            state_digest=source_state.state_digest,
+            genesis_checkpoint_id=source_state.genesis_checkpoint_id,
         )
         self.session.add(target_state)
         self.session.flush()
@@ -574,16 +664,320 @@ class StateRepository:
         )
         return target_state
 
+    def clone_snapshot_for_checkpoint(
+        self,
+        source_snapshot_state_id: UUID,
+        new_snapshot_name: str,
+        original_active_entity_ids: Optional[dict[str, str]] = None,
+    ) -> SimulationState:
+        """Clones an immutable snapshot state with fresh PKs while preserving original active entity ID mappings."""
+        source_snap = self.get_by_id(source_snapshot_state_id)
+        if not source_snap:
+            raise ValueError(f"Snapshot state {source_snapshot_state_id} not found")
+
+        orig_map = (
+            dict(original_active_entity_ids)
+            if original_active_entity_ids is not None
+            else self._get_checkpoint_id_map(source_snapshot_state_id)
+        )
+
+        new_snap = self._build_cloned_state(
+            source_state=source_snap,
+            state_name=new_snapshot_name,
+            is_checkpoint_snapshot=True,
+            genesis_checkpoint_id=source_snap.genesis_checkpoint_id,
+        )
+        self.session.add(new_snap)
+        self.session.flush()
+
+        id_map = self._copy_child_entities(
+            source_state_id=source_snapshot_state_id,
+            target_state_id=new_snap.id,
+            target_id_override_map={},
+            is_checkpoint_snapshot=False,
+        )
+        remapped_reverse = {
+            str(new_snap_id): orig_map.get(str(old_snap_id), str(old_snap_id))
+            for old_snap_id, new_snap_id in id_map.items()
+        }
+        self.session.add(SimulationEventRecord(
+            id=uuid4(),
+            state_id=new_snap.id,
+            sequence_id=0,
+            sim_time=0.0,
+            priority=0,
+            event_type="_CHECKPOINT_ID_MAP",
+            payload_json=json.dumps(remapped_reverse),
+        ))
+        self.session.flush()
+        return new_snap
+
+    def prepare_temp_state_from_checkpoint(
+        self,
+        checkpoint_id: UUID,
+        temp_state_name: str,
+    ) -> tuple[UUID, dict[UUID, UUID], dict[str, str]]:
+        """Clones checkpoint.snapshot_state_id into a temporary non-snapshot SimulationState for replay."""
+        checkpoint = self.get_checkpoint(checkpoint_id)
+        if not checkpoint:
+            raise ValueError(f"Checkpoint {checkpoint_id} not found")
+
+        snap_state = self.get_by_id(checkpoint.snapshot_state_id)
+        if not snap_state:
+            raise ValueError(f"Snapshot state {checkpoint.snapshot_state_id} not found")
+
+        snap_reverse_map = self._get_checkpoint_id_map(snap_state.id)
+        temp_state = self._build_cloned_state(
+            source_state=snap_state,
+            state_name=temp_state_name,
+            is_checkpoint_snapshot=False,
+        )
+        self.session.add(temp_state)
+        self.session.flush()
+
+        snap_to_temp_map = self._copy_child_entities(
+            source_state_id=snap_state.id,
+            target_state_id=temp_state.id,
+            target_id_override_map={},
+            is_checkpoint_snapshot=False,
+        )
+        return temp_state.id, snap_to_temp_map, snap_reverse_map
+
+    def _reconcile_temp_to_active_id_map(
+        self,
+        active_state_id: UUID,
+        temp_state_id: UUID,
+        snap_to_temp_map: dict[UUID, UUID],
+        snap_reverse_map: dict[str, str],
+    ) -> dict[str, str]:
+        """Builds {temp_entity_id: active_entity_id} map including newly created and decommissioned entities."""
+        temp_to_active: dict[str, str] = {}
+        for snap_id, temp_id in snap_to_temp_map.items():
+            orig_id_str = snap_reverse_map.get(str(snap_id))
+            if orig_id_str:
+                temp_to_active[str(temp_id)] = orig_id_str
+
+        # Active lookups by natural keys for entities created after nearest checkpoint
+        act_sa = {
+            (sa.area_type.value if hasattr(sa.area_type, "value") else str(sa.area_type), sa.name): sa.id
+            for sa in self.session.exec(select(StorageArea).where(StorageArea.state_id == active_state_id)).all()
+        }
+        act_st = {
+            st.station_code: st.id
+            for st in self.session.exec(select(RepackingStation).where(RepackingStation.state_id == active_state_id)).all()
+        }
+        act_la = {
+            la.code: la.id
+            for la in self.session.exec(select(LoadingAid).where(LoadingAid.state_id == active_state_id)).all()
+        }
+        act_cub = {
+            cub.name: cub.id
+            for cub in self.session.exec(select(LoadingUnitCubature).where(LoadingUnitCubature.state_id == active_state_id)).all()
+        }
+        act_items = list(self.session.exec(select(Item).where(Item.state_id == active_state_id)).all())
+        act_item_by_num = {it.item_number: it.id for it in act_items}
+        act_item_num_by_id = {it.id: it.item_number for it in act_items}
+
+        act_pkvs = list(self.session.exec(select(PackagingVersion).where(PackagingVersion.state_id == active_state_id)).all())
+        act_pkv_by_key = {
+            (act_item_num_by_id.get(pkv.item_id), pkv.version_code): pkv.id
+            for pkv in act_pkvs
+        }
+        act_pkv_code_by_id = {pkv.id: pkv.version_code for pkv in act_pkvs}
+
+        # Include historical MovementLog lu_barcode -> lu_id for LUs already decommissioned on active_state_id
+        act_lu_by_barcode: dict[str, UUID] = {}
+        for ml in self.session.exec(select(MovementLog).where(MovementLog.state_id == active_state_id)).all():
+            if ml.lu_barcode and ml.lu_barcode not in act_lu_by_barcode:
+                act_lu_by_barcode[ml.lu_barcode] = ml.lu_id
+        act_lus = list(self.session.exec(select(LoadingUnit).where(LoadingUnit.state_id == active_state_id)).all())
+        for lu in act_lus:
+            act_lu_by_barcode[lu.lu_barcode] = lu.id
+        act_lu_barcode_by_id = {lu.id: lu.lu_barcode for lu in act_lus}
+
+        act_rpo_by_num = {
+            rpo.rpo_number: rpo.id
+            for rpo in self.session.exec(select(RepackingOrder).where(RepackingOrder.state_id == active_state_id)).all()
+        }
+        act_pios = list(self.session.exec(select(PickingOrder).where(PickingOrder.state_id == active_state_id)).all())
+        act_pio_by_num = {pio.pio_number: pio.id for pio in act_pios}
+        act_pio_num_by_id = {pio.id: pio.pio_number for pio in act_pios}
+        act_pol_by_key = {
+            (act_pio_num_by_id.get(pol.pio_id), pol.sequence_index): pol.id
+            for pol in self.session.exec(select(PickingOrderLine).where(PickingOrderLine.state_id == active_state_id)).all()
+        }
+        act_tpo_by_num = {
+            tpo.tpo_number: tpo.id
+            for tpo in self.session.exec(select(TransportOrder).where(TransportOrder.state_id == active_state_id)).all()
+        }
+        act_lui_by_key = {
+            (
+                act_lu_barcode_by_id.get(lui.lu_id),
+                act_item_num_by_id.get(lui.item_id),
+                act_pkv_code_by_id.get(lui.pkv_id),
+            ): lui.id
+            for lui in self.session.exec(select(LoadingUnitItem).where(LoadingUnitItem.state_id == active_state_id)).all()
+        }
+        act_ev_by_key = {
+            (ev.event_type, round(ev.sim_time, 6), ev.priority, ev.sequence_id): ev.id
+            for ev in self.session.exec(
+                select(SimulationEventRecord).where(
+                    SimulationEventRecord.state_id == active_state_id,
+                    SimulationEventRecord.event_type != "_CHECKPOINT_ID_MAP",
+                )
+            ).all()
+        }
+
+        def _register(temp_id: UUID, active_id: Optional[UUID]) -> None:
+            if active_id is not None and str(temp_id) not in temp_to_active:
+                temp_to_active[str(temp_id)] = str(active_id)
+
+        for sa in self.session.exec(select(StorageArea).where(StorageArea.state_id == temp_state_id)).all():
+            _register(sa.id, act_sa.get((sa.area_type.value if hasattr(sa.area_type, "value") else str(sa.area_type), sa.name)))
+        for st in self.session.exec(select(RepackingStation).where(RepackingStation.state_id == temp_state_id)).all():
+            _register(st.id, act_st.get(st.station_code))
+        for la in self.session.exec(select(LoadingAid).where(LoadingAid.state_id == temp_state_id)).all():
+            _register(la.id, act_la.get(la.code))
+        for cub in self.session.exec(select(LoadingUnitCubature).where(LoadingUnitCubature.state_id == temp_state_id)).all():
+            _register(cub.id, act_cub.get(cub.name))
+
+        temp_items = list(self.session.exec(select(Item).where(Item.state_id == temp_state_id)).all())
+        temp_item_num_by_id = {it.id: it.item_number for it in temp_items}
+        for it in temp_items:
+            _register(it.id, act_item_by_num.get(it.item_number))
+
+        temp_pkvs = list(self.session.exec(select(PackagingVersion).where(PackagingVersion.state_id == temp_state_id)).all())
+        temp_pkv_code_by_id = {pkv.id: pkv.version_code for pkv in temp_pkvs}
+        for pkv in temp_pkvs:
+            _register(pkv.id, act_pkv_by_key.get((temp_item_num_by_id.get(pkv.item_id), pkv.version_code)))
+
+        temp_lus = list(self.session.exec(select(LoadingUnit).where(LoadingUnit.state_id == temp_state_id)).all())
+        temp_lu_barcode_by_id = {lu.id: lu.lu_barcode for lu in temp_lus}
+        for lu in temp_lus:
+            _register(lu.id, act_lu_by_barcode.get(lu.lu_barcode))
+
+        for lui in self.session.exec(select(LoadingUnitItem).where(LoadingUnitItem.state_id == temp_state_id)).all():
+            _register(
+                lui.id,
+                act_lui_by_key.get((
+                    temp_lu_barcode_by_id.get(lui.lu_id),
+                    temp_item_num_by_id.get(lui.item_id),
+                    temp_pkv_code_by_id.get(lui.pkv_id),
+                )),
+            )
+
+        for rpo in self.session.exec(select(RepackingOrder).where(RepackingOrder.state_id == temp_state_id)).all():
+            _register(rpo.id, act_rpo_by_num.get(rpo.rpo_number))
+
+        temp_pios = list(self.session.exec(select(PickingOrder).where(PickingOrder.state_id == temp_state_id)).all())
+        temp_pio_num_by_id = {pio.id: pio.pio_number for pio in temp_pios}
+        for pio in temp_pios:
+            _register(pio.id, act_pio_by_num.get(pio.pio_number))
+
+        for pol in self.session.exec(select(PickingOrderLine).where(PickingOrderLine.state_id == temp_state_id)).all():
+            _register(pol.id, act_pol_by_key.get((temp_pio_num_by_id.get(pol.pio_id), pol.sequence_index)))
+
+        for tpo in self.session.exec(select(TransportOrder).where(TransportOrder.state_id == temp_state_id)).all():
+            _register(tpo.id, act_tpo_by_num.get(tpo.tpo_number))
+
+        for ev in self.session.exec(
+            select(SimulationEventRecord).where(
+                SimulationEventRecord.state_id == temp_state_id,
+                SimulationEventRecord.event_type != "_CHECKPOINT_ID_MAP",
+            )
+        ).all():
+            _register(ev.id, act_ev_by_key.get((ev.event_type, round(ev.sim_time, 6), ev.priority, ev.sequence_id)))
+
+        return temp_to_active
+
+    def finalize_temp_state_as_checkpoint(
+        self,
+        active_state_id: UUID,
+        temp_state_id: UUID,
+        checkpoint_name: str,
+        checkpoint_type: CheckpointType,
+        parent_checkpoint_id: Optional[UUID],
+        snap_to_temp_map: dict[UUID, UUID],
+        snap_reverse_map: dict[str, str],
+    ) -> SimulationCheckpoint:
+        """Converts an advanced temporary state into an immutable SimulationCheckpoint for active_state_id."""
+        active_state = self.get_by_id(active_state_id)
+        if not active_state:
+            raise ValueError(f"Active state {active_state_id} not found")
+        temp_state = self.get_by_id(temp_state_id)
+        if not temp_state:
+            raise ValueError(f"Temporary state {temp_state_id} not found")
+
+        for tc in self.list_checkpoints(temp_state_id):
+            self.delete_checkpoint(tc)
+
+        self.session.exec(delete(MovementLog).where(MovementLog.state_id == temp_state_id))
+        self.session.exec(delete(TelemetrySample).where(TelemetrySample.state_id == temp_state_id))
+        self.session.exec(
+            delete(SimulationEventRecord).where(
+                SimulationEventRecord.state_id == temp_state_id,
+                SimulationEventRecord.event_type == "_CHECKPOINT_ID_MAP",
+            )
+        )
+        self.session.flush()
+
+        temp_to_active = self._reconcile_temp_to_active_id_map(
+            active_state_id=active_state_id,
+            temp_state_id=temp_state_id,
+            snap_to_temp_map=snap_to_temp_map,
+            snap_reverse_map=snap_reverse_map,
+        )
+        self.session.add(SimulationEventRecord(
+            id=uuid4(),
+            state_id=temp_state_id,
+            sequence_id=0,
+            sim_time=0.0,
+            priority=0,
+            event_type="_CHECKPOINT_ID_MAP",
+            payload_json=json.dumps(temp_to_active),
+        ))
+        self.session.flush()
+
+        digest = self.compute_state_digest(temp_state_id)
+        temp_state.is_checkpoint_snapshot = True
+        temp_state.state_name = f"{checkpoint_name}_snapshot"
+        temp_state.state_digest = digest
+        self.session.add(temp_state)
+        self.session.flush()
+
+        checkpoint = SimulationCheckpoint(
+            active_state_id=active_state_id,
+            snapshot_state_id=temp_state_id,
+            parent_checkpoint_id=parent_checkpoint_id,
+            checkpoint_name=checkpoint_name,
+            checkpoint_type=checkpoint_type,
+            sim_time=temp_state.sim_time,
+            event_seq_at_snapshot=temp_state.next_event_seq,
+            state_digest=digest,
+        )
+        self.session.add(checkpoint)
+        self.session.flush()
+        return checkpoint
+
     def create_checkpoint(
         self,
         active_state_id: UUID,
         checkpoint_name: str,
         checkpoint_type: CheckpointType,
+        parent_checkpoint_id: Optional[UUID] = None,
     ) -> SimulationCheckpoint:
-        """Creates an immutable snapshot checkpoint and records SimulationCheckpoint."""
+        """Creates an immutable snapshot checkpoint and records SimulationCheckpoint with lineage."""
         active_state = self.get_by_id(active_state_id)
         if not active_state:
             raise ValueError(f"Active state {active_state_id} not found")
+
+        if checkpoint_type == CheckpointType.GENESIS:
+            resolved_parent = None
+        elif parent_checkpoint_id is not None:
+            resolved_parent = parent_checkpoint_id
+        else:
+            prior = self.find_nearest_checkpoint_before(active_state_id, active_state.sim_time)
+            resolved_parent = prior.id if prior else active_state.parent_checkpoint_id
 
         digest = self.compute_state_digest(active_state_id)
         active_state.state_digest = digest
@@ -599,6 +993,7 @@ class StateRepository:
         checkpoint = SimulationCheckpoint(
             active_state_id=active_state_id,
             snapshot_state_id=snapshot.id,
+            parent_checkpoint_id=resolved_parent,
             checkpoint_name=checkpoint_name,
             checkpoint_type=checkpoint_type,
             sim_time=active_state.sim_time,
@@ -650,14 +1045,7 @@ class StateRepository:
         self.session.flush()
 
         # 2. Retrieve reverse entity mapping if saved
-        map_event = self.session.exec(
-            select(SimulationEventRecord)
-            .where(
-                SimulationEventRecord.state_id == checkpoint.snapshot_state_id,
-                SimulationEventRecord.event_type == "_CHECKPOINT_ID_MAP",
-            )
-        ).first()
-        target_id_override_map = json.loads(map_event.payload_json) if map_event else {}
+        target_id_override_map = self._get_checkpoint_id_map(checkpoint.snapshot_state_id)
 
         # 3. Copy snapshot child rows into active state
         self._copy_child_entities(
@@ -681,7 +1069,7 @@ class StateRepository:
         active_state.status = SimulationRunStatus.PAUSED
         self.session.flush()
 
-        # 5. Prune future checkpoints if requested
+        # 5. Prune future checkpoints if requested (re-linking any remaining children cleanly)
         if prune_future_checkpoints:
             future_ckpts = list(
                 self.session.exec(
@@ -694,13 +1082,7 @@ class StateRepository:
                 ).all()
             )
             for fc in future_ckpts:
-                snap_id = fc.snapshot_state_id
-                self.session.delete(fc)
-                self.session.flush()
-                snap_state = self.get_by_id(snap_id)
-                if snap_state:
-                    self.session.delete(snap_state)
-                    self.session.flush()
+                self.delete_checkpoint(fc)
 
         return active_state
 
@@ -719,6 +1101,7 @@ class StateRepository:
             .order_by(
                 SimulationCheckpoint.sim_time.desc(),
                 SimulationCheckpoint.created_at.desc(),
+                SimulationCheckpoint.event_seq_at_snapshot.desc(),
             )
         )
         return self.session.exec(stmt).first()
@@ -979,7 +1362,7 @@ class StateRepository:
                 "priority": ev.priority,
                 "event_type": ev.event_type,
                 "entity_natural_id": entity_natural_map.get(ev.entity_id),
-                "payload_json": ev.payload_json,
+                "payload_json": self._remap_payload_json(ev.payload_json, entity_natural_map, stringify=True),
             })
         ev_list.sort(key=lambda x: (x["sim_time"], x["priority"], x["sequence_id"]))
 
@@ -1283,6 +1666,18 @@ class ReplayRepository:
             stmt = stmt.where(TelemetrySample.sim_time <= end_time)
         stmt = stmt.order_by(TelemetrySample.sim_time.asc())
         return list(self.session.exec(stmt).all())
+
+    def get_telemetry_sample_at(
+        self,
+        state_id: UUID,
+        sim_time: float,
+    ) -> Optional[TelemetrySample]:
+        """Returns the exact TelemetrySample for (state_id, sim_time) if present."""
+        stmt = select(TelemetrySample).where(
+            TelemetrySample.state_id == state_id,
+            TelemetrySample.sim_time == sim_time,
+        )
+        return self.session.exec(stmt).first()
 
 
 # =====================================================================
