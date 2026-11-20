@@ -7,13 +7,21 @@ from uuid import uuid4
 
 import pytest
 
-from warehouse_sim.src.models import CheckpointType, OrderStatus
+from warehouse_sim.src.models import (
+    CheckpointType,
+    OrderStatus,
+    SimulationRunStatus,
+)
 from warehouse_sim.src.services.sim_service import (
     SimulationManager,
     StateNotFoundError,
 )
 from warehouse_sim.src.simulation.recorder import (
     CorridorId,
+    ExtendedSimulationStatistics,
+    HighBayZoneState,
+    SCPReserveZoneState,
+    ShippingBufferZoneState,
     TimelineEventMarker,
     TimelinePoint,
     TimelineResponse,
@@ -246,4 +254,187 @@ class TestSimulationManagerRecorderIntegration:
             rewound_digest = uow.states.compute_state_digest(mgr._active_state_id)
 
         assert rewound_digest == initial_digest, "Rewind after snapshot/timeline queries failed digest equality"
+
+    def test_snapshot_extended_statistics_live_replay_and_timeline_parity(
+        self, loaded_manager: SimulationManager
+    ) -> None:
+        """Verifies LIVE/REPLAY snapshots expose all 5 extended stats with TimelineResponse parity and < 64 KB frames."""
+        mgr = loaded_manager
+
+        snap_0 = mgr.get_snapshot()
+        initial_hb_total = snap_0.high_bay_zone.total_pallets
+        assert snap_0.extended_statistics.high_bay_pallets_total == initial_hb_total
+        assert (
+            sum(snap_0.extended_statistics.high_bay_pallets_by_item.values())
+            == snap_0.extended_statistics.high_bay_pallets_total
+        )
+        assert snap_0.scp_reserve_zone.total_cases == snap_0.extended_statistics.scp_reserve_cases_total
+        assert (
+            snap_0.scp_reserve_zone.sku_case_counts
+            == snap_0.extended_statistics.scp_reserve_cases_by_item
+        )
+        assert (
+            sum(snap_0.extended_statistics.scp_reserve_cases_by_item.values())
+            == snap_0.extended_statistics.scp_reserve_cases_total
+        )
+        assert len(snap_0.extended_statistics.model_dump_json().encode("utf-8")) < 2048
+
+        # Trigger a PIO batch heavy enough to exercise repacking, picking, and corridor TPOs
+        mgr.trigger_pio_batch(
+            count=4,
+            avg_items_needed=3.0,
+            avg_cases_per_item=15.0,
+            planned_start_lead_time_s=0.0,
+        )
+
+        observed_live_active_tpo = False
+        observed_live_active_repack = False
+        observed_live_active_pick = False
+        for _ in range(18):
+            mgr.step(15.0)
+            live_snap = mgr.get_snapshot()
+            ext = live_snap.extended_statistics
+            assert ext.high_bay_pallets_total == live_snap.high_bay_zone.total_pallets
+            assert sum(ext.high_bay_pallets_by_item.values()) == ext.high_bay_pallets_total
+            assert live_snap.scp_reserve_zone.total_cases == ext.scp_reserve_cases_total
+            assert live_snap.scp_reserve_zone.sku_case_counts == ext.scp_reserve_cases_by_item
+            assert sum(ext.scp_reserve_cases_by_item.values()) == ext.scp_reserve_cases_total
+            observed_live_active_tpo = observed_live_active_tpo or (ext.active_tpos > 0)
+            observed_live_active_repack = observed_live_active_repack or (
+                ext.active_repacking_stations > 0
+            )
+            observed_live_active_pick = observed_live_active_pick or (
+                ext.active_picking_stations > 0
+            )
+
+        timeline = mgr.get_timeline(max_points=500)
+        assert len(timeline.series) > 5
+
+        repack_pt = next((pt for pt in timeline.series if pt.active_repacking_stations > 0), None)
+        tpo_pt = next((pt for pt in timeline.series if pt.active_tpos > 0), None)
+        pick_pt = next((pt for pt in timeline.series if pt.active_picking_stations > 0), None)
+        assert repack_pt is not None, "Expected active repacking station in timeline series"
+        assert tpo_pt is not None, "Expected active TPO in timeline series"
+        assert pick_pt is not None, "Expected active picking station in timeline series"
+        assert observed_live_active_tpo
+        assert observed_live_active_repack
+        assert observed_live_active_pick
+        assert min(pt.high_bay_pallets_total for pt in timeline.series) < initial_hb_total
+
+        # Verify exact REPLAY parity against TimelinePoint at representative timestamps
+        sample_points = [timeline.series[0], repack_pt, tpo_pt, pick_pt, timeline.series[-1]]
+        for pt in sample_points:
+            replay_snap = mgr.get_snapshot(sim_time=pt.sim_time, mode="REPLAY")
+            ext = replay_snap.extended_statistics
+            assert ext.high_bay_pallets_total == pt.high_bay_pallets_total
+            assert ext.high_bay_pallets_by_item == pt.high_bay_pallets_by_item
+            assert ext.scp_reserve_cases_total == pt.scp_reserve_cases_total
+            assert ext.scp_reserve_cases_by_item == pt.scp_reserve_cases_by_item
+            assert ext.active_repacking_stations == pt.active_repacking_stations
+            assert ext.active_tpos == pt.active_tpos
+            assert ext.active_picking_stations == pt.active_picking_stations
+            assert replay_snap.scp_reserve_zone.total_cases == pt.scp_reserve_cases_total
+            assert replay_snap.scp_reserve_zone.sku_case_counts == pt.scp_reserve_cases_by_item
+            assert sum(ext.high_bay_pallets_by_item.values()) == ext.high_bay_pallets_total
+            assert sum(ext.scp_reserve_cases_by_item.values()) == ext.scp_reserve_cases_total
+
+        # Verify high-speed LIVE frame stays well below 64 KB
+        mgr.set_speed(10000.0)
+        mgr.step(15.0)
+        hs_snap = mgr.get_snapshot()
+        assert hs_snap.high_speed_aggregation_active is True
+        assert len(hs_snap.model_dump_json().encode("utf-8")) < 64 * 1024
+
+    def test_replay_snapshot_legacy_empty_sample_fallback(
+        self, loaded_manager: SimulationManager
+    ) -> None:
+        """Verifies REPLAY reconstruction falls back cleanly on legacy pre-migration TelemetrySample rows."""
+        mgr = loaded_manager
+        mgr.trigger_pio_batch(
+            count=2,
+            avg_items_needed=2.0,
+            avg_cases_per_item=10.0,
+            planned_start_lead_time_s=0.0,
+        )
+        mgr.step(30.0)
+
+        live_snap = mgr.get_snapshot()
+        state_id = mgr._active_state_id
+        assert state_id is not None
+
+        with mgr.db.unit_of_work() as uow:
+            samples = uow.replay.get_telemetry_samples(state_id)
+            for s in samples:
+                s.high_bay_pallets_by_item_json = "{}"
+                s.scp_reserve_cases_by_item_json = "{}"
+                s.scp_reserve_cases = 0
+                s.active_repacking_stations = 0
+                s.active_tpos = 0
+                s.active_picking_stations = 0
+                uow.session.add(s)
+
+        fallback_snap = mgr.get_snapshot(sim_time=live_snap.sim_time, mode="REPLAY")
+        ext = fallback_snap.extended_statistics
+        assert ext.high_bay_pallets_total == fallback_snap.high_bay_zone.total_pallets
+        assert sum(ext.high_bay_pallets_by_item.values()) == ext.high_bay_pallets_total
+        assert len(ext.high_bay_pallets_by_item) > 0
+        assert sum(ext.scp_reserve_cases_by_item.values()) == ext.scp_reserve_cases_total
+        assert fallback_snap.scp_reserve_zone.total_cases == ext.scp_reserve_cases_total
+        assert fallback_snap.scp_reserve_zone.sku_case_counts == ext.scp_reserve_cases_by_item
+
+    def test_extended_statistics_defaults_and_backward_compatibility(self) -> None:
+        """Verifies ExtendedSimulationStatistics and snapshot payloads construct cleanly with defaults."""
+        default_stats = ExtendedSimulationStatistics()
+        assert default_stats.high_bay_pallets_total == 0
+        assert default_stats.high_bay_pallets_by_item == {}
+        assert default_stats.scp_reserve_cases_total == 0
+        assert default_stats.scp_reserve_cases_by_item == {}
+        assert default_stats.active_repacking_stations == 0
+        assert default_stats.active_tpos == 0
+        assert default_stats.active_picking_stations == 0
+
+        payload = WarehouseSnapshotPayload(
+            profile_id="default_warehouse",
+            profile_name="default_warehouse",
+            state_id=uuid4(),
+            state_name="legacy_state",
+            mode="LIVE",
+            run_status=SimulationRunStatus.PAUSED,
+            sim_time=0.0,
+            sim_time_formatted="00:00:00",
+            speed_multiplier=1.0,
+            high_speed_aggregation_active=False,
+            high_bay_zone=HighBayZoneState(
+                total_pallets=0,
+                full_pallets_count=0,
+                partial_pallets_count=0,
+                total_cases=0,
+                sku_breakdown=[],
+                sample_lus=[],
+            ),
+            repacking_stations=[],
+            scp_reserve_zone=SCPReserveZoneState(
+                current_trays=0,
+                inbound_reserved_trays=0,
+                max_trays=100,
+                utilization_pct=0.0,
+                hours_of_supply=0.0,
+                target_hours_of_supply=2.0,
+                health_level="EMERALD",
+                sku_tray_counts={},
+                sample_trays=[],
+            ),
+            picking_stations=[],
+            shipping_buffer_zone=ShippingBufferZoneState(
+                completed_pallets_count=0,
+                total_cases_shipped=0,
+                on_time_pct=100.0,
+                outbound_pallets=[],
+            ),
+            corridors={},
+        )
+        assert payload.scp_reserve_zone.total_cases == 0
+        assert payload.scp_reserve_zone.sku_case_counts == {}
+        assert payload.extended_statistics == default_stats
+
 
