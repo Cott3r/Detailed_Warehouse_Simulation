@@ -206,18 +206,26 @@ class ProfileRunner:
     async def _broadcaster_loop(self) -> None:
         """Periodic ~30 Hz loop broadcasting simulation state to LIVE WebSocket clients."""
         interval = 1.0 / 30.0  # ~0.0333s
+        next_tick = time.perf_counter() + interval
         while True:
             try:
-                await asyncio.sleep(interval)
+                sleep_time = next_tick - time.perf_counter()
+                if sleep_time > 0.0:
+                    await asyncio.sleep(sleep_time)
+                else:
+                    await asyncio.sleep(0.001)
 
                 if self.lock.locked():
+                    next_tick = time.perf_counter() + interval
                     continue
 
                 live_sessions = [s for s in list(self.sessions.values()) if s.mode == "LIVE"]
                 if not live_sessions:
+                    next_tick = time.perf_counter() + interval
                     continue
 
                 if self.manager._active_state_id is None:
+                    next_tick = time.perf_counter() + interval
                     continue
 
                 snapshot = self.manager._cached_snapshot
@@ -232,6 +240,7 @@ class ProfileRunner:
                     and snapshot.run_status == self.last_broadcast_status
                     and snapshot.speed_multiplier == self.last_broadcast_speed
                 ):
+                    next_tick = time.perf_counter() + interval
                     continue
 
                 self.last_broadcast_state_id = snapshot.state_id
@@ -254,11 +263,14 @@ class ProfileRunner:
                 for ws in dead_clients:
                     self.remove_session(ws)
 
+                now = time.perf_counter()
+                next_tick = max(now, next_tick + interval)
+
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 logger.warning("Error in broadcaster loop for %s: %s", self.profile_name, exc)
-                await asyncio.sleep(interval)
+                next_tick = time.perf_counter() + interval
 
     async def load_state(
         self,

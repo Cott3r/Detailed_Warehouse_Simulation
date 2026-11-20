@@ -672,9 +672,13 @@ class MovementRecorder:
             active_tpos = sum(1 for tpo in tpos if tpo.status == OrderStatus.IN_PROGRESS)
 
         # Synthetic MovementLog-only fallbacks for unit tests without live entity rows
-        if not has_hb_lu_items or not has_pr_lu_items or not stations or not tpos:
+        need_hb_fallback = not has_hb_lu_items
+        need_pr_fallback = not has_pr_lu_items
+        need_station_fallback = not stations
+        need_tpo_fallback = not tpos and not stations
+        if need_hb_fallback or need_pr_fallback or need_station_fallback or need_tpo_fallback:
             active_logs = self.get_active_movement_logs(uow, state.id, sim_time)
-            if not has_hb_lu_items:
+            if need_hb_fallback:
                 hb_ml_seen: set[tuple[UUID, str]] = set()
                 for ml in active_logs:
                     if (
@@ -687,7 +691,7 @@ class MovementRecorder:
                             hb_pallets_by_item[ml.item_number] = (
                                 hb_pallets_by_item.get(ml.item_number, 0) + 1
                             )
-            if not has_pr_lu_items:
+            if need_pr_fallback:
                 for ml in active_logs:
                     if (
                         ml.state_type == LUStateType.IN_STORAGE
@@ -696,7 +700,7 @@ class MovementRecorder:
                         scp_cases_by_item[ml.item_number] = (
                             scp_cases_by_item.get(ml.item_number, 0) + int(ml.quantity_cases or 0)
                         )
-            if not stations:
+            if need_station_fallback:
                 repack_codes: set[str] = set()
                 picking_codes: set[str] = set()
                 for ml in active_logs:
@@ -709,7 +713,7 @@ class MovementRecorder:
                         picking_codes.add(loc)
                 active_repacking_stations = len(repack_codes)
                 active_picking_stations = len(picking_codes)
-            if not tpos:
+            if need_tpo_fallback:
                 active_tpos = sum(
                     1 for ml in active_logs if ml.state_type == LUStateType.IN_TRANSIT
                 )
