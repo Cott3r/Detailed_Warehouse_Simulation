@@ -660,4 +660,224 @@ describe('OrderTimelinePage & OrderTimelineChart', () => {
     ).toBeInTheDocument();
     expect(screen.getByTestId('timeline-replay-cursor')).toBeInTheDocument();
   });
+
+  it('places PLANNED, REPACKING, PICKING, SHIPPING, and SHIPPED on 5 distinct vertical sub-lanes with strictly increasing topPx', () => {
+    const overlappingStagesOrder = makeOrder({
+      pio_id: 'pio-overlap',
+      pio_number: 'PIO-OVERLAP',
+      stages: [
+        {
+          stage: 'PLANNED',
+          status: 'COMPLETED',
+          start_sim_time: 0,
+          end_sim_time: 30,
+          duration_s: 30,
+        },
+        {
+          stage: 'REPACKING',
+          status: 'COMPLETED',
+          start_sim_time: 10,
+          end_sim_time: 80,
+          duration_s: 70,
+        },
+        {
+          stage: 'PICKING',
+          status: 'COMPLETED',
+          start_sim_time: 40,
+          end_sim_time: 140,
+          duration_s: 100,
+        },
+        {
+          stage: 'SHIPPING',
+          status: 'COMPLETED',
+          start_sim_time: 110,
+          end_sim_time: 160,
+          duration_s: 50,
+        },
+        {
+          stage: 'SHIPPED',
+          status: 'COMPLETED',
+          start_sim_time: 160,
+          end_sim_time: 160,
+          duration_s: 0,
+        },
+      ],
+    });
+
+    render(
+      <OrderTimelineChart
+        orders={[shippedMultiStageOrder, overlappingStagesOrder]}
+        currentSimTime={180}
+        zoom={1}
+        onSelectOrder={vi.fn()}
+      />,
+    );
+
+    const canonicalStages = [
+      'PLANNED',
+      'REPACKING',
+      'PICKING',
+      'SHIPPING',
+      'SHIPPED',
+    ] as const;
+
+    for (const pioNum of ['PIO-001', 'PIO-OVERLAP']) {
+      const tops = canonicalStages.map((stage, idx) => {
+        const bar = screen.getByTestId(`order-stage-bar-${pioNum}-${stage}`);
+        expect(bar).toHaveAttribute('data-lane-index', String(idx));
+        expect(bar).toHaveAttribute('data-stage-type', stage);
+        return parseFloat(bar.style.top);
+      });
+
+      for (let i = 1; i < tops.length; i++) {
+        expect(tops[i]).toBeGreaterThan(tops[i - 1]);
+      }
+    }
+  });
+
+  it('renders multiple stage instances on separate sub-lanes with unique keys/testids, compact labels, aligned SLA/playhead, and click selection', () => {
+    const onSelectOrder = vi.fn();
+    const consoleErrorSpy = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
+
+    try {
+      const multiInstanceOrder = makeOrder({
+        pio_id: 'pio-multi',
+        pio_number: 'PIO-MULTI',
+        status: 'IN_PROGRESS',
+        lifecycle_stage: 'SHIPPING',
+        latest_finish_time: 210,
+        stages: [
+          {
+            stage: 'REPACKING',
+            status: 'COMPLETED',
+            start_sim_time: 20,
+            end_sim_time: 80,
+            duration_s: 60,
+            instance_id: 'RPO-000001',
+            label: 'RPO-000001 · RS-01',
+            entity_id: 'rpo-1',
+            entity_code: 'RPO-000001',
+          },
+          {
+            stage: 'REPACKING',
+            status: 'COMPLETED',
+            start_sim_time: 25,
+            end_sim_time: 95,
+            duration_s: 70,
+            instance_id: 'RPO-000002',
+            label: 'RPO-000002 · RS-02',
+            entity_id: 'rpo-2',
+            entity_code: 'RPO-000002',
+          },
+          {
+            stage: 'PICKING',
+            status: 'COMPLETED',
+            start_sim_time: 70,
+            end_sim_time: 140,
+            duration_s: 70,
+            instance_id: 'PIO-MULTI',
+            label: 'PS-01',
+            entity_id: 'pio-multi',
+            entity_code: 'PIO-MULTI',
+          },
+          {
+            stage: 'SHIPPING',
+            status: 'COMPLETED',
+            start_sim_time: 140,
+            end_sim_time: 165,
+            duration_s: 25,
+            instance_id: 'TPO-000010',
+            label: 'TPO-000010',
+            entity_id: 'tpo-10',
+            entity_code: 'TPO-000010',
+          },
+          {
+            stage: 'SHIPPING',
+            status: 'ACTIVE',
+            start_sim_time: 165,
+            end_sim_time: 170,
+            duration_s: 5,
+            instance_id: 'TPO-000011',
+            label: 'TPO-000011',
+            entity_id: 'tpo-11',
+            entity_code: 'TPO-000011',
+          },
+        ],
+      });
+
+      render(
+        <OrderTimelineChart
+          orders={[multiInstanceOrder]}
+          currentSimTime={180}
+          zoom={1}
+          onSelectOrder={onSelectOrder}
+        />,
+      );
+
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+
+      expect(screen.getByTestId('order-lane-count-PIO-MULTI')).toHaveTextContent(
+        '5 lanes',
+      );
+      expect(
+        screen.getByTestId('order-sla-marker-PIO-MULTI'),
+      ).toBeInTheDocument();
+      expect(screen.getByTestId('timeline-playhead')).toBeInTheDocument();
+
+      const expectedInstances = [
+        {
+          testId: 'order-stage-bar-PIO-MULTI-REPACKING-RPO-000001',
+          label: 'RPO-000001 · RS-01',
+          laneIndex: '0',
+        },
+        {
+          testId: 'order-stage-bar-PIO-MULTI-REPACKING-RPO-000002',
+          label: 'RPO-000002 · RS-02',
+          laneIndex: '1',
+        },
+        {
+          testId: 'order-stage-bar-PIO-MULTI-PICKING',
+          label: 'PS-01',
+          laneIndex: '2',
+        },
+        {
+          testId: 'order-stage-bar-PIO-MULTI-SHIPPING-TPO-000010',
+          label: 'TPO-000010',
+          laneIndex: '3',
+        },
+        {
+          testId: 'order-stage-bar-PIO-MULTI-SHIPPING-TPO-000011',
+          label: 'TPO-000011',
+          laneIndex: '4',
+        },
+      ];
+
+      const bars = expectedInstances.map((spec) => {
+        const bar = screen.getByTestId(spec.testId);
+        expect(bar).toHaveAttribute('data-lane-index', spec.laneIndex);
+        expect(bar).toHaveTextContent(spec.label);
+        return bar;
+      });
+
+      for (let i = 1; i < bars.length; i++) {
+        const prevBottom =
+          parseFloat(bars[i - 1].style.top) +
+          parseFloat(bars[i - 1].style.height);
+        const currTop = parseFloat(bars[i].style.top);
+        expect(currTop).toBeGreaterThan(prevBottom);
+      }
+
+      bars.forEach((bar) => {
+        fireEvent.click(bar);
+      });
+      expect(onSelectOrder).toHaveBeenCalledTimes(bars.length);
+      for (const call of onSelectOrder.mock.calls) {
+        expect(call[0]).toBe('pio-multi');
+      }
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
 });

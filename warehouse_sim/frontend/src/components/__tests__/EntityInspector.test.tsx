@@ -605,4 +605,110 @@ describe('EntityInspector Component', () => {
     fireEvent.click(screen.getByTestId('btn-inspect-lineage-order'));
     expect(selectEntitySpy).toHaveBeenCalledWith('pio-backend-uuid-888', 'PIO');
   });
+
+  it('test_inspector_renders_pio_stage_instances_with_rpo_and_tpo_drill_down', () => {
+    const selectEntitySpy = vi.fn();
+    const mockPioWithStages: EntityInspectorDetail = {
+      entity_id: 'pio-uuid-multi',
+      entity_type: 'PIO',
+      name: 'PIO-9002',
+      status: 'IN_PROGRESS',
+      general_info: {
+        pio_number: 'PIO-9002',
+        target_station_code: 'PS-ROBOT-01',
+        total_cases_required: 24,
+        total_cases_picked: 12,
+      },
+      order_lineage: {
+        planned_start_time: 10.0,
+        planned_finish_time: 180.0,
+        latest_finish_time: 240.0,
+        actual_start_time: 15.0,
+        actual_finish_time: null,
+        linked_rpos: [
+          {
+            entity_id: 'rpo-uuid-1',
+            rpo_number: 'RPO-000001',
+            status: 'COMPLETED',
+            target_station_code: 'RS-01',
+            layers_to_repack: 2,
+            cases_to_yield: 12,
+            actual_start_time: 15.0,
+            actual_finish_time: 55.0,
+          },
+          {
+            entity_id: 'rpo-uuid-2',
+            rpo_number: 'RPO-000002',
+            status: 'IN_PROGRESS',
+            target_station_code: 'RS-02',
+            layers_to_repack: 1,
+            cases_to_yield: 8,
+            actual_start_time: 25.0,
+            actual_finish_time: null,
+          },
+        ],
+        shipping_tpos: [
+          {
+            entity_id: 'tpo-uuid-10',
+            tpo_number: 'TPO-000010',
+            status: 'COMPLETED',
+            source_zone: 'PS-ROBOT-01',
+            target_zone: 'SHIPPING_BUFFER',
+            start_time: 140.0,
+            arrival_time: 165.0,
+          },
+          {
+            entity_id: 'tpo-uuid-11',
+            tpo_number: 'TPO-000011',
+            status: 'IN_PROGRESS',
+            source_zone: 'PS-ROBOT-01',
+            target_zone: 'SHIPPING_BUFFER',
+            start_time: 160.0,
+            arrival_time: null,
+          },
+        ],
+      },
+    };
+
+    useSimStore.setState({
+      selectedEntityId: 'pio-uuid-multi',
+      selectedEntityType: 'PIO',
+      selectedEntityDetail: mockPioWithStages,
+      isLoadingEntityDetail: false,
+      lastError: null,
+      selectEntity: selectEntitySpy,
+    });
+
+    render(<EntityInspector />);
+
+    const instancesSection = screen.getByTestId('section-pio-stage-instances');
+    expect(instancesSection).toBeInTheDocument();
+    expect(within(instancesSection).getByText('Linked RPOs (2)')).toBeInTheDocument();
+    expect(within(instancesSection).getByText('Shipping TPOs (2)')).toBeInTheDocument();
+
+    expect(within(instancesSection).getByText('RPO-000001')).toBeInTheDocument();
+    expect(within(instancesSection).getByText('RS-01 · 12 cases')).toBeInTheDocument();
+    expect(within(instancesSection).getByText('15.0s → 55.0s')).toBeInTheDocument();
+
+    expect(within(instancesSection).getByText('RPO-000002')).toBeInTheDocument();
+    expect(within(instancesSection).getByText('RS-02 · 8 cases')).toBeInTheDocument();
+    expect(within(instancesSection).getByText('25.0s → --')).toBeInTheDocument();
+
+    expect(within(instancesSection).getByText('TPO-000010')).toBeInTheDocument();
+    expect(within(instancesSection).getByText('140.0s → 165.0s')).toBeInTheDocument();
+    expect(within(instancesSection).getByText('TPO-000011')).toBeInTheDocument();
+    expect(within(instancesSection).getByText('160.0s → --')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('btn-inspect-pio-rpo-RPO-000001'));
+    expect(selectEntitySpy).toHaveBeenCalledWith('rpo-uuid-1', 'RPO');
+
+    fireEvent.click(screen.getByTestId('btn-inspect-pio-rpo-RPO-000002'));
+    expect(selectEntitySpy).toHaveBeenCalledWith('rpo-uuid-2', 'RPO');
+
+    fireEvent.click(screen.getByTestId('btn-inspect-pio-tpo-TPO-000010'));
+    expect(selectEntitySpy).toHaveBeenCalledWith('tpo-uuid-10', 'TPO');
+
+    fireEvent.click(screen.getByTestId('btn-inspect-pio-tpo-TPO-000011'));
+    expect(selectEntitySpy).toHaveBeenCalledWith('tpo-uuid-11', 'TPO');
+  });
 });
