@@ -90,24 +90,46 @@ class DatabaseManager:
         SQLModel.metadata.create_all(self.engine)
 
         if self.db_url.startswith("sqlite"):
+            column_migrations: dict[str, list[tuple[str, str, Optional[str]]]] = {
+                "transportorder": [
+                    ("lane_index", "INTEGER", None),
+                ],
+                "movementlog": [
+                    ("lane_index", "INTEGER", None),
+                ],
+                "simulationstate": [
+                    ("pio_config_json", "TEXT NOT NULL DEFAULT '{}'", None),
+                    ("exact_wave_cursor", "INTEGER NOT NULL DEFAULT 0", None),
+                    ("parent_state_id", "CHAR(32)", "ix_simulationstate_parent_state_id"),
+                    ("parent_checkpoint_id", "CHAR(32)", "ix_simulationstate_parent_checkpoint_id"),
+                ],
+                "simulationcheckpoint": [
+                    ("parent_checkpoint_id", "CHAR(32)", "ix_simulationcheckpoint_parent_checkpoint_id"),
+                ],
+                "telemetrysample": [
+                    ("high_bay_pallets_by_item_json", "TEXT NOT NULL DEFAULT '{}'", None),
+                    ("scp_reserve_cases", "INTEGER NOT NULL DEFAULT 0", None),
+                    ("scp_reserve_cases_by_item_json", "TEXT NOT NULL DEFAULT '{}'", None),
+                    ("active_repacking_stations", "INTEGER NOT NULL DEFAULT 0", None),
+                    ("active_tpos", "INTEGER NOT NULL DEFAULT 0", None),
+                    ("active_picking_stations", "INTEGER NOT NULL DEFAULT 0", None),
+                ],
+            }
             with self.engine.begin() as conn:
-                for table in ("transportorder", "movementlog"):
-                    result = conn.exec_driver_sql(f"PRAGMA table_info({table})")
-                    columns = [row[1] for row in result.fetchall()]
-                    if columns and "lane_index" not in columns:
-                        conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN lane_index INTEGER")
-
-                simstate_result = conn.exec_driver_sql("PRAGMA table_info(simulationstate)")
-                simstate_columns = [row[1] for row in simstate_result.fetchall()]
-                if simstate_columns:
-                    if "pio_config_json" not in simstate_columns:
-                        conn.exec_driver_sql(
-                            "ALTER TABLE simulationstate ADD COLUMN pio_config_json TEXT NOT NULL DEFAULT '{}'"
-                        )
-                    if "exact_wave_cursor" not in simstate_columns:
-                        conn.exec_driver_sql(
-                            "ALTER TABLE simulationstate ADD COLUMN exact_wave_cursor INTEGER NOT NULL DEFAULT 0"
-                        )
+                for table_name, migrations in column_migrations.items():
+                    result = conn.exec_driver_sql(f"PRAGMA table_info({table_name})")
+                    existing_columns = {row[1] for row in result.fetchall()}
+                    if not existing_columns:
+                        continue
+                    for column_name, column_sql_def, index_name in migrations:
+                        if column_name not in existing_columns:
+                            conn.exec_driver_sql(
+                                f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_sql_def}"
+                            )
+                        if index_name:
+                            conn.exec_driver_sql(
+                                f"CREATE INDEX IF NOT EXISTS {index_name} ON {table_name} ({column_name})"
+                            )
 
     def get_session(self) -> Session:
         """Returns a new SQLModel Session."""

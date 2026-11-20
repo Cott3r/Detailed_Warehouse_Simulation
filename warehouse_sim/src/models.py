@@ -1,5 +1,6 @@
 """SQLModel domain entities and enumerations for the warehouse simulation."""
 
+import json
 from datetime import datetime, timezone
 from enum import Enum
 from typing import List, Optional
@@ -125,6 +126,8 @@ class SimulationState(SQLModel, table=True):
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     profile_id: UUID = Field(foreign_key="simulationprofile.id", index=True)
     genesis_checkpoint_id: Optional[UUID] = Field(default=None)
+    parent_state_id: Optional[UUID] = Field(default=None, index=True)
+    parent_checkpoint_id: Optional[UUID] = Field(default=None, index=True)
     state_name: str
     is_checkpoint_snapshot: bool = Field(default=False)
     sim_time: float = Field(default=0.0, ge=0.0)
@@ -146,6 +149,7 @@ class SimulationCheckpoint(SQLModel, table=True):
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     active_state_id: UUID = Field(foreign_key="simulationstate.id", ondelete="CASCADE", index=True)
     snapshot_state_id: UUID = Field(foreign_key="simulationstate.id", ondelete="CASCADE", index=True)
+    parent_checkpoint_id: Optional[UUID] = Field(default=None, index=True)
     checkpoint_name: str
     checkpoint_type: CheckpointType
     sim_time: float = Field(default=0.0, ge=0.0)
@@ -502,6 +506,48 @@ class TelemetrySample(SQLModel, table=True):
     corridor_b_lus_per_min: float
     corridor_c_lus_per_min: float
     corridor_d_lus_per_min: float
+    high_bay_pallets_by_item_json: str = Field(default="{}")
+    scp_reserve_cases: int = Field(default=0)
+    scp_reserve_cases_by_item_json: str = Field(default="{}")
+    active_repacking_stations: int = Field(default=0)
+    active_tpos: int = Field(default=0)
+    active_picking_stations: int = Field(default=0)
+
+    @staticmethod
+    def _parse_int_map(raw_json: str) -> dict[str, int]:
+        if not raw_json:
+            return {}
+        try:
+            parsed = json.loads(raw_json)
+        except (TypeError, ValueError):
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        result: dict[str, int] = {}
+        for key, value in parsed.items():
+            try:
+                result[str(key)] = int(value)
+            except (TypeError, ValueError):
+                continue
+        return result
+
+    @property
+    def high_bay_pallets_total(self) -> int:
+        return self.high_bay_pallets
+
+    @property
+    def high_bay_pallets_by_item(self) -> dict[str, int]:
+        return self._parse_int_map(self.high_bay_pallets_by_item_json)
+
+    @property
+    def scp_reserve_cases_total(self) -> int:
+        if self.scp_reserve_cases or self.scp_reserve_cases_by_item_json not in ("", "{}"):
+            return self.scp_reserve_cases
+        return self.scp_reserve_trays
+
+    @property
+    def scp_reserve_cases_by_item(self) -> dict[str, int]:
+        return self._parse_int_map(self.scp_reserve_cases_by_item_json)
 
 
 # =====================================================================
