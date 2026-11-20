@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass
 import logging
 from pathlib import Path
+import time
 from typing import Any, Literal, Optional, Sequence
 from uuid import UUID
 
@@ -14,11 +15,14 @@ from sqlmodel import select
 from starlette.websockets import WebSocket
 
 from warehouse_sim.backend.schemas import (
+    BranchStateResponse,
+    CheckpointResponse,
     CheckpointSummaryDTO,
     EntityInspectorDetail,
     OrderTimelineResponse,
     ProfileWithStatesDTO,
     SavedStateItem,
+    SimulationStatisticsResponse,
     WarehouseSnapshotPayload,
     ZoneDetailResponse,
 )
@@ -37,6 +41,7 @@ from warehouse_sim.src.models import (
     PickingOrderLine,
     RepackingOrder,
     RepackingStation,
+    SimulationCheckpoint,
     SimulationProfile,
     SimulationRunStatus,
     SimulationState,
@@ -90,9 +95,59 @@ class ProfileRunner:
         self.ws_clients: set[WebSocket] = set()
         self.sessions: dict[WebSocket, ClientSession] = {}
         self.broadcaster_task: Optional[asyncio.Task] = None
+        self.last_broadcast_state_id: Optional[UUID] = None
         self.last_broadcast_sim_time: Optional[float] = None
         self.last_broadcast_status: Optional[SimulationRunStatus] = None
         self.last_broadcast_speed: Optional[float] = None
+
+    def _reset_replay_sessions(self) -> None:
+        """Resets any active WebSocket sessions in REPLAY mode back to LIVE."""
+        for session in self.sessions.values():
+            session.mode = "LIVE"
+            session.replay_sim_time = None
+
+    async def _finalize_state_switch(self, snapshot: WarehouseSnapshotPayload) -> None:
+        """Resets stale REPLAY sessions and broadcasts the newly activated state snapshot."""
+        self._reset_replay_sessions()
+        self.last_broadcast_state_id = None
+        await self.broadcast_snapshot(snapshot)
+
+    def validate_state_belongs_to_profile(self, state_id: UUID) -> SimulationState:
+        """Ensures state_id exists, is not a checkpoint snapshot, and belongs to this profile."""
+        with self.manager.db.unit_of_work() as uow:
+            state = uow.states.get_by_id(state_id)
+            if state is None or state.is_checkpoint_snapshot:
+                raise StateNotFoundError(
+                    f"State '{state_id}' not found for profile '{self.profile_name}'."
+                )
+            profile = uow.profiles.get_by_id(state.profile_id)
+            if profile is None or profile.profile_name != self.profile_name:
+                raise StateNotFoundError(
+                    f"State '{state_id}' not found for profile '{self.profile_name}'."
+                )
+            return state
+
+    def validate_checkpoint_belongs_to_profile(
+        self, checkpoint_id: UUID
+    ) -> SimulationCheckpoint:
+        """Ensures checkpoint_id exists on a non-snapshot state belonging to this profile."""
+        with self.manager.db.unit_of_work() as uow:
+            ckpt = uow.states.get_checkpoint(checkpoint_id)
+            if ckpt is None:
+                raise CheckpointNotFoundError(
+                    f"Checkpoint '{checkpoint_id}' not found for profile '{self.profile_name}'."
+                )
+            src_state = uow.states.get_by_id(ckpt.active_state_id)
+            if src_state is None or src_state.is_checkpoint_snapshot:
+                raise CheckpointNotFoundError(
+                    f"Checkpoint '{checkpoint_id}' not found for profile '{self.profile_name}'."
+                )
+            profile = uow.profiles.get_by_id(src_state.profile_id)
+            if profile is None or profile.profile_name != self.profile_name:
+                raise CheckpointNotFoundError(
+                    f"Checkpoint '{checkpoint_id}' not found for profile '{self.profile_name}'."
+                )
+            return ckpt
 
     def add_session(self, session: ClientSession) -> None:
         """Registers a client session and starts the broadcaster if not running."""
@@ -128,6 +183,7 @@ class ProfileRunner:
         if not live_sessions:
             return
 
+        self.last_broadcast_state_id = snapshot.state_id
         self.last_broadcast_sim_time = snapshot.sim_time
         self.last_broadcast_status = snapshot.run_status
         self.last_broadcast_speed = snapshot.speed_multiplier
@@ -171,12 +227,14 @@ class ProfileRunner:
                 is_paused = (snapshot.run_status != SimulationRunStatus.RUNNING)
                 if (
                     is_paused
+                    and snapshot.state_id == self.last_broadcast_state_id
                     and snapshot.sim_time == self.last_broadcast_sim_time
                     and snapshot.run_status == self.last_broadcast_status
                     and snapshot.speed_multiplier == self.last_broadcast_speed
                 ):
                     continue
 
+                self.last_broadcast_state_id = snapshot.state_id
                 self.last_broadcast_sim_time = snapshot.sim_time
                 self.last_broadcast_status = snapshot.run_status
                 self.last_broadcast_speed = snapshot.speed_multiplier
@@ -202,6 +260,178 @@ class ProfileRunner:
                 logger.warning("Error in broadcaster loop for %s: %s", self.profile_name, exc)
                 await asyncio.sleep(interval)
 
+    async def load_state(
+        self,
+        *,
+        state_id: Optional[UUID] = None,
+        checkpoint_id: Optional[UUID] = None,
+        new_state_name: Optional[str] = None,
+        create_new: bool = False,
+        master_seed: Optional[int] = None,
+    ) -> WarehouseSnapshotPayload:
+        """Loads an existing state, branches from a checkpoint, or creates a new t=0 state."""
+        if state_id is not None and checkpoint_id is not None:
+            raise ValueError("Cannot specify both state_id and checkpoint_id.")
+        if create_new and (state_id is not None or checkpoint_id is not None):
+            raise ValueError(
+                "Cannot specify create_new=True together with state_id or checkpoint_id."
+            )
+
+        async with self.lock:
+            if checkpoint_id is not None:
+                await asyncio.to_thread(
+                    self.validate_checkpoint_belongs_to_profile, checkpoint_id
+                )
+                await asyncio.to_thread(
+                    self.manager.branch_from_checkpoint,
+                    checkpoint_id,
+                    new_state_name=new_state_name,
+                    activate=True,
+                )
+            elif state_id is not None:
+                await asyncio.to_thread(self.validate_state_belongs_to_profile, state_id)
+                await asyncio.to_thread(self.manager.resume_state, state_id)
+            else:
+                resolved_name = new_state_name or f"{self.profile_name}_{int(time.time())}"
+                await asyncio.to_thread(
+                    self.manager.create_state,
+                    profile_name=self.profile_name,
+                    state_name=resolved_name,
+                    master_seed=master_seed,
+                )
+
+            snapshot = await asyncio.to_thread(self.manager.get_snapshot)
+            await self._finalize_state_switch(snapshot)
+            return snapshot
+
+    async def list_checkpoints(
+        self, state_id: Optional[UUID] = None
+    ) -> list[CheckpointSummaryDTO]:
+        """Lists all checkpoints for the active state or a validated profile state."""
+        if state_id is not None:
+            await asyncio.to_thread(self.validate_state_belongs_to_profile, state_id)
+        return await asyncio.to_thread(self.manager.list_checkpoints, state_id)
+
+    async def save_checkpoint(
+        self,
+        *,
+        checkpoint_name: Optional[str] = None,
+        target_sim_time: Optional[float] = None,
+        state_id: Optional[UUID] = None,
+    ) -> CheckpointResponse:
+        """Saves a MANUAL checkpoint at live or historical sim_time without resetting REPLAY sessions."""
+        async with self.lock:
+            if state_id is not None:
+                await asyncio.to_thread(self.validate_state_belongs_to_profile, state_id)
+            ckpt = await asyncio.to_thread(
+                self.manager.save_state,
+                checkpoint_name=checkpoint_name,
+                target_sim_time=target_sim_time,
+                state_id=state_id,
+            )
+            snapshot = await asyncio.to_thread(
+                self.manager.get_snapshot,
+                state_id=ckpt.active_state_id,
+                mode="LIVE",
+            )
+            if ckpt.active_state_id == self.manager._active_state_id:
+                await self.broadcast_snapshot(snapshot)
+            return CheckpointResponse(checkpoint=ckpt, snapshot=snapshot)
+
+    async def branch_from_checkpoint(
+        self,
+        checkpoint_id: UUID,
+        *,
+        new_state_name: Optional[str] = None,
+        activate: bool = True,
+    ) -> BranchStateResponse:
+        """Non-destructively creates a branched state from an existing checkpoint on this profile."""
+        async with self.lock:
+            await asyncio.to_thread(
+                self.validate_checkpoint_belongs_to_profile, checkpoint_id
+            )
+            branched_dto = await asyncio.to_thread(
+                self.manager.branch_from_checkpoint,
+                checkpoint_id,
+                new_state_name=new_state_name,
+                activate=activate,
+            )
+            snapshot = await asyncio.to_thread(
+                self.manager.get_snapshot,
+                state_id=branched_dto.state_id,
+                mode="LIVE",
+            )
+            if activate:
+                await self._finalize_state_switch(snapshot)
+            return BranchStateResponse(
+                state=branched_dto,
+                source_checkpoint_id=checkpoint_id,
+                snapshot=snapshot,
+            )
+
+    async def branch_at_time(
+        self,
+        *,
+        target_sim_time: float,
+        new_state_name: Optional[str] = None,
+        checkpoint_name: Optional[str] = None,
+        state_id: Optional[UUID] = None,
+        activate: bool = True,
+    ) -> BranchStateResponse:
+        """Non-destructively creates a branched state at an arbitrary historical simulation time."""
+        async with self.lock:
+            if state_id is not None:
+                await asyncio.to_thread(self.validate_state_belongs_to_profile, state_id)
+            branched_dto = await asyncio.to_thread(
+                self.manager.branch_at_time,
+                target_sim_time,
+                new_state_name=new_state_name,
+                checkpoint_name=checkpoint_name,
+                state_id=state_id,
+                activate=activate,
+            )
+            snapshot = await asyncio.to_thread(
+                self.manager.get_snapshot,
+                state_id=branched_dto.state_id,
+                mode="LIVE",
+            )
+            if activate:
+                await self._finalize_state_switch(snapshot)
+            assert branched_dto.parent_checkpoint_id is not None
+            return BranchStateResponse(
+                state=branched_dto,
+                source_checkpoint_id=branched_dto.parent_checkpoint_id,
+                snapshot=snapshot,
+            )
+
+    async def get_statistics(
+        self,
+        *,
+        state_id: Optional[UUID] = None,
+        sim_time: Optional[float] = None,
+        max_points: int = 500,
+    ) -> SimulationStatisticsResponse:
+        """Returns current point-in-time extended statistics alongside historical time-series data."""
+        if state_id is not None:
+            await asyncio.to_thread(self.validate_state_belongs_to_profile, state_id)
+        stats_dto = await asyncio.to_thread(
+            self.manager.get_extended_statistics,
+            state_id=state_id,
+            sim_time=sim_time,
+            max_points=max_points,
+        )
+        return SimulationStatisticsResponse(
+            profile_id=self.profile_name,
+            state_id=stats_dto.state_id,
+            sim_time=stats_dto.sim_time,
+            mode=stats_dto.mode,
+            current=stats_dto.current,
+            min_sim_time=stats_dto.timeline.min_sim_time,
+            max_sim_time=stats_dto.timeline.max_sim_time,
+            series=stats_dto.timeline.series,
+            markers=stats_dto.timeline.markers,
+        )
+
     async def execute_control(
         self,
         action: str,
@@ -209,6 +439,8 @@ class ProfileRunner:
         step_seconds: Optional[float] = None,
         checkpoint_name: Optional[str] = None,
         target_sim_time: Optional[float] = None,
+        checkpoint_id: Optional[UUID] = None,
+        new_state_name: Optional[str] = None,
     ) -> WarehouseSnapshotPayload:
         """Dispatches simulation lifecycle commands to SimulationManager via worker threads."""
         async with self.lock:
@@ -226,15 +458,50 @@ class ProfileRunner:
                     raise ValueError("Speed parameter is required for 'set_speed' action.")
                 await asyncio.to_thread(self.manager.set_speed, speed)
             elif action == "save_state":
-                await asyncio.to_thread(self.manager.save_state, checkpoint_name)
+                await asyncio.to_thread(
+                    self.manager.save_state,
+                    checkpoint_name=checkpoint_name,
+                    target_sim_time=target_sim_time,
+                )
             elif action == "rewind":
                 if target_sim_time is None:
                     raise ValueError("target_sim_time parameter is required for 'rewind' action.")
                 await asyncio.to_thread(self.manager.rewind_to_time, target_sim_time)
             elif action == "restart":
                 await asyncio.to_thread(self.manager.restart_state)
+            elif action == "branch":
+                if (checkpoint_id is None and target_sim_time is None) or (
+                    checkpoint_id is not None and target_sim_time is not None
+                ):
+                    raise ValueError(
+                        "Exactly one of 'checkpoint_id' or 'target_sim_time' must be provided for 'branch' action."
+                    )
+                if checkpoint_id is not None:
+                    await asyncio.to_thread(
+                        self.validate_checkpoint_belongs_to_profile, checkpoint_id
+                    )
+                    await asyncio.to_thread(
+                        self.manager.branch_from_checkpoint,
+                        checkpoint_id,
+                        new_state_name=new_state_name,
+                        activate=True,
+                    )
+                else:
+                    assert target_sim_time is not None
+                    await asyncio.to_thread(
+                        self.manager.branch_at_time,
+                        target_sim_time,
+                        new_state_name=new_state_name,
+                        checkpoint_name=checkpoint_name,
+                        activate=True,
+                    )
             else:
                 raise ValueError(f"Unknown control action '{action}'.")
+
+            if action in ("rewind", "restart", "branch"):
+                snapshot = await asyncio.to_thread(self.manager.get_snapshot)
+                await self._finalize_state_switch(snapshot)
+                return snapshot
 
             return await asyncio.to_thread(self.manager.get_snapshot)
 
@@ -1038,8 +1305,15 @@ class RunnerRegistry:
                 except Exception:
                     pname = yf.stem
                     content = ""
+                active_runner = self._runners.get(pname)
                 profiles_map[pname] = ProfileWithStatesDTO(
+                    profile_id=None,
                     profile_name=pname,
+                    active_state_id=(
+                        active_runner.manager._active_state_id
+                        if active_runner is not None
+                        else None
+                    ),
                     config_yaml=content,
                     saved_states=[],
                 )
@@ -1047,18 +1321,30 @@ class RunnerRegistry:
         with self.db.unit_of_work() as uow:
             db_profiles = uow.profiles.list_all()
             for db_p in db_profiles:
+                active_runner = self._runners.get(db_p.profile_name)
+                active_sid = (
+                    active_runner.manager._active_state_id
+                    if active_runner is not None
+                    else None
+                )
                 if db_p.profile_name not in profiles_map:
                     profiles_map[db_p.profile_name] = ProfileWithStatesDTO(
+                        profile_id=db_p.id,
                         profile_name=db_p.profile_name,
+                        active_state_id=active_sid,
                         config_yaml=db_p.config_yaml,
                         saved_states=[],
                     )
+                else:
+                    profiles_map[db_p.profile_name].profile_id = db_p.id
+                    profiles_map[db_p.profile_name].active_state_id = active_sid
 
                 # Fetch states for this profile (excluding internal checkpoint snapshot states)
                 states = [
                     s for s in uow.states.list_states_for_profile(db_p.id)
                     if not s.is_checkpoint_snapshot
                 ]
+                states.sort(key=lambda st: (st.created_at, st.state_name))
                 saved_state_items: list[SavedStateItem] = []
                 for st in states:
                     ckpts = [
@@ -1073,6 +1359,11 @@ class RunnerRegistry:
                             status=st.status,
                             created_at=st.created_at,
                             updated_at=st.updated_at,
+                            parent_state_id=st.parent_state_id,
+                            parent_checkpoint_id=st.parent_checkpoint_id,
+                            genesis_checkpoint_id=st.genesis_checkpoint_id,
+                            speed_multiplier=st.speed_multiplier,
+                            master_seed=st.master_seed,
                             checkpoints=ckpts,
                         )
                     )
