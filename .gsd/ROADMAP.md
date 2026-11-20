@@ -4,8 +4,8 @@
 > **Goal**: Enable users to save, load, and branch checkpoints in time across any warehouse profile or simulation state (including creating a brand-new `t = 0` genesis savestate from any profile), display branching states and checkpoints together with profile selection in the UI, and persist & surface full time-series statistics for per-item and total High Bay Reserve pallets, per-item and total SCP Reserve cases, active repacking stations, active transport orders (TPOs), and active picking stations at any simulation time.
 
 ## Must-Haves
-- [ ] **Branching Checkpoints & History Cloning (`models.py`, `database.py`, `engine.py`)**: Persist state/checkpoint branch lineage (`parent_state_id`, `parent_checkpoint_id`), allow saving checkpoints at any point in time (live or scrubbed replay `sim_time`), and support non-destructive branching from any checkpoint into a new `SimulationState` that clones entity state, PRNG/event queue, `MovementLog` history, and `TelemetrySample` statistics up to the checkpoint's `sim_time` while preserving the original state and checkpoints.
-- [ ] **Extended Time-Series Statistics Persistence (`models.py`, `recorder.py`, `engine.py`)**: Save and reconstruct at every telemetry sample / event boundary and checkpoint:
+- [x] **Branching Checkpoints & History Cloning (`models.py`, `database.py`, `engine.py`)**: Persist state/checkpoint branch lineage (`parent_state_id`, `parent_checkpoint_id`), allow saving checkpoints at any point in time (live or scrubbed replay `sim_time`), and support non-destructive branching from any checkpoint into a new `SimulationState` that clones entity state, PRNG/event queue, `MovementLog` history, and `TelemetrySample` statistics up to the checkpoint's `sim_time` while preserving the original state and checkpoints.
+- [x] **Extended Time-Series Statistics Persistence (`models.py`, `recorder.py`, `engine.py`)**: Save and reconstruct at every telemetry sample / event boundary and checkpoint:
   - High Bay Reserve pallets for each item (`item_number`) as well as the total sum
   - SCP Picking Reserve cases for each item (`item_number`) as well as the total sum
   - Active repacking stations count at any time
@@ -21,7 +21,7 @@
 ## Phases
 
 ### Phase 1: Branching Checkpoints & Extended Statistics Persistence Core
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 **Objective**: Extend `SimulationState`, `SimulationCheckpoint`, and `TelemetrySample` schemas and SQLite auto-migrations in `models.py` and `database.py` to store branch lineage (`parent_state_id`, `parent_checkpoint_id`) and the 5 required statistics series (per-item & total High Bay pallets, per-item & total SCP Reserve cases, active repacking stations, active TPOs, active picking stations); update `MovementRecorder`, `StateRepository`, and `SCPEngine` so statistics are recorded accurately across simulation events and historical `MovementLog`/`TelemetrySample` data is cloned when branching from any checkpoint or timestamp `t`.
 
 ### Phase 2: Service Facade & FastAPI Endpoints for Checkpoints, Branching & Statistics

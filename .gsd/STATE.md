@@ -1,26 +1,24 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-20 14:04
+> **Last Updated**: 2026-11-20 14:49
 > **Milestone**: `v7.0` — Branching Checkpoints, Unified Profile/State/Checkpoint Selector & Extended Simulation Statistics (`warehouse_sim`)
 
 ## Current Position
 - **Milestone**: `v7.0` — Branching Checkpoints, Unified Profile/State/Checkpoint Selector & Extended Simulation Statistics (`warehouse_sim`)
-- **Phase**: 1 (Branching Checkpoints & Extended Statistics Persistence Core)
-- **Task**: Phase 1 planning complete (`01-PLAN.md`, `02-PLAN.md`, `03-PLAN.md`); execution not started yet
-- **Status**: Paused at 2026-11-20 14:04
+- **Phase**: 1 (completed)
+- **Task**: All tasks complete (`01-PLAN.md`, `02-PLAN.md`, `03-PLAN.md`)
+- **Status**: Verified
 
 ## Last Session Summary
-- Defined Milestone `v7.0` (`4` phases) in `.gsd/SPEC.md` and `.gsd/ROADMAP.md`.
-- Archived `v6.0` Phase 1 artifacts into `.gsd/milestones/v6.0/1/`.
-- Completed Phase 1 research (`.gsd/phases/1/RESEARCH.md`) and authored & verified 3 Phase 1 execution plans across 3 waves:
-  - `.gsd/phases/1/01-PLAN.md` (Wave 1, 3 tasks): Extend SQLModel schemas, SQLite auto-migrations, and `MovementRecorder` extended statistics persistence.
-  - `.gsd/phases/1/02-PLAN.md` (Wave 2, 3 tasks): Implement checkpoint lineage, payload UUID remapping, replay history cloning, and non-destructive branching in `StateRepository`.
-  - `.gsd/phases/1/03-PLAN.md` (Wave 3, 3 tasks): Integrate `SCPEngine` event-boundary statistics recording, historical checkpointing, and branching with end-to-end tests.
+- Phase 1 executed successfully across 3 waves (`3` plans, `9` tasks completed) and independently verified (`PASS`, `10/10` must-haves in `.gsd/phases/1/VERIFICATION.md`):
+  - `.gsd/phases/1/01-PLAN.md` (`01-SUMMARY.md`, commits `e0136e2`, `38ec869`, `04511b3`, `663e8a7`): Extended SQLModel schemas, SQLite auto-migrations, and `MovementRecorder` extended statistics persistence.
+  - `.gsd/phases/1/02-PLAN.md` (`02-SUMMARY.md`, commits `a82b987`, `0811703`, `335f5cf`, `c097ce7`): Implemented checkpoint lineage, payload UUID remapping/normalization, replay history cloning, and non-destructive `StateRepository.branch_from_checkpoint`.
+  - `.gsd/phases/1/03-PLAN.md` (`03-SUMMARY.md`, commits `ec55bcd`, `74c7439`, `1fb0c55`, `c2db8a2`): Integrated `SCPEngine` event-boundary statistics recording, historical checkpointing (`create_checkpoint_at_time`), and branching (`branch_from_checkpoint`, `branch_at_time`) with E2E tests.
 
 ## In-Progress Work
-- None (all planning artifacts committed cleanly).
-- Files modified: none pending in code/docs.
-- Tests status: ready for Phase 1 execution.
+- None (Phase 1 complete and verified).
+- Files modified: Phase 1 deliverables committed; ready for Phase 2 planning.
+- Tests status: Phase 1 targeted test suite and regressions verified passing in `.gsd/phases/1/VERIFICATION.md`.
 
 ## Blockers
 - None.
@@ -33,11 +31,10 @@
 - **Digest backward compatibility**: Exclude `parent_state_id` and `parent_checkpoint_id` from `compute_state_digest` and provide defaults on all new model/DTO columns so existing tests pass without modification.
 
 ### Files of Interest
-- `.gsd/phases/1/RESEARCH.md`: Detailed codebase research for Phase 1.
-- `.gsd/phases/1/01-PLAN.md`, `.gsd/phases/1/02-PLAN.md`, `.gsd/phases/1/03-PLAN.md`: Phase 1 execution plans ready for `/execute 1`.
-- `warehouse_sim/src/models.py`, `warehouse_sim/src/database.py`, `warehouse_sim/src/simulation/recorder.py`, `warehouse_sim/src/simulation/engine.py`: Target files for Phase 1.
+- `.gsd/phases/1/VERIFICATION.md`: Independent Phase 1 verification report (`PASS`, `10/10` must-haves).
+- `.gsd/phases/1/01-SUMMARY.md`, `.gsd/phases/1/02-SUMMARY.md`, `.gsd/phases/1/03-SUMMARY.md`: Phase 1 execution summaries.
+- `warehouse_sim/src/models.py`, `warehouse_sim/src/database.py`, `warehouse_sim/src/simulation/recorder.py`, `warehouse_sim/src/simulation/engine.py`: Completed Phase 1 core modules.
 
 ## Next Steps
-1. Run `/execute 1` to execute Phase 1 plans (`01-PLAN.md` → `02-PLAN.md` → `03-PLAN.md`).
-2. Run `/verify 1` to validate Phase 1 against its must-haves.
-3. Run `/plan 2` to plan Phase 2 (`Service Facade & FastAPI Endpoints for Checkpoints, Branching & Statistics`).
+1. Run `/plan 2` to create execution plans for Phase 2 (`Service Facade & FastAPI Endpoints for Checkpoints, Branching & Statistics`).
+2. Run `/execute 2` to execute Phase 2.
