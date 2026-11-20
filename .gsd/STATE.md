@@ -1,20 +1,15 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-20 09:24
-> **Milestone**: `v6.0` (all phases complete)
+> **Last Updated**: 2026-11-20 13:04
+> **Milestone**: `v7.0` — Branching Checkpoints, Unified Profile/State/Checkpoint Selector & Extended Simulation Statistics (`warehouse_sim`)
 
 ## Current Position
-- **Milestone**: `v6.0` — Multi-Lane & Multi-Instance Order Timeline (`warehouse_sim`)
-- **Phase**: 1 (completed)
-- **Task**: All tasks complete
-- **Status**: Verified (`12/12` must-haves passed in `.gsd/phases/1/VERIFICATION.md`)
+- **Milestone**: `v7.0` — Branching Checkpoints, Unified Profile/State/Checkpoint Selector & Extended Simulation Statistics (`warehouse_sim`)
+- **Phase**: Not started (Phases 1–4 planned)
+- **Status**: Milestone planned
 
 ## Last Session Summary
-- Phase 1 executed successfully across 3 waves (`4` plans, `11` tasks completed).
-- Verified `12/12` must-haves in `.gsd/phases/1/VERIFICATION.md`:
-  - `warehouse_sim/.venv/bin/pytest warehouse_sim/tests`: `351` passed (in Plan `04` verification); targeted 5-file verification pass: `160` passed.
-  - `npm --prefix warehouse_sim/frontend run verify`: `tsc --noEmit` (0 errors), `20` Vitest files (`256` tests passed), `vite build` (`1519` modules).
-  - Live `uvicorn` + `vite preview` + headless Chrome `/orders` verification passed (`9` non-overlapping sub-lanes on multi-RPO `PIO-000599`, `EntityInspector` linked RPO/TPO drill-down, 0 console/HTTP errors).
+- Created Milestone `v7.0` with 4 phases covering non-destructive branching checkpoints, unified profile/state/checkpoint selection (including brand-new `t = 0` genesis savestate creation), and full time-series statistics persistence & visualization (per-item and total High Bay pallets, per-item and total SCP Reserve cases, active repacking stations, active TPOs, and active picking stations).
 
 ## In-Progress Work
 - None.
@@ -23,4 +18,4 @@
 - None.
 
 ## Next Steps
-1. Run `/complete-milestone` to archive `v6.0` when ready.
+1. Run `/plan 1` to create Phase 1 execution plans.
