@@ -5,6 +5,8 @@ import { render, screen, fireEvent, act, cleanup } from '@testing-library/react'
 import { ReplayTimeline, formatSimTime } from '../ReplayTimeline';
 import { useSimStore } from '../../store/useSimStore';
 import type {
+  CheckpointSummaryDTO,
+  ProfileWithStatesDTO,
   WarehouseSnapshotPayload,
   TimelineResponse,
 } from '../../types/warehouse';
@@ -117,16 +119,26 @@ describe('ReplayTimeline Component', () => {
     useSimStore.setState({
       mode: 'LIVE',
       snapshot: mockSnapshot,
+      profiles: [],
+      activeProfileId: 'default_warehouse',
+      activeStateId: 'state-uuid-1',
+      checkpoints: [],
       replaySimTime: null,
       timelineData: mockTimelineData,
       isReplayPlaying: false,
       replaySpeed: 1.0,
+      isSavingState: false,
+      isBranchingState: false,
       fetchTimeline: vi.fn().mockResolvedValue(undefined),
       scrubToTime: vi.fn().mockResolvedValue(undefined),
       rewindToTime: vi.fn().mockResolvedValue(undefined),
       setMode: vi.fn().mockResolvedValue(undefined),
       setReplaySpeed: vi.fn(),
       setReplayPlaying: vi.fn(),
+      createCheckpoint: vi.fn().mockResolvedValue({}),
+      branchFromCheckpoint: vi.fn().mockResolvedValue({}),
+      branchAtTime: vi.fn().mockResolvedValue({}),
+      loadProfile: vi.fn().mockResolvedValue(undefined),
     });
   });
 
@@ -381,5 +393,242 @@ describe('ReplayTimeline Component', () => {
     // Click at 50% width (x = 500) -> 0 + 0.5 * 300 = 150
     fireEvent.click(svg, { clientX: 500 });
     expect(scrubSpy).toHaveBeenCalledWith(150);
+  });
+
+  it('saves a checkpoint in LIVE mode without passing targetSimTime', async () => {
+    const createCheckpointSpy = vi.fn().mockResolvedValue({
+      checkpoint_id: 'ckpt-live-1',
+    });
+    useSimStore.setState({
+      mode: 'LIVE',
+      createCheckpoint: createCheckpointSpy,
+    });
+
+    render(<ReplayTimeline />);
+
+    fireEvent.click(screen.getByTestId('timeline-save-checkpoint-btn'));
+    const panel = screen.getByTestId('timeline-save-checkpoint-panel');
+    expect(panel).toBeInTheDocument();
+    expect(panel).toHaveTextContent('At 00:02:00');
+
+    const input = screen.getByTestId('timeline-checkpoint-name-input');
+    fireEvent.change(input, { target: { value: '  Live Snapshot  ' } });
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('confirm-timeline-save-checkpoint-btn'));
+    });
+
+    expect(createCheckpointSpy).toHaveBeenCalledWith({
+      checkpointName: 'Live Snapshot',
+      targetSimTime: undefined,
+    });
+    expect(
+      screen.queryByTestId('timeline-save-checkpoint-panel'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('saves a historical checkpoint at scrubbed replaySimTime in REPLAY mode and supports cancel', async () => {
+    const createCheckpointSpy = vi.fn().mockResolvedValue({
+      checkpoint_id: 'ckpt-hist-1',
+    });
+    useSimStore.setState({
+      mode: 'REPLAY',
+      replaySimTime: 160,
+      createCheckpoint: createCheckpointSpy,
+    });
+
+    render(<ReplayTimeline />);
+
+    // Open and cancel first
+    fireEvent.click(screen.getByTestId('timeline-save-checkpoint-btn'));
+    expect(screen.getByTestId('timeline-save-checkpoint-panel')).toHaveTextContent(
+      'At 00:02:40',
+    );
+    fireEvent.click(screen.getByTestId('cancel-timeline-save-checkpoint-btn'));
+    expect(
+      screen.queryByTestId('timeline-save-checkpoint-panel'),
+    ).not.toBeInTheDocument();
+    expect(createCheckpointSpy).not.toHaveBeenCalled();
+
+    // Open and confirm
+    fireEvent.click(screen.getByTestId('timeline-save-checkpoint-btn'));
+    fireEvent.change(screen.getByTestId('timeline-checkpoint-name-input'), {
+      target: { value: 'Before Bottleneck' },
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('confirm-timeline-save-checkpoint-btn'));
+    });
+
+    expect(createCheckpointSpy).toHaveBeenCalledWith({
+      checkpointName: 'Before Bottleneck',
+      targetSimTime: 160,
+    });
+  });
+
+  it('branches non-destructively via Branch Here in REPLAY mode and cancels cleanly', async () => {
+    const branchAtTimeSpy = vi.fn().mockResolvedValue({});
+    useSimStore.setState({
+      mode: 'REPLAY',
+      replaySimTime: 160,
+      branchAtTime: branchAtTimeSpy,
+    });
+
+    render(<ReplayTimeline />);
+
+    fireEvent.click(screen.getByTestId('branch-here-btn'));
+    const panel = screen.getByTestId('branch-confirmation-panel');
+    expect(panel).toBeInTheDocument();
+    expect(panel).toHaveTextContent('Branch at 00:02:40?');
+    // Mutually exclusive: Rewind panel is not shown
+    expect(screen.queryByTestId('rewind-confirmation-panel')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('cancel-branch-btn'));
+    expect(screen.queryByTestId('branch-confirmation-panel')).not.toBeInTheDocument();
+    expect(screen.getByTestId('branch-here-btn')).toBeInTheDocument();
+    expect(branchAtTimeSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId('branch-here-btn'));
+    fireEvent.change(screen.getByTestId('branch-state-name-input'), {
+      target: { value: 'Counterfactual A' },
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('confirm-branch-btn'));
+    });
+
+    expect(branchAtTimeSpy).toHaveBeenCalledWith(160, {
+      newStateName: 'Counterfactual A',
+    });
+  });
+
+  it('correlates CHECKPOINT markers with child branches, renders branch badge & lineage pill, and supports branch/jump actions', async () => {
+    const checkpointAt100: CheckpointSummaryDTO = {
+      checkpoint_id: 'ckpt-100',
+      active_state_id: 'state-uuid-1',
+      snapshot_state_id: 'snap-100',
+      checkpoint_name: 'Genesis + 100s',
+      checkpoint_type: 'MANUAL',
+      sim_time: 100,
+      event_seq_at_snapshot: 42,
+      state_digest: 'digest-100',
+      created_at: '2026-11-20T12:00:00Z',
+    };
+
+    const profilesWithBranch: ProfileWithStatesDTO[] = [
+      {
+        profile_name: 'default_warehouse',
+        active_state_id: 'state-uuid-1',
+        saved_states: [
+          {
+            state_id: 'state-root-0',
+            state_name: 'Root Run',
+            sim_time: 220,
+            status: 'PAUSED',
+            created_at: '2026-11-20T10:00:00Z',
+            updated_at: '2026-11-20T10:05:00Z',
+            checkpoints: [],
+          },
+          {
+            state_id: 'state-uuid-1',
+            state_name: 'Active Branch',
+            sim_time: 120,
+            status: 'RUNNING',
+            created_at: '2026-11-20T11:00:00Z',
+            updated_at: '2026-11-20T11:05:00Z',
+            parent_state_id: 'state-root-0',
+            parent_checkpoint_id: 'ckpt-root-50',
+            checkpoints: [checkpointAt100],
+          },
+          {
+            state_id: 'state-child-2',
+            state_name: 'Alt Branch B',
+            sim_time: 140,
+            status: 'PAUSED',
+            created_at: '2026-11-20T12:10:00Z',
+            updated_at: '2026-11-20T12:15:00Z',
+            parent_state_id: 'state-uuid-1',
+            parent_checkpoint_id: 'ckpt-100',
+            checkpoints: [],
+          },
+        ],
+      },
+    ];
+
+    const branchFromCheckpointSpy = vi.fn().mockResolvedValue({});
+    const loadProfileSpy = vi.fn().mockResolvedValue(undefined);
+    const scrubSpy = vi.fn().mockResolvedValue(undefined);
+
+    useSimStore.setState({
+      profiles: profilesWithBranch,
+      activeProfileId: 'default_warehouse',
+      activeStateId: 'state-uuid-1',
+      checkpoints: [checkpointAt100],
+      branchFromCheckpoint: branchFromCheckpointSpy,
+      loadProfile: loadProfileSpy,
+      scrubToTime: scrubSpy,
+    });
+
+    render(<ReplayTimeline />);
+
+    // Branch lineage pill on active branched state
+    const lineagePill = screen.getByTestId('timeline-branch-lineage-pill');
+    expect(lineagePill).toBeInTheDocument();
+    expect(lineagePill).toHaveTextContent('Branch <- Root Run');
+
+    // Marker 0 has a branch badge diamond and enriched tooltip
+    expect(screen.getByTestId('marker-branch-badge-0')).toBeInTheDocument();
+    const marker0 = screen.getByTestId('marker-checkpoint-0');
+    expect(marker0.querySelector('title')?.textContent).toContain('Alt Branch B');
+
+    // Click marker 0 -> scrubs AND opens selected-checkpoint-bar
+    fireEvent.click(marker0);
+    expect(scrubSpy).toHaveBeenCalledWith(100);
+
+    const bar = screen.getByTestId('selected-checkpoint-bar');
+    expect(bar).toBeInTheDocument();
+    expect(bar).toHaveTextContent('MANUAL');
+    expect(bar).toHaveTextContent('Genesis + 100s');
+
+    // Click Branch from Checkpoint
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('branch-from-checkpoint-btn'));
+    });
+    expect(branchFromCheckpointSpy).toHaveBeenCalledWith('ckpt-100');
+
+    // Re-open bar by clicking marker and test jump-branch pill
+    fireEvent.click(screen.getByTestId('marker-checkpoint-0'));
+    const jumpPill = screen.getByTestId('jump-branch-state-child-2');
+    expect(jumpPill).toHaveTextContent('Alt Branch B');
+
+    await act(async () => {
+      fireEvent.click(jumpPill);
+    });
+    expect(loadProfileSpy).toHaveBeenCalledWith(
+      'default_warehouse',
+      'state-child-2',
+    );
+  });
+
+  it('re-fetches timeline automatically when activeStateId switches while mounted', () => {
+    const fetchSpy = vi.fn().mockResolvedValue(undefined);
+    useSimStore.setState({
+      activeProfileId: 'default_warehouse',
+      activeStateId: 'state-uuid-1',
+      timelineData: mockTimelineData,
+      fetchTimeline: fetchSpy,
+    });
+
+    render(<ReplayTimeline />);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    act(() => {
+      useSimStore.setState({
+        activeStateId: 'state-uuid-2',
+        timelineData: null,
+      });
+    });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 });
