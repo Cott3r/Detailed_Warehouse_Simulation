@@ -7,10 +7,12 @@ import uuid
 
 import pytest
 
+from warehouse_sim.src.config_schema import load_warehouse_config
 from warehouse_sim.src.database import DatabaseManager
 from warehouse_sim.src.models import (
     CheckpointType,
     CorridorId,
+    InvalidRewindTargetError,
     Item,
     LoadingAid,
     LoadingAidType,
@@ -33,6 +35,9 @@ from warehouse_sim.src.models import (
     StorageAreaType,
     TelemetrySample,
 )
+from warehouse_sim.src.simulation.bootstrap import initialize_state_from_config
+from warehouse_sim.src.simulation.engine import SCPEngine
+from warehouse_sim.src.simulation.recorder import MovementRecorder
 
 
 @pytest.fixture
@@ -773,3 +778,301 @@ def test_temp_state_checkpoint_reconciliation_with_decommissioned_lu(db: Databas
         restored_lu = uow.inventory.get_loading_unit_by_barcode(active.id, "LU-TEMP-99")
         assert restored_lu is not None
         assert restored_lu.id == lu_active_id
+
+
+def _build_engine_config():
+    """Returns a deterministic WarehouseConfig tuned for multi-wave branching tests."""
+    cfg = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    cfg.clock.enable_auto_checkpoints = True
+    cfg.clock.checkpoint_interval_sim_s = 50.0
+    cfg.clock.max_retained_auto_checkpoints = 10
+    cfg.clock.scheduler_tick_interval_sim_s = 20.0
+    cfg.pio_generator.order_arrival_interval_s = 60.0
+    cfg.pio_generator.planned_start_lead_time_s = 0.0
+    for item in cfg.items:
+        item.initial_picking_reserve_cases = 0
+    return cfg
+
+
+def test_engine_create_checkpoint_at_historical_time_preserves_parent_state(tmp_path):
+    """Creating a checkpoint at historical T preserves parent state, future logs/telemetry, and checkpoints."""
+    db = DatabaseManager(f"sqlite:///{tmp_path / 'hist_ckpt.db'}")
+    db.create_db_and_tables()
+    cfg = _build_engine_config()
+
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="hist_prof",
+            state_name="parent_run",
+            config=cfg,
+            master_seed=42,
+        )
+        profile_id = state.profile_id
+        state_id = state.id
+
+    engine = SCPEngine(state_id=state_id, config=cfg, db=db)
+    engine.run_slice(240.0)
+    assert round(engine.clock.sim_time, 6) == 240.0
+
+    with db.unit_of_work() as uow:
+        parent_digest_before = uow.states.compute_state_digest(state_id)
+        parent_logs_before = [
+            (ml.lu_barcode, ml.state_type, ml.enter_sim_time, ml.exit_sim_time, ml.location_or_source)
+            for ml in uow.replay.get_movement_logs(state_id)
+        ]
+        samples_before = uow.replay.get_telemetry_samples(state_id)
+        samples_gt_95_before = [
+            (
+                s.sim_time,
+                s.high_bay_pallets_total,
+                s.scp_reserve_cases_total,
+                s.active_repacking_stations,
+                s.active_tpos,
+                s.active_picking_stations,
+            )
+            for s in samples_before
+            if s.sim_time > 95.0
+        ]
+        samples_lt_95_before = [
+            (s.sim_time, s.high_bay_pallets_total, s.scp_reserve_cases_total)
+            for s in samples_before
+            if s.sim_time < 95.0
+        ]
+        ckpts_before = [
+            (c.id, c.checkpoint_name, c.sim_time, c.state_digest)
+            for c in uow.states.list_checkpoints(state_id)
+        ]
+        assert len(samples_gt_95_before) > 0
+        assert any(c[2] > 95.0 for c in ckpts_before)
+
+    with pytest.raises(InvalidRewindTargetError):
+        engine.create_checkpoint_at_time("invalid_neg", target_sim_time=-1.0)
+    with pytest.raises(InvalidRewindTargetError):
+        engine.create_checkpoint_at_time("invalid_future", target_sim_time=240.1)
+
+    hist_ckpt = engine.create_checkpoint_at_time("hist_t95", target_sim_time=95.0)
+    assert hist_ckpt.active_state_id == state_id
+    assert round(hist_ckpt.sim_time, 6) == 95.0
+    assert hist_ckpt.checkpoint_name == "hist_t95"
+    assert hist_ckpt.checkpoint_type == CheckpointType.MANUAL
+
+    # Parent state, future logs/telemetry, and checkpoints remain 100% intact
+    assert round(engine.clock.sim_time, 6) == 240.0
+    with db.unit_of_work() as uow:
+        assert uow.states.compute_state_digest(state_id) == parent_digest_before
+        parent_logs_after = [
+            (ml.lu_barcode, ml.state_type, ml.enter_sim_time, ml.exit_sim_time, ml.location_or_source)
+            for ml in uow.replay.get_movement_logs(state_id)
+        ]
+        assert parent_logs_after == parent_logs_before
+
+        samples_after = uow.replay.get_telemetry_samples(state_id)
+        samples_gt_95_after = [
+            (
+                s.sim_time,
+                s.high_bay_pallets_total,
+                s.scp_reserve_cases_total,
+                s.active_repacking_stations,
+                s.active_tpos,
+                s.active_picking_stations,
+            )
+            for s in samples_after
+            if s.sim_time > 95.0
+        ]
+        samples_lt_95_after = [
+            (s.sim_time, s.high_bay_pallets_total, s.scp_reserve_cases_total)
+            for s in samples_after
+            if s.sim_time < 95.0
+        ]
+        assert samples_gt_95_after == samples_gt_95_before
+        assert samples_lt_95_after == samples_lt_95_before
+
+        sample_95 = uow.replay.get_telemetry_sample_at(state_id, 95.0)
+        assert sample_95 is not None
+        assert sample_95.high_bay_pallets_total == sum(sample_95.high_bay_pallets_by_item.values())
+        assert sample_95.scp_reserve_cases_total == sum(sample_95.scp_reserve_cases_by_item.values())
+
+        ckpts_after = uow.states.list_checkpoints(state_id)
+        for c_id, c_name, c_t, c_dig in ckpts_before:
+            matched = next((c for c in ckpts_after if c.id == c_id), None)
+            assert matched is not None
+            assert (matched.checkpoint_name, matched.sim_time, matched.state_digest) == (
+                c_name,
+                c_t,
+                c_dig,
+            )
+        assert any(c.id == hist_ckpt.id for c in ckpts_after)
+        assert not any(
+            not s.is_checkpoint_snapshot and s.state_name.endswith("_temp")
+            for s in uow.states.list_states_for_profile(profile_id)
+        )
+
+
+def test_engine_branch_and_diverge_with_independent_history_and_rewind(tmp_path):
+    """Branching at historical t=95 allows divergent forward runs, replay reconstruction, and rewinds without mutating parent."""
+    db = DatabaseManager(f"sqlite:///{tmp_path / 'branch_diverge.db'}")
+    db.create_db_and_tables()
+    cfg = _build_engine_config()
+
+    with db.unit_of_work() as uow:
+        parent_state = initialize_state_from_config(
+            uow=uow,
+            profile_name="branch_prof",
+            state_name="parent_main",
+            config=cfg,
+            master_seed=101,
+        )
+        parent_id = parent_state.id
+
+    parent_engine = SCPEngine(state_id=parent_id, config=cfg, db=db)
+    parent_engine.run_slice(240.0)
+
+    with db.unit_of_work() as uow:
+        parent_digest_240 = uow.states.compute_state_digest(parent_id)
+        parent_log_count = len(uow.replay.get_movement_logs(parent_id))
+        parent_ckpt_ids = {c.id for c in uow.states.list_checkpoints(parent_id)}
+
+    branch_state = parent_engine.branch_at_time(
+        95.0,
+        new_state_name="divergent_branch",
+        checkpoint_name="branch_pt_95",
+    )
+    assert branch_state.id != parent_id
+    assert branch_state.parent_state_id == parent_id
+    assert branch_state.parent_checkpoint_id is not None
+    assert round(branch_state.sim_time, 6) == 95.0
+
+    branch_engine = SCPEngine(state_id=branch_state.id, config=cfg, db=db)
+    assert round(branch_engine.clock.sim_time, 6) == 95.0
+
+    mutated_pio = cfg.pio_generator.model_copy(
+        update={
+            "order_arrival_interval_s": 25.0,
+            "avg_cases_per_item": 5.0,
+        }
+    )
+    branch_engine.update_pio_config(mutated_pio)
+    branch_engine.run_slice(220.0)
+    assert round(branch_engine.clock.sim_time, 6) == 220.0
+
+    recorder = MovementRecorder()
+    with db.unit_of_work() as uow:
+        # Parent at t=240.0 remains completely untouched
+        assert uow.states.compute_state_digest(parent_id) == parent_digest_240
+        assert len(uow.replay.get_movement_logs(parent_id)) == parent_log_count
+        assert parent_ckpt_ids.issubset({c.id for c in uow.states.list_checkpoints(parent_id)})
+
+        # Branch diverged from parent while preserving coherent history at 50, 95, and 220
+        branch_digest_220 = uow.states.compute_state_digest(branch_state.id)
+        assert branch_digest_220 != parent_digest_240
+
+        for query_t in (50.0, 95.0, 220.0):
+            snap = recorder.reconstruct_snapshot_at(uow, branch_state.id, query_t)
+            assert round(snap.sim_time, 6) == query_t
+            assert snap.high_bay_zone.total_pallets >= 0
+
+        timeline = recorder.get_timeline_response(uow, branch_state.id)
+        assert round(timeline.min_sim_time, 6) == 0.0
+        assert round(timeline.current_sim_time, 6) == 220.0
+        assert any(round(pt.sim_time, 6) == 95.0 for pt in timeline.series)
+        assert any(round(pt.sim_time, 6) == 220.0 for pt in timeline.series)
+        assert any(m.label == "branch_pt_95" for m in timeline.markers)
+
+    # Rewind branch to t=50.0 and restart from genesis without touching parent
+    rewound_branch = branch_engine.rewind_to_time(50.0)
+    assert round(rewound_branch.sim_time, 6) == 50.0
+    assert round(branch_engine.clock.sim_time, 6) == 50.0
+
+    genesis_branch = branch_engine.restart_from_genesis()
+    assert round(genesis_branch.sim_time, 6) == 0.0
+    assert round(branch_engine.clock.sim_time, 6) == 0.0
+
+    with db.unit_of_work() as uow:
+        assert uow.states.compute_state_digest(parent_id) == parent_digest_240
+        assert len(uow.replay.get_movement_logs(parent_id)) == parent_log_count
+        assert parent_ckpt_ids.issubset({c.id for c in uow.states.list_checkpoints(parent_id)})
+
+
+def test_engine_branch_unmodified_matches_parent_digest_and_stats(tmp_path):
+    """An unmodified branch advanced alongside its parent yields identical state digest and extended statistics."""
+    db = DatabaseManager(f"sqlite:///{tmp_path / 'branch_parity.db'}")
+    db.create_db_and_tables()
+    cfg = _build_engine_config()
+
+    with db.unit_of_work() as uow:
+        parent_state = initialize_state_from_config(
+            uow=uow,
+            profile_name="parity_prof",
+            state_name="parent_parity",
+            config=cfg,
+            master_seed=77,
+        )
+        parent_id = parent_state.id
+
+    parent_engine = SCPEngine(state_id=parent_id, config=cfg, db=db)
+    parent_engine.run_slice(120.0)
+    ckpt_120 = parent_engine.create_checkpoint("ckpt_120", CheckpointType.MANUAL)
+
+    branch_state = parent_engine.branch_from_checkpoint(ckpt_120.id, new_state_name="parity_branch")
+    branch_engine = SCPEngine(state_id=branch_state.id, config=cfg, db=db)
+
+    parent_engine.run_slice(240.0)
+    branch_engine.run_slice(240.0)
+
+    with db.unit_of_work() as uow:
+        assert uow.states.compute_state_digest(parent_id) == uow.states.compute_state_digest(
+            branch_state.id
+        )
+
+        parent_sample_240 = uow.replay.get_telemetry_sample_at(parent_id, 240.0)
+        branch_sample_240 = uow.replay.get_telemetry_sample_at(branch_state.id, 240.0)
+        assert parent_sample_240 is not None
+        assert branch_sample_240 is not None
+        assert parent_sample_240.high_bay_pallets_total == branch_sample_240.high_bay_pallets_total
+        assert (
+            parent_sample_240.high_bay_pallets_by_item == branch_sample_240.high_bay_pallets_by_item
+        )
+        assert (
+            parent_sample_240.scp_reserve_cases_total == branch_sample_240.scp_reserve_cases_total
+        )
+        assert (
+            parent_sample_240.scp_reserve_cases_by_item
+            == branch_sample_240.scp_reserve_cases_by_item
+        )
+        assert (
+            parent_sample_240.active_repacking_stations
+            == branch_sample_240.active_repacking_stations
+        )
+        assert parent_sample_240.active_tpos == branch_sample_240.active_tpos
+        assert (
+            parent_sample_240.active_picking_stations == branch_sample_240.active_picking_stations
+        )
+
+        parent_series = [
+            (
+                s.sim_time,
+                s.high_bay_pallets_total,
+                s.high_bay_pallets_by_item,
+                s.scp_reserve_cases_total,
+                s.scp_reserve_cases_by_item,
+                s.active_repacking_stations,
+                s.active_tpos,
+                s.active_picking_stations,
+            )
+            for s in uow.replay.get_telemetry_samples(parent_id)
+        ]
+        branch_series = [
+            (
+                s.sim_time,
+                s.high_bay_pallets_total,
+                s.high_bay_pallets_by_item,
+                s.scp_reserve_cases_total,
+                s.scp_reserve_cases_by_item,
+                s.active_repacking_stations,
+                s.active_tpos,
+                s.active_picking_stations,
+            )
+            for s in uow.replay.get_telemetry_samples(branch_state.id)
+        ]
+        assert parent_series == branch_series

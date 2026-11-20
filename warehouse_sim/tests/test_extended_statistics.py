@@ -6,6 +6,7 @@ import sqlite3
 from datetime import datetime, timezone
 from uuid import uuid4
 
+from warehouse_sim.src.config_schema import load_warehouse_config
 from warehouse_sim.src.database import DatabaseManager
 from warehouse_sim.src.models import (
     CheckpointType,
@@ -31,6 +32,8 @@ from warehouse_sim.src.models import (
     TelemetrySample,
     TransportOrder,
 )
+from warehouse_sim.src.simulation.bootstrap import initialize_state_from_config
+from warehouse_sim.src.simulation.engine import SCPEngine
 from warehouse_sim.src.simulation.recorder import MovementRecorder
 
 
@@ -635,3 +638,70 @@ def test_lineage_and_extended_telemetry_preserve_state_digest_invariance(tmp_pat
 
         digest_after = uow.states.compute_state_digest(state.id)
         assert digest_before == digest_after
+
+
+def test_engine_records_extended_statistics_across_material_flow_events(tmp_path):
+    """Verifies live SCPEngine persists all 5 extended statistics at material-flow boundaries between ticks."""
+    db = DatabaseManager(f"sqlite:///{tmp_path / 'ext_stats.db'}")
+    db.create_db_and_tables()
+
+    cfg = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    cfg.clock.scheduler_tick_interval_sim_s = 30.0
+    cfg.pio_generator.order_arrival_interval_s = 60.0
+    cfg.pio_generator.planned_start_lead_time_s = 0.0
+    cfg.pio_generator.avg_items_needed_per_order = 1.0
+    cfg.pio_generator.sku_count_distribution = "FIXED"
+    cfg.pio_generator.avg_cases_per_item = 2.0
+    cfg.pio_generator.cases_per_item_distribution = "FIXED"
+    for item in cfg.items:
+        item.initial_picking_reserve_cases = 0
+    initial_hb_total = sum(item.initial_high_bay_pallets for item in cfg.items)
+
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="ext_stats_live",
+            state_name="live_stats_run",
+            config=cfg,
+            master_seed=42,
+        )
+        state_id = state.id
+
+    engine = SCPEngine(state_id=state_id, config=cfg, db=db)
+    summary = engine.run_slice(300.0)
+    assert summary.events_processed > 0
+
+    with db.unit_of_work() as uow:
+        samples = uow.replay.get_telemetry_samples(state_id)
+        assert len(samples) > 10
+
+        # Intermediate material-flow events (not solely multiples of 30.0s scheduler ticks) must be sampled
+        non_tick_times = [s.sim_time for s in samples if round(s.sim_time % 30.0, 6) not in (0.0, 30.0)]
+        assert len(non_tick_times) > 0
+
+        # Active stations and TPOs reach >= 1 over the lifecycle
+        assert max(s.active_repacking_stations for s in samples) >= 1
+        assert max(s.active_tpos for s in samples) >= 1
+        assert max(s.active_picking_stations for s in samples) >= 1
+
+        # High Bay pallets drop once pallets leave for repacking; SCP Reserve cases rise then fall
+        assert samples[0].high_bay_pallets_total == initial_hb_total
+        assert min(s.high_bay_pallets_total for s in samples) < initial_hb_total
+        assert samples[0].scp_reserve_cases_total == 0
+        max_scp_idx = max(range(len(samples)), key=lambda i: samples[i].scp_reserve_cases_total)
+        assert samples[max_scp_idx].scp_reserve_cases_total > 0
+        assert any(
+            samples[i].scp_reserve_cases_total < samples[max_scp_idx].scp_reserve_cases_total
+            for i in range(max_scp_idx + 1, len(samples))
+        )
+
+        # Invariant across every TelemetrySample and TimelinePoint
+        for s in samples:
+            assert s.high_bay_pallets_total == sum(s.high_bay_pallets_by_item.values())
+            assert s.scp_reserve_cases_total == sum(s.scp_reserve_cases_by_item.values())
+
+        timeline = MovementRecorder().get_timeline_response(uow, state_id)
+        assert len(timeline.series) == len(samples)
+        for pt in timeline.series:
+            assert pt.high_bay_pallets_total == sum(pt.high_bay_pallets_by_item.values())
+            assert pt.scp_reserve_cases_total == sum(pt.scp_reserve_cases_by_item.values())
