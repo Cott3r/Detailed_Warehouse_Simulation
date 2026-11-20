@@ -1,10 +1,12 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, within, act } from '@testing-library/react';
+import { render, screen, fireEvent, within, act, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { ControlHeader } from '../ControlHeader';
 import { useSimStore } from '../../store/useSimStore';
 import { ZONE_ROUTES, ORDER_TIMELINE_PATH } from '../../constants/routes';
 import type {
+  BranchStateResponse,
+  CheckpointSummaryDTO,
   PIOConfigResponse,
   WarehouseSnapshotPayload,
   ProfileWithStatesDTO,
@@ -173,6 +175,39 @@ const mockOrdersConfig: PIOConfigResponse = {
   available_items: [],
 };
 
+const mockCheckpointSummary: CheckpointSummaryDTO = {
+  checkpoint_id: 'ckpt-created-1',
+  active_state_id: 'state-uuid-1',
+  snapshot_state_id: 'snap-created-1',
+  checkpoint_name: 'Pre-Surge',
+  checkpoint_type: 'MANUAL',
+  sim_time: 120.0,
+  event_seq_at_snapshot: 10,
+  state_digest: 'digest-120',
+  created_at: '2026-11-20T10:02:00Z',
+  parent_checkpoint_id: null,
+};
+
+const mockBranchStateResponse: BranchStateResponse = {
+  state: {
+    state_id: 'state-branch-1',
+    profile_name: 'default_warehouse',
+    state_name: 'Branch 1',
+    sim_time: 120.0,
+    speed_multiplier: 1.0,
+    status: 'PAUSED',
+    hours_of_supply: 2.5,
+    master_seed: 42,
+    state_digest: 'digest-120',
+    created_at: '2026-11-20T10:03:00Z',
+    updated_at: '2026-11-20T10:03:00Z',
+    parent_state_id: 'state-uuid-1',
+    parent_checkpoint_id: 'ckpt-created-1',
+  },
+  source_checkpoint_id: 'ckpt-created-1',
+  snapshot: mockSnapshot,
+};
+
 describe('ControlHeader Component', () => {
   beforeEach(() => {
     useSimStore.setState({
@@ -180,31 +215,50 @@ describe('ControlHeader Component', () => {
       activeProfileId: 'default_warehouse',
       activeStateId: null,
       snapshot: mockSnapshot,
+      checkpoints: [],
       isConnected: true,
       isReconnecting: false,
       reconnectAttempt: 0,
       lastError: null,
       mode: 'LIVE',
+      replaySimTime: null,
       speedMultiplier: 1.0,
       isSavingState: false,
+      isBranchingState: false,
+      isReplayTimelineOpen: false,
       isOrderModalOpen: false,
       orderModalTab: 'manual',
       ordersConfig: null,
       isUpdatingOrdersConfig: false,
+      createCheckpoint: vi.fn().mockResolvedValue(mockCheckpointSummary),
+      toggleReplayTimeline: vi.fn(),
+      createNewSavestate: vi.fn().mockResolvedValue(mockSnapshot),
+      branchFromCheckpoint: vi.fn().mockResolvedValue(mockBranchStateResponse),
+      fetchProfiles: vi.fn().mockResolvedValue(mockProfiles),
       fetchOrdersConfig: vi.fn().mockResolvedValue(null),
       updateOrdersConfig: vi.fn().mockResolvedValue(null),
     });
   });
 
-  it('renders brand title and profile selector with loaded profiles', () => {
+  it('renders brand title and unified hierarchical profile/state selector trigger and popover', () => {
     renderHeader();
 
     expect(screen.getByText(/warehouse digital twin/i)).toBeInTheDocument();
-    const select = screen.getByLabelText('Profile and State Selector') as HTMLSelectElement;
-    expect(select).toBeInTheDocument();
-    expect(screen.getByText('default_warehouse (Latest / Genesis)')).toBeInTheDocument();
-    expect(screen.getByText('stress_test_5k (Latest / Genesis)')).toBeInTheDocument();
-    expect(screen.getByText(/Midday Peak/)).toBeInTheDocument();
+    const trigger = screen.getByTestId('profile-selector-trigger');
+    expect(trigger).toBeInTheDocument();
+    expect(screen.getByLabelText('Profile and State Selector')).toBe(trigger);
+    expect(trigger).toHaveTextContent('default_warehouse');
+    expect(trigger).toHaveTextContent('Default State');
+    expect(trigger).toHaveTextContent('00:02:00');
+
+    fireEvent.click(trigger);
+
+    const popover = screen.getByTestId('profile-selector-popover');
+    expect(popover).toBeInTheDocument();
+    expect(within(popover).getByTestId('profile-group-default_warehouse')).toBeInTheDocument();
+    expect(within(popover).getByTestId('profile-group-stress_test_5k')).toBeInTheDocument();
+    expect(within(popover).getByText(/Midday Peak/)).toBeInTheDocument();
+    expect(screen.queryByTitle(/switch to/i)).not.toBeInTheDocument();
   });
 
   it('disables Step button when run_status is RUNNING to prevent HTTP 409 conflicts', () => {
@@ -296,12 +350,80 @@ describe('ControlHeader Component', () => {
     ).toBeInTheDocument();
   });
 
-  it('does not render Save State button or checkpoint name input form', () => {
+  it('opens Save Checkpoint popover and submits LIVE and REPLAY checkpoints via createCheckpoint', async () => {
+    const createCheckpointSpy = vi.fn().mockResolvedValue(mockCheckpointSummary);
+    useSimStore.setState({
+      createCheckpoint: createCheckpointSpy,
+      mode: 'LIVE',
+      replaySimTime: null,
+    });
+
     renderHeader();
 
-    expect(screen.queryByRole('button', { name: /Save State/i })).not.toBeInTheDocument();
-    expect(screen.queryByPlaceholderText('Checkpoint name...')).not.toBeInTheDocument();
-    expect(screen.queryByTitle(/Save checkpoint/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('save-checkpoint-btn'));
+    const popover = screen.getByTestId('save-checkpoint-popover');
+    expect(popover).toBeInTheDocument();
+    expect(popover).toHaveTextContent('LIVE');
+    expect(popover).toHaveTextContent('00:02:00');
+
+    fireEvent.change(screen.getByTestId('checkpoint-name-input'), {
+      target: { value: 'Pre-Surge' },
+    });
+    fireEvent.click(screen.getByTestId('confirm-save-checkpoint-btn'));
+
+    await waitFor(() => {
+      expect(createCheckpointSpy).toHaveBeenCalledWith({
+        checkpointName: 'Pre-Surge',
+        targetSimTime: undefined,
+      });
+    });
+    expect(screen.queryByTestId('save-checkpoint-popover')).not.toBeInTheDocument();
+
+    // REPLAY mode uses replaySimTime as targetSimTime
+    act(() => {
+      useSimStore.setState({
+        mode: 'REPLAY',
+        replaySimTime: 75,
+      });
+    });
+
+    fireEvent.click(screen.getByTestId('save-checkpoint-btn'));
+    const replayPopover = screen.getByTestId('save-checkpoint-popover');
+    expect(replayPopover).toHaveTextContent('REPLAY');
+    expect(replayPopover).toHaveTextContent('00:01:15');
+
+    fireEvent.click(screen.getByTestId('confirm-save-checkpoint-btn'));
+    await waitFor(() => {
+      expect(createCheckpointSpy).toHaveBeenCalledWith({
+        checkpointName: undefined,
+        targetSimTime: 75,
+      });
+    });
+  });
+
+  it('renders Timeline / Replay toggle button calling toggleReplayTimeline and displaying REPLAY badge in REPLAY mode', () => {
+    const toggleReplayTimelineSpy = vi.fn();
+    useSimStore.setState({
+      toggleReplayTimeline: toggleReplayTimelineSpy,
+      isReplayTimelineOpen: false,
+      mode: 'LIVE',
+    });
+
+    renderHeader();
+
+    const toggleBtn = screen.getByTestId('toggle-replay-timeline-btn');
+    expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(toggleBtn).not.toHaveTextContent('REPLAY');
+
+    fireEvent.click(toggleBtn);
+    expect(toggleReplayTimelineSpy).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      useSimStore.setState({ mode: 'REPLAY', replaySimTime: 75 });
+    });
+
+    expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(toggleBtn).toHaveTextContent('REPLAY');
   });
 
   it('clicking Generate Orders opens the order generator modal', () => {
