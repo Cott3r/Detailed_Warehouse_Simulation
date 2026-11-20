@@ -299,3 +299,173 @@ export function filterOrdersForDisplay(
     return pioMatch || stationMatch;
   });
 }
+
+export const STAGE_LANE_ORDER: readonly OrderLifecycleStage[] = [
+  'PLANNED',
+  'REPACKING',
+  'PICKING',
+  'SHIPPING',
+  'SHIPPED',
+  'BLOCKED',
+];
+
+export const SUB_LANE_HEIGHT_PX = 24;
+export const SUB_LANE_GAP_PX = 4;
+export const ROW_VERTICAL_PADDING_PX = 8;
+export const MIN_ROW_HEIGHT_PX = 52;
+
+export interface OrderTimelineStageLane {
+  stage: OrderTimelineStage;
+  segment: Extract<StageSegmentGeometry, { visible: true }>;
+  laneIndex: number;
+  topPx: number;
+  heightPx: number;
+  occurrenceIndex: number;
+  stageInstanceCount: number;
+  instanceKey: string;
+  reactKey: string;
+  testId: string;
+  barLabel: string;
+}
+
+export interface OrderRowLaneLayout {
+  lanes: OrderTimelineStageLane[];
+  laneCount: number;
+  rowHeightPx: number;
+}
+
+function getStageOrderIndex(stageType: OrderLifecycleStage): number {
+  const index = STAGE_LANE_ORDER.indexOf(stageType);
+  return index === -1 ? STAGE_LANE_ORDER.length : index;
+}
+
+/**
+ * Generates deterministic data-testid values for stage bars while preserving
+ * the legacy test ID format whenever a stage type has at most one instance.
+ */
+export function getStageBarTestId(
+  pioNumber: string,
+  stage: OrderTimelineStage,
+  occurrenceIndex: number,
+  stageInstanceCount: number,
+): string {
+  const baseTestId = `order-stage-bar-${pioNumber}-${stage.stage}`;
+  if (stageInstanceCount <= 1) {
+    return baseTestId;
+  }
+  const instanceSuffix = stage.instance_id?.trim() || String(occurrenceIndex + 1);
+  return `${baseTestId}-${instanceSuffix}`;
+}
+
+/**
+ * Computes deterministic non-overlapping vertical sub-lane placements and
+ * synchronized row heights for every visible stage and stage instance on a PIO.
+ */
+export function computeOrderRowLayout(
+  order: OrderTimelineItem,
+  bounds: TimelineBounds,
+  currentSimTime: number,
+): OrderRowLaneLayout {
+  const visibleEntries: Array<{
+    stage: OrderTimelineStage;
+    segment: Extract<StageSegmentGeometry, { visible: true }>;
+    originalIndex: number;
+  }> = [];
+
+  order.stages.forEach((stage, originalIndex) => {
+    const segment = computeStageSegmentStyle(stage, bounds, currentSimTime);
+    if (segment.visible) {
+      visibleEntries.push({ stage, segment, originalIndex });
+    }
+  });
+
+  visibleEntries.sort((a, b) => {
+    const orderDiff =
+      getStageOrderIndex(a.stage.stage) - getStageOrderIndex(b.stage.stage);
+    return orderDiff !== 0 ? orderDiff : a.originalIndex - b.originalIndex;
+  });
+
+  const stageCounts = new Map<OrderLifecycleStage, number>();
+  for (const entry of visibleEntries) {
+    stageCounts.set(
+      entry.stage.stage,
+      (stageCounts.get(entry.stage.stage) ?? 0) + 1,
+    );
+  }
+
+  const laneCount = visibleEntries.length;
+  const contentHeight =
+    laneCount > 0
+      ? laneCount * SUB_LANE_HEIGHT_PX + (laneCount - 1) * SUB_LANE_GAP_PX
+      : 0;
+  const rowHeightPx = Math.max(
+    MIN_ROW_HEIGHT_PX,
+    ROW_VERTICAL_PADDING_PX * 2 + contentHeight,
+  );
+  const startOffsetPx =
+    laneCount > 0
+      ? Math.round((rowHeightPx - contentHeight) / 2)
+      : ROW_VERTICAL_PADDING_PX;
+
+  const occurrenceCounters = new Map<OrderLifecycleStage, number>();
+  const seenReactKeys = new Set<string>();
+  const seenTestIds = new Set<string>();
+
+  const lanes: OrderTimelineStageLane[] = visibleEntries.map((entry, laneIndex) => {
+    const { stage, segment } = entry;
+    const stageType = stage.stage;
+    const occurrenceIndex = occurrenceCounters.get(stageType) ?? 0;
+    occurrenceCounters.set(stageType, occurrenceIndex + 1);
+
+    const stageInstanceCount = stageCounts.get(stageType) ?? 1;
+    const normalizedInstanceId = stage.instance_id?.trim() || null;
+    const instanceKey = normalizedInstanceId ?? String(occurrenceIndex + 1);
+
+    const baseReactKey = `${order.pio_id}-${stageType}-${normalizedInstanceId ?? occurrenceIndex}`;
+    const reactKey = seenReactKeys.has(baseReactKey)
+      ? `${baseReactKey}-${laneIndex}`
+      : baseReactKey;
+    seenReactKeys.add(reactKey);
+
+    const rawTestId = getStageBarTestId(
+      order.pio_number,
+      stage,
+      occurrenceIndex,
+      stageInstanceCount,
+    );
+    const testId = seenTestIds.has(rawTestId)
+      ? `${rawTestId}-${laneIndex}`
+      : rawTestId;
+    seenTestIds.add(testId);
+
+    const barLabel =
+      stage.label?.trim() ||
+      stage.entity_code?.trim() ||
+      STAGE_VISUAL_META[stageType]?.shortLabel ||
+      stageType;
+
+    const topPx =
+      startOffsetPx + laneIndex * (SUB_LANE_HEIGHT_PX + SUB_LANE_GAP_PX);
+    const heightPx = SUB_LANE_HEIGHT_PX - 2;
+
+    return {
+      stage,
+      segment,
+      laneIndex,
+      topPx,
+      heightPx,
+      occurrenceIndex,
+      stageInstanceCount,
+      instanceKey,
+      reactKey,
+      testId,
+      barLabel,
+    };
+  });
+
+  return {
+    lanes,
+    laneCount,
+    rowHeightPx,
+  };
+}
