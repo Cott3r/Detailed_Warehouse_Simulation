@@ -1120,6 +1120,224 @@ class StateRepository:
             prune_future_checkpoints=True,
         )
 
+    def clone_replay_history(
+        self,
+        source_state_id: UUID,
+        target_state_id: UUID,
+        target_profile_id: UUID,
+        cutoff_sim_time: float,
+        entity_id_remap: Optional[dict[UUID, UUID]] = None,
+    ) -> None:
+        """Clones MovementLog (reopening intervals spanning T) and TelemetrySample rows up to T."""
+        cutoff_t = round(float(cutoff_sim_time), 6)
+
+        def remap_entity(uid: Optional[UUID]) -> Optional[UUID]:
+            if uid is None:
+                return None
+            if entity_id_remap and uid in entity_id_remap:
+                return entity_id_remap[uid]
+            return uuid5(target_state_id, str(uid))
+
+        ml_stmt = (
+            select(MovementLog)
+            .where(
+                MovementLog.state_id == source_state_id,
+                MovementLog.enter_sim_time <= cutoff_t,
+            )
+            .order_by(MovementLog.enter_sim_time.asc())
+        )
+        movements = list(self.session.exec(ml_stmt).all())
+        if cutoff_t == 0.0:
+            movements = [ml for ml in movements if ml.state_type == LUStateType.IN_STORAGE]
+
+        for ml in movements:
+            reopened_exit = (
+                None
+                if (ml.exit_sim_time is not None and ml.exit_sim_time > cutoff_t)
+                else ml.exit_sim_time
+            )
+            self.session.add(
+                MovementLog(
+                    id=uuid4(),
+                    profile_id=target_profile_id,
+                    state_id=target_state_id,
+                    lu_id=remap_entity(ml.lu_id),
+                    lu_barcode=ml.lu_barcode,
+                    loading_aid_type=ml.loading_aid_type,
+                    item_id=remap_entity(ml.item_id),
+                    item_number=ml.item_number,
+                    pkv_code=ml.pkv_code,
+                    quantity_cases=ml.quantity_cases,
+                    quantity_layers=ml.quantity_layers,
+                    is_full_pallet=ml.is_full_pallet,
+                    is_homogeneous=ml.is_homogeneous,
+                    is_robot_compatible=ml.is_robot_compatible,
+                    state_type=ml.state_type,
+                    location_or_source=ml.location_or_source,
+                    target_location=ml.target_location,
+                    corridor_id=ml.corridor_id,
+                    enter_sim_time=ml.enter_sim_time,
+                    exit_sim_time=reopened_exit,
+                    order_id=remap_entity(ml.order_id),
+                    order_number=ml.order_number,
+                    lane_index=ml.lane_index,
+                )
+            )
+
+        ts_stmt = (
+            select(TelemetrySample)
+            .where(
+                TelemetrySample.state_id == source_state_id,
+                TelemetrySample.sim_time <= cutoff_t,
+            )
+            .order_by(TelemetrySample.sim_time.asc())
+        )
+        samples = list(self.session.exec(ts_stmt).all())
+        for ts in samples:
+            self.session.add(
+                TelemetrySample(
+                    id=uuid4(),
+                    profile_id=target_profile_id,
+                    state_id=target_state_id,
+                    sim_time=ts.sim_time,
+                    high_bay_pallets=ts.high_bay_pallets,
+                    scp_reserve_trays=ts.scp_reserve_trays,
+                    scp_reserve_max_trays=ts.scp_reserve_max_trays,
+                    scp_reserve_utilization_pct=ts.scp_reserve_utilization_pct,
+                    hours_of_supply=ts.hours_of_supply,
+                    shipping_buffer_pallets=ts.shipping_buffer_pallets,
+                    corridor_a_fwd_lus_per_min=ts.corridor_a_fwd_lus_per_min,
+                    corridor_a_ret_lus_per_min=ts.corridor_a_ret_lus_per_min,
+                    corridor_b_lus_per_min=ts.corridor_b_lus_per_min,
+                    corridor_c_lus_per_min=ts.corridor_c_lus_per_min,
+                    corridor_d_lus_per_min=ts.corridor_d_lus_per_min,
+                    high_bay_pallets_by_item_json=ts.high_bay_pallets_by_item_json,
+                    scp_reserve_cases=ts.scp_reserve_cases,
+                    scp_reserve_cases_by_item_json=ts.scp_reserve_cases_by_item_json,
+                    active_repacking_stations=ts.active_repacking_stations,
+                    active_tpos=ts.active_tpos,
+                    active_picking_stations=ts.active_picking_stations,
+                )
+            )
+
+        self.session.flush()
+
+    def branch_from_checkpoint(
+        self,
+        checkpoint_id: UUID,
+        new_state_name: Optional[str] = None,
+    ) -> SimulationState:
+        """Non-destructively creates an isolated SimulationState branched from checkpoint_id."""
+        checkpoint = self.get_checkpoint(checkpoint_id)
+        if not checkpoint:
+            raise ValueError(f"Checkpoint {checkpoint_id} not found")
+
+        source_active_state = self.get_by_id(checkpoint.active_state_id)
+        if not source_active_state:
+            raise ValueError(f"Source active state {checkpoint.active_state_id} not found")
+
+        snapshot_state = self.get_by_id(checkpoint.snapshot_state_id)
+        if not snapshot_state:
+            raise ValueError(f"Snapshot state {checkpoint.snapshot_state_id} not found")
+
+        resolved_name = (new_state_name or "").strip() or (
+            f"{source_active_state.state_name} [{checkpoint.checkpoint_name}]"
+        )
+        branch_state = self._build_cloned_state(
+            source_state=snapshot_state,
+            state_name=resolved_name,
+            is_checkpoint_snapshot=False,
+            parent_state_id=checkpoint.active_state_id,
+            parent_checkpoint_id=checkpoint.id,
+            genesis_checkpoint_id=None,
+            status=SimulationRunStatus.PAUSED,
+        )
+        self.session.add(branch_state)
+        self.session.flush()
+
+        snap_reverse_map = self._get_checkpoint_id_map(checkpoint.snapshot_state_id)
+        target_id_override_map = {
+            snap_id_str: str(uuid5(branch_state.id, orig_source_id_str))
+            for snap_id_str, orig_source_id_str in snap_reverse_map.items()
+        }
+        self._copy_child_entities(
+            source_state_id=snapshot_state.id,
+            target_state_id=branch_state.id,
+            target_id_override_map=target_id_override_map,
+            is_checkpoint_snapshot=False,
+        )
+
+        self.clone_replay_history(
+            source_state_id=source_active_state.id,
+            target_state_id=branch_state.id,
+            target_profile_id=branch_state.profile_id,
+            cutoff_sim_time=checkpoint.sim_time,
+        )
+
+        cutoff_t = round(float(checkpoint.sim_time), 6)
+        ancestor_ckpts = [
+            c
+            for c in self.list_checkpoints(source_active_state.id)
+            if round(float(c.sim_time), 6) <= cutoff_t
+        ]
+        ancestor_ckpts.sort(
+            key=lambda c: (
+                round(float(c.sim_time), 6),
+                0 if c.checkpoint_type == CheckpointType.GENESIS else 1,
+                c.created_at,
+                c.event_seq_at_snapshot,
+            )
+        )
+
+        src_to_cloned_ckpt_id: dict[UUID, UUID] = {}
+        cloned_pairs: list[tuple[SimulationCheckpoint, SimulationCheckpoint]] = []
+        for src_ckpt in ancestor_ckpts:
+            src_rev = self._get_checkpoint_id_map(src_ckpt.snapshot_state_id)
+            orig_to_branch_map = {
+                snap_id_str: str(uuid5(branch_state.id, orig_src_id_str))
+                for snap_id_str, orig_src_id_str in src_rev.items()
+            }
+            cloned_snap = self.clone_snapshot_for_checkpoint(
+                src_ckpt.snapshot_state_id,
+                f"{src_ckpt.checkpoint_name}_snapshot",
+                original_active_entity_ids=orig_to_branch_map,
+            )
+            cloned_ckpt = SimulationCheckpoint(
+                active_state_id=branch_state.id,
+                snapshot_state_id=cloned_snap.id,
+                parent_checkpoint_id=(
+                    src_to_cloned_ckpt_id.get(src_ckpt.parent_checkpoint_id)
+                    if src_ckpt.parent_checkpoint_id is not None
+                    else None
+                ),
+                checkpoint_name=src_ckpt.checkpoint_name,
+                checkpoint_type=src_ckpt.checkpoint_type,
+                sim_time=src_ckpt.sim_time,
+                event_seq_at_snapshot=src_ckpt.event_seq_at_snapshot,
+                state_digest=src_ckpt.state_digest,
+            )
+            self.session.add(cloned_ckpt)
+            self.session.flush()
+            src_to_cloned_ckpt_id[src_ckpt.id] = cloned_ckpt.id
+            cloned_pairs.append((src_ckpt, cloned_ckpt))
+
+            if (
+                src_ckpt.checkpoint_type == CheckpointType.GENESIS
+                or src_ckpt.id == source_active_state.genesis_checkpoint_id
+            ):
+                branch_state.genesis_checkpoint_id = cloned_ckpt.id
+
+        for src_ckpt, cloned_ckpt in cloned_pairs:
+            if src_ckpt.parent_checkpoint_id is not None and cloned_ckpt.parent_checkpoint_id is None:
+                mapped_parent = src_to_cloned_ckpt_id.get(src_ckpt.parent_checkpoint_id)
+                if mapped_parent is not None:
+                    cloned_ckpt.parent_checkpoint_id = mapped_parent
+                    self.session.add(cloned_ckpt)
+
+        self.session.add(branch_state)
+        self.session.flush()
+        return branch_state
+
     def compute_state_digest(self, state_id: UUID) -> str:
         """Computes deterministic canonical SHA-256 digest of simulation state without PK UUIDs or state_id."""
         self.session.flush()
