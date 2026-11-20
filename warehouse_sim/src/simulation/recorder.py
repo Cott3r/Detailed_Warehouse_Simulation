@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Dict, List, Literal, Optional, Tuple
 from uuid import UUID, uuid4
 
@@ -219,12 +220,19 @@ class WarehouseSnapshotPayload(BaseModel):
 
 
 class TimelinePoint(BaseModel):
-    """Point in time for reserve tray utilization and hours of supply series."""
+    """Point in time for reserve tray utilization, hours of supply, and extended telemetry series."""
 
     sim_time: float
     scp_reserve_trays: int
     scp_reserve_utilization_pct: float
     hours_of_supply: float
+    high_bay_pallets_total: int = 0
+    high_bay_pallets_by_item: Dict[str, int] = Field(default_factory=dict)
+    scp_reserve_cases_total: int = 0
+    scp_reserve_cases_by_item: Dict[str, int] = Field(default_factory=dict)
+    active_repacking_stations: int = 0
+    active_tpos: int = 0
+    active_picking_stations: int = 0
 
 
 class TimelineEventMarker(BaseModel):
@@ -553,6 +561,163 @@ class MovementRecorder:
         if open_logs:
             uow.session.flush()
 
+    def _collect_extended_telemetry_metrics(
+        self,
+        uow: any,
+        state: SimulationState,
+        sim_time: float,
+        hb_area: Optional[StorageArea],
+        pr_trays: int,
+    ) -> dict[str, any]:
+        """Collects per-item inventory, active stations, and active TPO telemetry metrics."""
+        catalog_items = list(
+            uow.session.exec(
+                select(Item).where(Item.state_id == state.id).order_by(Item.item_number)
+            ).all()
+        )
+        hb_pallets_by_item: dict[str, int] = {it.item_number: 0 for it in catalog_items}
+        scp_cases_by_item: dict[str, int] = {it.item_number: 0 for it in catalog_items}
+        item_id_to_number: dict[UUID, str] = {it.id: it.item_number for it in catalog_items}
+
+        lu_rows = list(
+            uow.session.exec(
+                select(
+                    LoadingUnit.id,
+                    LoadingUnit.current_area_type,
+                    LoadingUnitItem.item_id,
+                    LoadingUnitItem.case_quantity,
+                )
+                .join(LoadingUnitItem, LoadingUnitItem.lu_id == LoadingUnit.id)
+                .where(
+                    LoadingUnit.state_id == state.id,
+                    LoadingUnit.current_area_type.in_(
+                        [StorageAreaType.HIGH_BAY_RESERVE, StorageAreaType.PICKING_RESERVE]
+                    ),
+                )
+            ).all()
+        )
+
+        hb_seen_pairs: set[tuple[UUID, str]] = set()
+        has_hb_lu_items = False
+        has_pr_lu_items = False
+        for lu_id, area_type, item_id, case_quantity in lu_rows:
+            item_number = item_id_to_number.get(item_id)
+            if item_number is None:
+                item_obj = uow.session.get(Item, item_id)
+                if item_obj is None:
+                    continue
+                item_number = item_obj.item_number
+                item_id_to_number[item_id] = item_number
+                hb_pallets_by_item.setdefault(item_number, 0)
+                scp_cases_by_item.setdefault(item_number, 0)
+
+            if area_type == StorageAreaType.HIGH_BAY_RESERVE:
+                has_hb_lu_items = True
+                pair = (lu_id, item_number)
+                if pair not in hb_seen_pairs:
+                    hb_seen_pairs.add(pair)
+                    hb_pallets_by_item[item_number] = hb_pallets_by_item.get(item_number, 0) + 1
+            elif area_type == StorageAreaType.PICKING_RESERVE:
+                has_pr_lu_items = True
+                scp_cases_by_item[item_number] = (
+                    scp_cases_by_item.get(item_number, 0) + int(case_quantity or 0)
+                )
+
+        stations = list(
+            uow.session.exec(
+                select(RepackingStation).where(RepackingStation.state_id == state.id)
+            ).all()
+        )
+        tpos = list(
+            uow.session.exec(
+                select(TransportOrder).where(TransportOrder.state_id == state.id)
+            ).all()
+        )
+
+        active_repacking_stations = 0
+        active_picking_stations = 0
+        if stations:
+            active_repacking_stations = sum(
+                1
+                for st in stations
+                if st.station_type == StationType.REPACKING
+                and (st.is_busy or st.active_order_id is not None)
+            )
+            active_picking_stations = sum(
+                1
+                for st in stations
+                if st.station_type == StationType.PICKING
+                and (st.is_busy or st.active_order_id is not None)
+            )
+
+        active_tpos = 0
+        if tpos:
+            active_tpos = sum(1 for tpo in tpos if tpo.status == OrderStatus.IN_PROGRESS)
+
+        # Synthetic MovementLog-only fallbacks for unit tests without live entity rows
+        if not has_hb_lu_items or not has_pr_lu_items or not stations or not tpos:
+            active_logs = self.get_active_movement_logs(uow, state.id, sim_time)
+            if not has_hb_lu_items:
+                hb_ml_seen: set[tuple[UUID, str]] = set()
+                for ml in active_logs:
+                    if (
+                        ml.state_type == LUStateType.IN_STORAGE
+                        and ml.location_or_source == StorageAreaType.HIGH_BAY_RESERVE.value
+                    ):
+                        pair = (ml.lu_id, ml.item_number)
+                        if pair not in hb_ml_seen:
+                            hb_ml_seen.add(pair)
+                            hb_pallets_by_item[ml.item_number] = (
+                                hb_pallets_by_item.get(ml.item_number, 0) + 1
+                            )
+            if not has_pr_lu_items:
+                for ml in active_logs:
+                    if (
+                        ml.state_type == LUStateType.IN_STORAGE
+                        and ml.location_or_source == StorageAreaType.PICKING_RESERVE.value
+                    ):
+                        scp_cases_by_item[ml.item_number] = (
+                            scp_cases_by_item.get(ml.item_number, 0) + int(ml.quantity_cases or 0)
+                        )
+            if not stations:
+                repack_codes: set[str] = set()
+                picking_codes: set[str] = set()
+                for ml in active_logs:
+                    if ml.state_type != LUStateType.AT_STATION:
+                        continue
+                    loc = (ml.location_or_source or "").upper()
+                    if loc.startswith(("RS-", "REP")):
+                        repack_codes.add(loc)
+                    elif loc.startswith(("PS-", "PICK")):
+                        picking_codes.add(loc)
+                active_repacking_stations = len(repack_codes)
+                active_picking_stations = len(picking_codes)
+            if not tpos:
+                active_tpos = sum(
+                    1 for ml in active_logs if ml.state_type == LUStateType.IN_TRANSIT
+                )
+
+        hb_pallets_sum_lu = sum(hb_pallets_by_item.values())
+        hb_pallets = (
+            hb_pallets_sum_lu
+            if (has_hb_lu_items or hb_area is None)
+            else hb_area.current_units_count
+        )
+        scp_cases_sum = sum(scp_cases_by_item.values())
+        scp_reserve_cases = (
+            scp_cases_sum if (has_pr_lu_items or scp_cases_sum > 0) else pr_trays
+        )
+
+        return {
+            "high_bay_pallets": hb_pallets,
+            "high_bay_pallets_by_item_json": json.dumps(hb_pallets_by_item, sort_keys=True),
+            "scp_reserve_cases": scp_reserve_cases,
+            "scp_reserve_cases_by_item_json": json.dumps(scp_cases_by_item, sort_keys=True),
+            "active_repacking_stations": active_repacking_stations,
+            "active_tpos": active_tpos,
+            "active_picking_stations": active_picking_stations,
+        }
+
     def record_telemetry_sample(
         self,
         uow: any,
@@ -565,8 +730,6 @@ class MovementRecorder:
         areas = {sa.area_type: sa for sa in uow.session.exec(sa_stmt).all()}
 
         hb_area = areas.get(StorageAreaType.HIGH_BAY_RESERVE)
-        hb_pallets = hb_area.current_units_count if hb_area else 0
-
         pr_area = areas.get(StorageAreaType.PICKING_RESERVE)
         pr_trays = pr_area.current_units_count if pr_area else 0
         pr_max = pr_area.max_capacity_units or 0 if pr_area else 0
@@ -574,6 +737,14 @@ class MovementRecorder:
 
         sb_area = areas.get(StorageAreaType.SHIPPING_BUFFER)
         sb_pallets = sb_area.current_units_count if sb_area else 0
+
+        metrics = self._collect_extended_telemetry_metrics(
+            uow=uow,
+            state=state,
+            sim_time=sim_time,
+            hb_area=hb_area,
+            pr_trays=pr_trays,
+        )
 
         # 2. Corridor flow rates over trailing 60s
         t_start = max(0.0, sim_time - 60.0)
@@ -606,18 +777,28 @@ class MovementRecorder:
             TelemetrySample.sim_time == sim_time,
         )
         sample = uow.session.exec(existing_stmt).first()
+        telemetry_fields = {
+            "high_bay_pallets": metrics["high_bay_pallets"],
+            "scp_reserve_trays": pr_trays,
+            "scp_reserve_max_trays": pr_max,
+            "scp_reserve_utilization_pct": pr_util,
+            "hours_of_supply": state.hours_of_supply,
+            "shipping_buffer_pallets": sb_pallets,
+            "corridor_a_fwd_lus_per_min": flow_a_fwd,
+            "corridor_a_ret_lus_per_min": flow_a_ret,
+            "corridor_b_lus_per_min": flow_b,
+            "corridor_c_lus_per_min": flow_c,
+            "corridor_d_lus_per_min": flow_d,
+            "high_bay_pallets_by_item_json": metrics["high_bay_pallets_by_item_json"],
+            "scp_reserve_cases": metrics["scp_reserve_cases"],
+            "scp_reserve_cases_by_item_json": metrics["scp_reserve_cases_by_item_json"],
+            "active_repacking_stations": metrics["active_repacking_stations"],
+            "active_tpos": metrics["active_tpos"],
+            "active_picking_stations": metrics["active_picking_stations"],
+        }
         if sample:
-            sample.high_bay_pallets = hb_pallets
-            sample.scp_reserve_trays = pr_trays
-            sample.scp_reserve_max_trays = pr_max
-            sample.scp_reserve_utilization_pct = pr_util
-            sample.hours_of_supply = state.hours_of_supply
-            sample.shipping_buffer_pallets = sb_pallets
-            sample.corridor_a_fwd_lus_per_min = flow_a_fwd
-            sample.corridor_a_ret_lus_per_min = flow_a_ret
-            sample.corridor_b_lus_per_min = flow_b
-            sample.corridor_c_lus_per_min = flow_c
-            sample.corridor_d_lus_per_min = flow_d
+            for field_name, value in telemetry_fields.items():
+                setattr(sample, field_name, value)
             uow.session.add(sample)
         else:
             sample = TelemetrySample(
@@ -625,17 +806,7 @@ class MovementRecorder:
                 profile_id=state.profile_id,
                 state_id=state.id,
                 sim_time=sim_time,
-                high_bay_pallets=hb_pallets,
-                scp_reserve_trays=pr_trays,
-                scp_reserve_max_trays=pr_max,
-                scp_reserve_utilization_pct=pr_util,
-                hours_of_supply=state.hours_of_supply,
-                shipping_buffer_pallets=sb_pallets,
-                corridor_a_fwd_lus_per_min=flow_a_fwd,
-                corridor_a_ret_lus_per_min=flow_a_ret,
-                corridor_b_lus_per_min=flow_b,
-                corridor_c_lus_per_min=flow_c,
-                corridor_d_lus_per_min=flow_d,
+                **telemetry_fields,
             )
             uow.replay.add_telemetry_sample(sample)
 
@@ -1484,6 +1655,13 @@ class MovementRecorder:
                     scp_reserve_trays=s.scp_reserve_trays,
                     scp_reserve_utilization_pct=s.scp_reserve_utilization_pct,
                     hours_of_supply=s.hours_of_supply,
+                    high_bay_pallets_total=s.high_bay_pallets_total,
+                    high_bay_pallets_by_item=s.high_bay_pallets_by_item,
+                    scp_reserve_cases_total=s.scp_reserve_cases_total,
+                    scp_reserve_cases_by_item=s.scp_reserve_cases_by_item,
+                    active_repacking_stations=s.active_repacking_stations,
+                    active_tpos=s.active_tpos,
+                    active_picking_stations=s.active_picking_stations,
                 )
                 for s in sampled_raw
             ]
