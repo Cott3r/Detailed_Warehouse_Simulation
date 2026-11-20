@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from starlette.testclient import TestClient
@@ -1155,6 +1156,192 @@ def test_e2e_exact_orders_full_physical_flow_and_replay_scrub(client: TestClient
     assert len(replay_b["corridors"]["CORRIDOR_B"]["in_transit_lus"]) > 0
     for lu in replay_b["corridors"]["CORRIDOR_B"]["in_transit_lus"]:
         assert 0.0 <= lu["progress"] <= 1.0
+
+
+def test_e2e_multi_rpo_order_timeline_instances(client: TestClient) -> None:
+    """Verifies a multi-SKU PIO forcing multiple RPOs emits non-collapsed REPACKING instances and separate SHIPPING/SHIPPED stages."""
+    load_resp = client.post("/api/profiles/load", json={"profile_name": "default_warehouse"})
+    assert load_resp.status_code == 200, load_resp.text
+
+    # Disable automatic waves so only the exact test PIO consumes initial Picking Reserve stock
+    disable_resp = client.put(
+        "/api/simulation/default_warehouse/orders/config",
+        json={"auto_generate_pios": False},
+    )
+    assert disable_resp.status_code == 200, disable_resp.text
+    assert disable_resp.json()["auto_generate_pios"] is False
+
+    # SKU-1001 starts with 20 reserve cases; SKU-1003 starts with 15 reserve cases.
+    # Requesting 24 + 18 fits CUB-EURO-PALLET-STD and forces 2 separate RepackingOrders.
+    gen_resp = client.post(
+        "/api/simulation/default_warehouse/orders/generate",
+        json={
+            "mode": "exact",
+            "exact_orders": [
+                {
+                    "lines": [
+                        {"item_number": "SKU-1001", "cases_needed": 24},
+                        {"item_number": "SKU-1003", "cases_needed": 18},
+                    ],
+                    "simultaneous_items_picked": 2,
+                    "planned_start_lead_time_s": 30.0,
+                    "staging_slack_time_s": 900.0,
+                }
+            ],
+        },
+    )
+    assert gen_resp.status_code == 200, gen_resp.text
+    gen_data = gen_resp.json()
+    assert gen_data["generated_count"] == 1
+    pio_number = gen_data["pio_numbers"][0]
+
+    mid_flight_repacking_order: dict | None = None
+    mid_flight_repacking_time: float | None = None
+    mid_flight_shipping_order: dict | None = None
+    shipped_order: dict | None = None
+    final_timeline_payload: dict | None = None
+
+    for _ in range(120):  # bounded up to 1800.0s in deterministic 15.0s increments
+        step_resp = client.post(
+            "/api/simulation/default_warehouse/control",
+            json={"action": "step", "step_seconds": 15.0},
+        )
+        assert step_resp.status_code == 200, step_resp.text
+        snap = step_resp.json()
+        t_now = snap["sim_time"]
+
+        tl_resp = client.get("/api/simulation/default_warehouse/orders/timeline")
+        assert tl_resp.status_code == 200, tl_resp.text
+        tl_data = tl_resp.json()
+
+        matching = [o for o in tl_data["orders"] if o["pio_number"] == pio_number]
+        assert len(matching) == 1
+        order = matching[0]
+
+        repacking_now = [s for s in order["stages"] if s["stage"] == "REPACKING"]
+        if (
+            order["lifecycle_stage"] == "REPACKING"
+            or any(s["status"] == "ACTIVE" for s in repacking_now)
+        ):
+            if mid_flight_repacking_order is None or len(repacking_now) >= len(
+                [
+                    s
+                    for s in mid_flight_repacking_order["stages"]
+                    if s["stage"] == "REPACKING"
+                ]
+            ):
+                mid_flight_repacking_order = order
+                mid_flight_repacking_time = t_now
+
+        if order["lifecycle_stage"] == "SHIPPING" and mid_flight_shipping_order is None:
+            mid_flight_shipping_order = order
+
+        if order["lifecycle_stage"] == "SHIPPED":
+            shipped_order = order
+            final_timeline_payload = tl_data
+            break
+
+        if t_now >= 1800.0:
+            break
+
+    assert mid_flight_repacking_order is not None, (
+        "Expected to observe active REPACKING stage in mid-flight /orders/timeline"
+    )
+    assert mid_flight_repacking_time is not None
+    mid_repacking_stages = [
+        s for s in mid_flight_repacking_order["stages"] if s["stage"] == "REPACKING"
+    ]
+    assert len(mid_repacking_stages) >= 2
+    assert len({s["instance_id"] for s in mid_repacking_stages}) == len(
+        mid_repacking_stages
+    )
+    assert any(s["status"] == "ACTIVE" for s in mid_repacking_stages)
+
+    if mid_flight_shipping_order is not None:
+        mid_shipping_stages = [
+            s for s in mid_flight_shipping_order["stages"] if s["stage"] == "SHIPPING"
+        ]
+        mid_shipped_stages = [
+            s for s in mid_flight_shipping_order["stages"] if s["stage"] == "SHIPPED"
+        ]
+        assert len(mid_shipping_stages) >= 1
+        assert mid_shipping_stages[0]["status"] == "ACTIVE"
+        assert len(mid_shipped_stages) == 0
+
+    assert shipped_order is not None, "Expected multi-SKU exact PIO to reach SHIPPED"
+    assert final_timeline_payload is not None
+    assert shipped_order["linked_rpo_count"] >= 2
+
+    repacking_stages = [
+        s for s in shipped_order["stages"] if s["stage"] == "REPACKING"
+    ]
+    assert len(repacking_stages) >= 2
+    assert len({s["instance_id"] for s in repacking_stages}) == len(repacking_stages)
+    assert len({s["entity_code"] for s in repacking_stages}) == len(repacking_stages)
+    for st in repacking_stages:
+        assert st["instance_id"]
+        assert st["entity_code"]
+        assert st["entity_id"] is not None
+        UUID(st["entity_id"])
+        assert st["status"] == "COMPLETED"
+        assert st["start_sim_time"] is not None
+        assert st["end_sim_time"] is not None
+        assert st["end_sim_time"] >= st["start_sim_time"]
+        assert st["duration_s"] is not None and st["duration_s"] >= 0.0
+
+    shipping_stages = [s for s in shipped_order["stages"] if s["stage"] == "SHIPPING"]
+    shipped_stages = [s for s in shipped_order["stages"] if s["stage"] == "SHIPPED"]
+    assert len(shipping_stages) >= 1
+    assert len(shipped_stages) == 1
+    for sh_st in shipping_stages:
+        assert sh_st["status"] == "COMPLETED"
+        assert sh_st["instance_id"]
+        assert sh_st["entity_code"]
+        assert sh_st["entity_id"] is not None
+        UUID(sh_st["entity_id"])
+        assert sh_st["start_sim_time"] is not None
+        assert sh_st["end_sim_time"] is not None
+        assert sh_st["end_sim_time"] >= sh_st["start_sim_time"]
+    assert shipped_stages[0]["status"] == "COMPLETED"
+    assert shipped_stages[0]["duration_s"] == 0.0
+    assert (
+        shipped_stages[0]["start_sim_time"]
+        == shipped_stages[0]["end_sim_time"]
+        == shipped_order["shipped_sim_time"]
+    )
+
+    # Verify explicit state_id query parity + REPLAY /state query at mid-flight REPACKING timestamp
+    state_tl_resp = client.get(
+        f"/api/simulation/default_warehouse/orders/timeline?state_id={final_timeline_payload['state_id']}"
+    )
+    assert state_tl_resp.status_code == 200, state_tl_resp.text
+    state_tl_order = next(
+        o for o in state_tl_resp.json()["orders"] if o["pio_number"] == pio_number
+    )
+    assert state_tl_order == shipped_order
+
+    replay_resp = client.get(
+        f"/api/simulation/default_warehouse/state?sim_time={mid_flight_repacking_time}"
+    )
+    assert replay_resp.status_code == 200, replay_resp.text
+    replay_state = replay_resp.json()
+    assert replay_state["mode"] == "REPLAY"
+    assert replay_state["sim_time"] == pytest.approx(mid_flight_repacking_time)
+
+    # Verify deep PIO entity inspection lineage
+    pio_detail_resp = client.get(
+        f"/api/simulation/default_warehouse/entities/{pio_number}"
+    )
+    assert pio_detail_resp.status_code == 200, pio_detail_resp.text
+    pio_detail = pio_detail_resp.json()
+    assert pio_detail["entity_type"] == "PIO"
+    assert pio_detail["general_info"]["status"] == "COMPLETED"
+    assert len(pio_detail["order_lineage"]["linked_rpos"]) >= 2
+    assert len(pio_detail["order_lineage"]["shipping_tpos"]) >= 1
+    assert {
+        r["rpo_number"] for r in pio_detail["order_lineage"]["linked_rpos"]
+    } == {s["entity_code"] for s in repacking_stages}
+
 
 
 
