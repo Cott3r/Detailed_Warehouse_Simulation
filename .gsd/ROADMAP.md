@@ -29,7 +29,7 @@
 **Objective**: Extend `SimulationManager`, `ProfileRunner`, `RunnerRegistry`, and FastAPI routes/schemas (`GET /api/profiles`, `POST /api/profiles/load`, `POST /api/simulation/{profile_id}/control`, `GET /api/simulation/{profile_id}/timeline`, and state/checkpoint endpoints) to support creating a brand-new `t = 0` savestate from any profile, switching between any profile or state, saving a checkpoint at current or historical `sim_time`, branching/loading from any checkpoint, and returning full per-item and aggregate statistics series.
 
 ### Phase 3: Frontend Unified Profile/State/Checkpoint Selector & Save/Branch Controls
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 **Objective**: Update TypeScript contracts (`warehouse.ts`), API client (`api.ts`), Zustand store (`useSimStore.ts`), `ControlHeader.tsx`, and `ReplayTimeline.tsx` so users can save checkpoints in time, view the full branching hierarchy of profiles, states, and checkpoints in the profile selector, switch between any warehouse/state/checkpoint, branch from a checkpoint in time, or launch a brand-new `t = 0` savestate from any profile.
 
 ### Phase 4: Frontend Time-Series Statistics Visualization & End-to-End Verification
