@@ -223,6 +223,25 @@ def test_reference_profiles_default_warehouse():
     assert sum(item.initial_picking_reserve_cases for item in cfg.items) <= cfg.storage.picking_reserve_max_trays
 
 
+def test_reference_profiles_default_warehouse_zero_reserve():
+    base_cfg = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    zero_cfg = load_warehouse_config("warehouse_sim/config/default_warehouse_zero_reserve.yaml")
+    assert zero_cfg.profile_name == "default_warehouse_zero_reserve"
+    assert zero_cfg.clock == base_cfg.clock
+    assert zero_cfg.storage == base_cfg.storage
+    assert zero_cfg.stations == base_cfg.stations
+    assert zero_cfg.transport == base_cfg.transport
+    assert zero_cfg.loading_aids == base_cfg.loading_aids
+    assert zero_cfg.cubatures == base_cfg.cubatures
+    assert zero_cfg.pio_generator == base_cfg.pio_generator
+    assert len(zero_cfg.items) == len(base_cfg.items) == 8
+    assert all(item.initial_picking_reserve_cases == 0 for item in zero_cfg.items)
+    assert [
+        item.model_copy(update={"initial_picking_reserve_cases": base_item.initial_picking_reserve_cases})
+        for item, base_item in zip(zero_cfg.items, base_cfg.items)
+    ] == base_cfg.items
+
+
 def test_reference_profiles_high_throughput_warehouse():
     cfg = load_warehouse_config("warehouse_sim/config/high_throughput_warehouse.yaml")
     assert cfg.profile_name == "high_throughput_warehouse"
