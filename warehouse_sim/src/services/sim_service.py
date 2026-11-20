@@ -57,6 +57,7 @@ from warehouse_sim.src.simulation.clock import EventType
 from warehouse_sim.src.simulation.engine import SCPEngine
 from warehouse_sim.src.simulation.recorder import (
     CorridorId,
+    ExtendedSimulationStatistics,
     MovementLog,
     MovementRecorder,
     QueuedLU,
@@ -122,6 +123,9 @@ class StateSummaryDTO(BaseModel):
     state_digest: str
     created_at: datetime
     updated_at: datetime
+    parent_state_id: Optional[UUID] = None
+    parent_checkpoint_id: Optional[UUID] = None
+    genesis_checkpoint_id: Optional[UUID] = None
 
 
 class CheckpointSummaryDTO(BaseModel):
@@ -134,6 +138,7 @@ class CheckpointSummaryDTO(BaseModel):
     event_seq_at_snapshot: int
     state_digest: str
     created_at: datetime
+    parent_checkpoint_id: Optional[UUID] = None
 
 
 class PickingReserveTelemetry(BaseModel):
@@ -180,6 +185,21 @@ class WarehouseMetricsSnapshot(BaseModel):
     pio_counts: OrderCountsTelemetry
     tpo_counts: OrderCountsTelemetry
     sla_on_time_pct: float
+    high_bay_pallets_by_item: dict[str, int] = Field(default_factory=dict)
+    scp_reserve_cases_total: int = 0
+    scp_reserve_cases_by_item: dict[str, int] = Field(default_factory=dict)
+    active_repacking_stations: int = 0
+    active_tpos: int = 0
+    active_picking_stations: int = 0
+
+
+class SimulationStatisticsDTO(BaseModel):
+    profile_name: str
+    state_id: UUID
+    sim_time: float
+    mode: Literal["LIVE", "REPLAY"]
+    current: ExtendedSimulationStatistics
+    timeline: TimelineResponse
 
 
 class TargetCubatureSummaryDTO(BaseModel):
@@ -281,6 +301,9 @@ def _state_to_summary_dto(state: SimulationState, profile_name: str) -> StateSum
         state_digest=state.state_digest,
         created_at=state.created_at,
         updated_at=state.updated_at,
+        parent_state_id=state.parent_state_id,
+        parent_checkpoint_id=state.parent_checkpoint_id,
+        genesis_checkpoint_id=state.genesis_checkpoint_id,
     )
 
 
@@ -296,6 +319,7 @@ def _checkpoint_to_summary_dto(checkpoint: SimulationCheckpoint) -> CheckpointSu
         event_seq_at_snapshot=checkpoint.event_seq_at_snapshot,
         state_digest=checkpoint.state_digest,
         created_at=checkpoint.created_at,
+        parent_checkpoint_id=checkpoint.parent_checkpoint_id,
     )
 
 
@@ -444,12 +468,29 @@ class SimulationManager:
             on_time_count = uow.session.exec(sla_stmt).one() or 0
             sla_on_time_pct = round(100.0 * on_time_count / completed_pios, 2)
 
-        # 6. State digest
+        # 6. Extended telemetry statistics
+        ext_metrics = self.recorder._collect_extended_telemetry_metrics(
+            uow=uow,
+            state=state,
+            sim_time=state.sim_time,
+            hb_area=hb,
+            pr_trays=current_trays,
+        )
+        raw_hb_by_item = json.loads(ext_metrics.get("high_bay_pallets_by_item_json") or "{}")
+        high_bay_pallets_by_item = {str(k): int(v) for k, v in raw_hb_by_item.items()}
+        scp_reserve_cases_total = int(ext_metrics.get("scp_reserve_cases", 0))
+        raw_scp_by_item = json.loads(ext_metrics.get("scp_reserve_cases_by_item_json") or "{}")
+        scp_reserve_cases_by_item = {str(k): int(v) for k, v in raw_scp_by_item.items()}
+        active_repacking_stations = int(ext_metrics.get("active_repacking_stations", 0))
+        active_tpos = int(ext_metrics.get("active_tpos", 0))
+        active_picking_stations = int(ext_metrics.get("active_picking_stations", 0))
+
+        # 7. State digest
         digest = uow.states.compute_state_digest(state.id)
         state.state_digest = digest
         uow.states.save(state)
 
-        # 7. Metadata resolution
+        # 8. Metadata resolution
         profile = uow.profiles.get_by_id(state.profile_id)
         profile_name = profile.profile_name if profile else "unknown"
 
@@ -475,6 +516,12 @@ class SimulationManager:
             pio_counts=pio_counts,
             tpo_counts=tpo_counts,
             sla_on_time_pct=sla_on_time_pct,
+            high_bay_pallets_by_item=high_bay_pallets_by_item,
+            scp_reserve_cases_total=scp_reserve_cases_total,
+            scp_reserve_cases_by_item=scp_reserve_cases_by_item,
+            active_repacking_stations=active_repacking_stations,
+            active_tpos=active_tpos,
+            active_picking_stations=active_picking_stations,
         )
 
     # -------------------------------------------------------------------------
@@ -539,6 +586,8 @@ class SimulationManager:
 
             self._active_state_id = active_sid
             self._active_profile_name = profile_name
+            self._cached_snapshot = None
+            self._cached_metrics = None
 
             self._engine = SCPEngine(active_sid, config, self.db)
             self._sync_config_from_engine()
@@ -587,7 +636,7 @@ class SimulationManager:
         with self._lock:
             with self.db.unit_of_work() as uow:
                 state = uow.states.get_by_id(state_id)
-                if state is None:
+                if state is None or state.is_checkpoint_snapshot:
                     raise StateNotFoundError(f"State {state_id} not found.")
 
                 profile = uow.profiles.get_by_id(state.profile_id)
@@ -601,6 +650,8 @@ class SimulationManager:
 
             self._active_state_id = state_id
             self._active_profile_name = profile_name
+            self._cached_snapshot = None
+            self._cached_metrics = None
 
             self._engine = SCPEngine(state_id, config, self.db)
             self._sync_config_from_engine()
