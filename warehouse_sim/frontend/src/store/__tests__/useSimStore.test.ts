@@ -2,10 +2,14 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { useSimStore } from '../useSimStore';
 import { api } from '../../services/api';
 import type {
+  BranchStateResponse,
+  CheckpointSummaryDTO,
   EntityInspectorDetail,
   GenerateOrdersResponse,
   OrderTimelineResponse,
   PIOConfigResponse,
+  ProfileWithStatesDTO,
+  TimelineResponse,
   WarehouseSnapshotPayload,
   ZoneDetailResponse,
 } from '../../types/warehouse';
@@ -1091,5 +1095,810 @@ describe('Zustand Simulation Store (src/store/useSimStore.ts)', () => {
     useSimStore.getState().setOrderModalOpen(true);
     expect(useSimStore.getState().isOrderModalOpen).toBe(true);
     expect(useSimStore.getState().orderModalTab).toBe('manual');
+  });
+
+  it('createNewSavestate creates a t=0 genesis state, resets stale caches, reconnects WS, and refreshes profiles', async () => {
+    const genesisSnapshot: WarehouseSnapshotPayload = {
+      ...mockSnapshot,
+      state_id: 'state-genesis-new',
+      state_name: 'Fresh Run',
+      run_status: 'INITIALIZED',
+      sim_time: 0.0,
+      sim_time_formatted: '00:00:00',
+    };
+    const updatedProfiles: ProfileWithStatesDTO[] = [
+      {
+        profile_name: 'default_warehouse',
+        active_state_id: 'state-genesis-new',
+        saved_states: [
+          {
+            state_id: 'state-genesis-new',
+            state_name: 'Fresh Run',
+            sim_time: 0.0,
+            status: 'INITIALIZED',
+            created_at: '2026-11-20T12:00:00Z',
+            updated_at: '2026-11-20T12:00:00Z',
+            master_seed: 0,
+            checkpoints: [],
+          },
+        ],
+      },
+    ];
+    const staleTimeline: TimelineResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'old-state',
+      min_sim_time: 0,
+      max_sim_time: 100,
+      current_sim_time: 100,
+      max_trays: 200,
+      target_hours_of_supply: 2.0,
+      series: [],
+      markers: [],
+    };
+
+    useSimStore.setState({
+      activeProfileId: 'default_warehouse',
+      activeStateId: 'old-state',
+      mode: 'REPLAY',
+      replaySimTime: 42.0,
+      isReplayPlaying: true,
+      timelineData: staleTimeline,
+      dataRevision: 2,
+      selectedEntityId: 'RS-01',
+      selectedEntityType: 'STATION',
+    });
+
+    const loadSpy = vi.spyOn(api, 'loadProfile').mockResolvedValueOnce(genesisSnapshot);
+    const getProfilesSpy = vi.spyOn(api, 'getProfiles').mockResolvedValueOnce(updatedProfiles);
+    const getTimelineSpy = vi.spyOn(api, 'getTimeline').mockResolvedValueOnce({
+      ...staleTimeline,
+      state_id: 'state-genesis-new',
+      max_sim_time: 0,
+      current_sim_time: 0,
+    });
+    const getOrdersSpy = vi.spyOn(api, 'getOrdersConfig').mockRejectedValueOnce(new Error('ignore'));
+    const listCkptsSpy = vi.spyOn(api, 'listCheckpoints').mockResolvedValueOnce([]);
+
+    const result = await useSimStore.getState().createNewSavestate('default_warehouse', {
+      newStateName: 'Fresh Run',
+      masterSeed: 0,
+    });
+
+    expect(result).toEqual(genesisSnapshot);
+    expect(loadSpy).toHaveBeenCalledWith({
+      profile_name: 'default_warehouse',
+      create_new: true,
+      new_state_name: 'Fresh Run',
+      master_seed: 0,
+    });
+    expect(getProfilesSpy).toHaveBeenCalledTimes(1);
+    expect(getTimelineSpy).toHaveBeenCalled();
+    expect(getOrdersSpy).toHaveBeenCalled();
+    expect(listCkptsSpy).toHaveBeenCalledWith('default_warehouse', 'state-genesis-new');
+
+    const state = useSimStore.getState();
+    expect(state.activeStateId).toBe('state-genesis-new');
+    expect(state.snapshot).toEqual(genesisSnapshot);
+    expect(state.mode).toBe('LIVE');
+    expect(state.replaySimTime).toBeNull();
+    expect(state.isReplayPlaying).toBe(false);
+    expect(state.selectedEntityId).toBeNull();
+    expect(state.dataRevision).toBe(3);
+    expect(state.profiles).toEqual(updatedProfiles);
+    expect(MockWebSocketForStore.instances).toHaveLength(1);
+    expect(MockWebSocketForStore.instances[0].url).toContain('state_id=state-genesis-new');
+
+    // Error propagation sets lastError and rethrows
+    loadSpy.mockRejectedValueOnce(new Error('Profile config invalid'));
+    await expect(
+      useSimStore.getState().createNewSavestate('default_warehouse'),
+    ).rejects.toThrow('Profile config invalid');
+    expect(useSimStore.getState().lastError).toBe('Profile config invalid');
+  });
+
+  it('loadProfile supports checkpoint branching options and updates profiles', async () => {
+    const branchedSnapshot: WarehouseSnapshotPayload = {
+      ...mockSnapshot,
+      state_id: 'state-branch-ckpt',
+      state_name: 'Branch From Checkpoint',
+      sim_time: 55.0,
+    };
+    const updatedProfiles: ProfileWithStatesDTO[] = [
+      {
+        profile_name: 'default_warehouse',
+        active_state_id: 'state-branch-ckpt',
+        saved_states: [],
+      },
+    ];
+
+    const loadSpy = vi.spyOn(api, 'loadProfile').mockResolvedValueOnce(branchedSnapshot);
+    const profilesSpy = vi.spyOn(api, 'getProfiles').mockResolvedValueOnce(updatedProfiles);
+    vi.spyOn(api, 'getTimeline').mockResolvedValueOnce({
+      profile_id: 'default_warehouse',
+      state_id: 'state-branch-ckpt',
+      min_sim_time: 0,
+      max_sim_time: 55,
+      current_sim_time: 55,
+      max_trays: 200,
+      target_hours_of_supply: 2.0,
+      series: [],
+      markers: [],
+    });
+    vi.spyOn(api, 'listCheckpoints').mockResolvedValueOnce([]);
+
+    await useSimStore.getState().loadProfile('default_warehouse', {
+      checkpointId: 'ckpt-42',
+      newStateName: 'Branch From Checkpoint',
+    });
+
+    expect(loadSpy).toHaveBeenCalledWith({
+      profile_name: 'default_warehouse',
+      checkpoint_id: 'ckpt-42',
+      new_state_name: 'Branch From Checkpoint',
+    });
+    expect(profilesSpy).toHaveBeenCalledTimes(1);
+    expect(useSimStore.getState().activeStateId).toBe('state-branch-ckpt');
+    expect(useSimStore.getState().profiles).toEqual(updatedProfiles);
+    expect(MockWebSocketForStore.instances[0].url).toContain('state_id=state-branch-ckpt');
+  });
+
+  it('createCheckpoint updates snapshot in LIVE mode, preserves REPLAY snapshot and mode in REPLAY mode, and handles errors', async () => {
+    await expect(
+      useSimStore.getState().createCheckpoint({ checkpointName: 'no-profile' }),
+    ).rejects.toThrow('Cannot create checkpoint: no active profile.');
+
+    vi.spyOn(api, 'loadProfile').mockResolvedValue(mockSnapshot);
+    await useSimStore.getState().loadProfile('default_warehouse');
+
+    const liveCheckpoint: CheckpointSummaryDTO = {
+      checkpoint_id: 'ckpt-live-1',
+      active_state_id: 'state-uuid-1',
+      snapshot_state_id: 'snap-state-1',
+      checkpoint_name: 'Live Save',
+      checkpoint_type: 'MANUAL',
+      sim_time: 100.0,
+      event_seq_at_snapshot: 120,
+      state_digest: 'digest-live',
+      created_at: '2026-11-20T12:01:00Z',
+    };
+    const autoPausedLiveSnapshot: WarehouseSnapshotPayload = {
+      ...mockSnapshot,
+      run_status: 'PAUSED',
+      sim_time: 100.0,
+    };
+    const updatedProfiles: ProfileWithStatesDTO[] = [
+      {
+        profile_name: 'default_warehouse',
+        active_state_id: 'state-uuid-1',
+        saved_states: [],
+      },
+    ];
+
+    let resolveCreate!: (val: {
+      checkpoint: CheckpointSummaryDTO;
+      snapshot: WarehouseSnapshotPayload;
+    }) => void;
+    const deferredCreate = new Promise<{
+      checkpoint: CheckpointSummaryDTO;
+      snapshot: WarehouseSnapshotPayload;
+    }>((resolve) => {
+      resolveCreate = resolve;
+    });
+
+    const createCkptSpy = vi
+      .spyOn(api, 'createCheckpoint')
+      .mockReturnValueOnce(deferredCreate);
+    const timelineSpy = vi.spyOn(api, 'getTimeline').mockResolvedValue({
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      min_sim_time: 0,
+      max_sim_time: 100,
+      current_sim_time: 100,
+      max_trays: 200,
+      target_hours_of_supply: 2.0,
+      series: [],
+      markers: [],
+    });
+    const listCkptsSpy = vi
+      .spyOn(api, 'listCheckpoints')
+      .mockResolvedValue([liveCheckpoint]);
+    const getProfilesSpy = vi
+      .spyOn(api, 'getProfiles')
+      .mockResolvedValue(updatedProfiles);
+
+    // 1. LIVE mode updates snapshot & toggles isSavingState
+    const pendingLive = useSimStore
+      .getState()
+      .createCheckpoint({ checkpointName: 'Live Save' });
+    expect(useSimStore.getState().isSavingState).toBe(true);
+
+    resolveCreate({
+      checkpoint: liveCheckpoint,
+      snapshot: autoPausedLiveSnapshot,
+    });
+    const returnedLiveCkpt = await pendingLive;
+
+    expect(returnedLiveCkpt).toEqual(liveCheckpoint);
+    expect(createCkptSpy).toHaveBeenCalledWith('default_warehouse', {
+      checkpoint_name: 'Live Save',
+    });
+    expect(useSimStore.getState().isSavingState).toBe(false);
+    expect(useSimStore.getState().snapshot).toEqual(autoPausedLiveSnapshot);
+    expect(useSimStore.getState().profiles).toEqual(updatedProfiles);
+    expect(timelineSpy).toHaveBeenCalled();
+    expect(listCkptsSpy).toHaveBeenCalled();
+    expect(getProfilesSpy).toHaveBeenCalled();
+
+    // 2. REPLAY mode preserves REPLAY snapshot, mode, and replaySimTime!
+    const replaySnapshot: WarehouseSnapshotPayload = {
+      ...mockSnapshot,
+      mode: 'REPLAY',
+      sim_time: 45.0,
+      sim_time_formatted: '00:00:45',
+    };
+    const backendLiveResponseSnapshot: WarehouseSnapshotPayload = {
+      ...mockSnapshot,
+      mode: 'LIVE',
+      run_status: 'PAUSED',
+      sim_time: 180.0,
+      sim_time_formatted: '00:03:00',
+    };
+    const replayCheckpoint: CheckpointSummaryDTO = {
+      ...liveCheckpoint,
+      checkpoint_id: 'ckpt-replay-45',
+      checkpoint_name: 'Replay @ 45s',
+      sim_time: 45.0,
+    };
+
+    useSimStore.setState({
+      mode: 'REPLAY',
+      replaySimTime: 45.0,
+      snapshot: replaySnapshot,
+    });
+
+    createCkptSpy.mockResolvedValueOnce({
+      checkpoint: replayCheckpoint,
+      snapshot: backendLiveResponseSnapshot,
+    });
+
+    const returnedReplayCkpt = await useSimStore
+      .getState()
+      .createCheckpoint({ checkpointName: 'Replay @ 45s' });
+
+    expect(returnedReplayCkpt).toEqual(replayCheckpoint);
+    expect(createCkptSpy).toHaveBeenLastCalledWith('default_warehouse', {
+      checkpoint_name: 'Replay @ 45s',
+      target_sim_time: 45.0,
+    });
+    const replayState = useSimStore.getState();
+    expect(replayState.mode).toBe('REPLAY');
+    expect(replayState.replaySimTime).toBe(45.0);
+    expect(replayState.snapshot).toEqual(replaySnapshot);
+    expect(replayState.isSavingState).toBe(false);
+
+    // 3. API failure resets isSavingState, sets lastError, and rethrows
+    createCkptSpy.mockRejectedValueOnce(new Error('Checkpoint target invalid'));
+    await expect(
+      useSimStore.getState().createCheckpoint({ checkpointName: 'Bad' }),
+    ).rejects.toThrow('Checkpoint target invalid');
+    expect(useSimStore.getState().isSavingState).toBe(false);
+    expect(useSimStore.getState().lastError).toBe('Checkpoint target invalid');
+  });
+
+  it('branchFromCheckpoint handles activate=true, activate=false, and failure states cleanly', async () => {
+    await expect(
+      useSimStore.getState().branchFromCheckpoint('ckpt-1'),
+    ).rejects.toThrow('Cannot branch checkpoint: no active profile.');
+
+    vi.spyOn(api, 'loadProfile').mockResolvedValueOnce(mockSnapshot);
+    await useSimStore.getState().loadProfile('default_warehouse');
+
+    const initialWs = MockWebSocketForStore.instances[0];
+    useSimStore.setState({
+      mode: 'REPLAY',
+      replaySimTime: 45.0,
+      isReplayPlaying: true,
+      zoneDetail: {
+        profile_id: 'default_warehouse',
+        state_id: 'state-uuid-1',
+        sim_time: 45,
+        sim_time_formatted: '00:00:45',
+        zone_id: 'ZONE_1_HIGH_BAY',
+        zone_name: 'High Bay',
+        metrics: {},
+        sku_breakdown: [],
+        stationary_lus: [],
+        total_lus_count: 0,
+        stations: [],
+        inbound_queues: [],
+        outbound_queues: [],
+        extra: {},
+      },
+      orderTimeline: {
+        profile_id: 'default_warehouse',
+        state_id: 'state-uuid-1',
+        current_sim_time: 45,
+        total_orders: 0,
+        filtered_orders_count: 0,
+        counts_by_stage: {},
+        orders: [],
+      },
+      ordersConfig: {
+        profile_id: 'default_warehouse',
+        state_id: 'state-uuid-1',
+        sim_time: 45,
+        auto_generate_pios: true,
+        auto_mode: 'statistical',
+        auto_wave_batch_size: null,
+        order_arrival_interval_s: 120,
+        strategy_name: 'statistical_multi_sku',
+        avg_items_needed_per_order: 2,
+        sku_count_distribution: 'POISSON',
+        avg_cases_per_item: 2,
+        cases_per_item_distribution: 'POISSON',
+        simultaneous_items_picked: 1,
+        planned_start_lead_time_s: 600,
+        staging_slack_time_s: 1800,
+        target_outbound_cubature: 'CUB-EURO-PALLET-STD',
+        random_seed: 1,
+        custom_options: {},
+        exact_orders: [],
+        exact_wave_queue: [],
+        queue_exhausted_behavior: 'stop',
+        exact_wave_cursor: 0,
+        remaining_exact_waves: 0,
+        next_wave_sim_time: null,
+        target_cubature: {
+          name: 'CUB-EURO-PALLET-STD',
+          loading_aid_code: 'EURO',
+          max_load_volume_m3: 1.44,
+          max_weight_kg: 1000,
+        },
+        available_items: [],
+      },
+    });
+
+    const branchedSnapshot: WarehouseSnapshotPayload = {
+      ...mockSnapshot,
+      state_id: 'state-branch-1',
+      state_name: 'Experiment A',
+      mode: 'LIVE',
+      run_status: 'PAUSED',
+      sim_time: 45.0,
+    };
+    const branchResponse: BranchStateResponse = {
+      state: {
+        state_id: 'state-branch-1',
+        profile_name: 'default_warehouse',
+        state_name: 'Experiment A',
+        sim_time: 45.0,
+        speed_multiplier: 1.0,
+        status: 'PAUSED',
+        hours_of_supply: 2.0,
+        master_seed: 42,
+        state_digest: 'digest-branch-1',
+        created_at: '2026-11-20T12:05:00Z',
+        updated_at: '2026-11-20T12:05:00Z',
+        parent_state_id: 'state-uuid-1',
+        parent_checkpoint_id: 'ckpt-45',
+      },
+      source_checkpoint_id: 'ckpt-45',
+      snapshot: branchedSnapshot,
+    };
+    const profilesWithBranch: ProfileWithStatesDTO[] = [
+      {
+        profile_name: 'default_warehouse',
+        active_state_id: 'state-branch-1',
+        saved_states: [],
+      },
+    ];
+
+    const branchSpy = vi
+      .spyOn(api, 'branchFromCheckpoint')
+      .mockResolvedValueOnce(branchResponse);
+    const profilesSpy = vi
+      .spyOn(api, 'getProfiles')
+      .mockResolvedValueOnce(profilesWithBranch);
+    vi.spyOn(api, 'getTimeline').mockResolvedValue({
+      profile_id: 'default_warehouse',
+      state_id: 'state-branch-1',
+      min_sim_time: 0,
+      max_sim_time: 45,
+      current_sim_time: 45,
+      max_trays: 200,
+      target_hours_of_supply: 2.0,
+      series: [],
+      markers: [],
+    });
+    vi.spyOn(api, 'listCheckpoints').mockResolvedValue([]);
+
+    const revisionBefore = useSimStore.getState().dataRevision;
+    const res = await useSimStore
+      .getState()
+      .branchFromCheckpoint('ckpt-45', { newStateName: 'Experiment A' });
+
+    expect(res).toEqual(branchResponse);
+    expect(branchSpy).toHaveBeenCalledWith('default_warehouse', 'ckpt-45', {
+      new_state_name: 'Experiment A',
+      activate: true,
+    });
+    expect(profilesSpy).toHaveBeenCalledTimes(1);
+
+    const stateAfterActivate = useSimStore.getState();
+    expect(stateAfterActivate.activeStateId).toBe('state-branch-1');
+    expect(stateAfterActivate.snapshot).toEqual(branchedSnapshot);
+    expect(stateAfterActivate.mode).toBe('LIVE');
+    expect(stateAfterActivate.replaySimTime).toBeNull();
+    expect(stateAfterActivate.isReplayPlaying).toBe(false);
+    expect(stateAfterActivate.zoneDetail).toBeNull();
+    expect(stateAfterActivate.orderTimeline).toBeNull();
+    expect(stateAfterActivate.ordersConfig).toBeNull();
+    expect(stateAfterActivate.dataRevision).toBe(revisionBefore + 1);
+    expect(stateAfterActivate.isBranchingState).toBe(false);
+    expect(stateAfterActivate.profiles).toEqual(profilesWithBranch);
+    expect(MockWebSocketForStore.instances).toHaveLength(2);
+    expect(MockWebSocketForStore.instances[1].url).toContain('state_id=state-branch-1');
+    expect(initialWs.readyState).toBe(MockWebSocketForStore.CLOSED);
+
+    // 2. activate=false creates branch in profiles without changing activeStateId, snapshot, or WS
+    const inactiveBranchResponse: BranchStateResponse = {
+      ...branchResponse,
+      state: {
+        ...branchResponse.state,
+        state_id: 'state-branch-bg',
+        state_name: 'Background Branch',
+      },
+      snapshot: {
+        ...branchedSnapshot,
+        state_id: 'state-branch-bg',
+        state_name: 'Background Branch',
+      },
+    };
+    const updatedProfilesBg: ProfileWithStatesDTO[] = [
+      {
+        profile_name: 'default_warehouse',
+        active_state_id: 'state-branch-1',
+        saved_states: [
+          {
+            state_id: 'state-branch-bg',
+            state_name: 'Background Branch',
+            sim_time: 45.0,
+            status: 'PAUSED',
+            created_at: '2026-11-20T12:06:00Z',
+            updated_at: '2026-11-20T12:06:00Z',
+            parent_state_id: 'state-branch-1',
+            parent_checkpoint_id: 'ckpt-45',
+            checkpoints: [],
+          },
+        ],
+      },
+    ];
+    branchSpy.mockResolvedValueOnce(inactiveBranchResponse);
+    profilesSpy.mockResolvedValueOnce(updatedProfilesBg);
+
+    await useSimStore.getState().branchFromCheckpoint('ckpt-45', {
+      newStateName: 'Background Branch',
+      activate: false,
+    });
+
+    expect(branchSpy).toHaveBeenLastCalledWith('default_warehouse', 'ckpt-45', {
+      new_state_name: 'Background Branch',
+      activate: false,
+    });
+    expect(useSimStore.getState().activeStateId).toBe('state-branch-1');
+    expect(useSimStore.getState().snapshot).toEqual(branchedSnapshot);
+    expect(useSimStore.getState().profiles).toEqual(updatedProfilesBg);
+    expect(MockWebSocketForStore.instances).toHaveLength(2);
+
+    // 3. Error resets isBranchingState and sets lastError
+    branchSpy.mockRejectedValueOnce(new Error('Checkpoint not found'));
+    await expect(
+      useSimStore.getState().branchFromCheckpoint('missing-ckpt'),
+    ).rejects.toThrow('Checkpoint not found');
+    expect(useSimStore.getState().isBranchingState).toBe(false);
+    expect(useSimStore.getState().lastError).toBe('Checkpoint not found');
+  });
+
+  it('branchAtTime calls api.branchAtTime, activates branched state, reconnects WS, and clears REPLAY state', async () => {
+    await expect(useSimStore.getState().branchAtTime(30.0)).rejects.toThrow(
+      'Cannot branch at time: no active profile.',
+    );
+
+    vi.spyOn(api, 'loadProfile').mockResolvedValueOnce(mockSnapshot);
+    await useSimStore.getState().loadProfile('default_warehouse');
+
+    useSimStore.setState({
+      mode: 'REPLAY',
+      replaySimTime: 30.0,
+      isReplayPlaying: true,
+    });
+
+    const branchedSnapshot: WarehouseSnapshotPayload = {
+      ...mockSnapshot,
+      state_id: 'state-branch-t30',
+      state_name: 'Branch @ 30s',
+      mode: 'LIVE',
+      sim_time: 30.0,
+    };
+    const branchRes: BranchStateResponse = {
+      state: {
+        state_id: 'state-branch-t30',
+        profile_name: 'default_warehouse',
+        state_name: 'Branch @ 30s',
+        sim_time: 30.0,
+        speed_multiplier: 1.0,
+        status: 'PAUSED',
+        hours_of_supply: 2.0,
+        master_seed: 42,
+        state_digest: 'digest-t30',
+        created_at: '2026-11-20T12:10:00Z',
+        updated_at: '2026-11-20T12:10:00Z',
+        parent_state_id: 'state-uuid-1',
+        parent_checkpoint_id: 'ckpt-t30',
+      },
+      source_checkpoint_id: 'ckpt-t30',
+      snapshot: branchedSnapshot,
+    };
+
+    const branchAtTimeSpy = vi
+      .spyOn(api, 'branchAtTime')
+      .mockResolvedValueOnce(branchRes);
+    vi.spyOn(api, 'getProfiles').mockResolvedValueOnce([]);
+    vi.spyOn(api, 'getTimeline').mockResolvedValue({
+      profile_id: 'default_warehouse',
+      state_id: 'state-branch-t30',
+      min_sim_time: 0,
+      max_sim_time: 30,
+      current_sim_time: 30,
+      max_trays: 200,
+      target_hours_of_supply: 2.0,
+      series: [],
+      markers: [],
+    });
+    vi.spyOn(api, 'listCheckpoints').mockResolvedValue([]);
+
+    const revisionBefore = useSimStore.getState().dataRevision;
+    const res = await useSimStore.getState().branchAtTime(30.0, {
+      newStateName: 'Branch @ 30s',
+      checkpointName: 'Fork Point 30s',
+    });
+
+    expect(res).toEqual(branchRes);
+    expect(branchAtTimeSpy).toHaveBeenCalledWith('default_warehouse', {
+      target_sim_time: 30.0,
+      new_state_name: 'Branch @ 30s',
+      checkpoint_name: 'Fork Point 30s',
+      activate: true,
+    });
+
+    const state = useSimStore.getState();
+    expect(state.activeStateId).toBe('state-branch-t30');
+    expect(state.snapshot).toEqual(branchedSnapshot);
+    expect(state.mode).toBe('LIVE');
+    expect(state.replaySimTime).toBeNull();
+    expect(state.isReplayPlaying).toBe(false);
+    expect(state.dataRevision).toBe(revisionBefore + 1);
+    expect(state.isBranchingState).toBe(false);
+    expect(MockWebSocketForStore.instances).toHaveLength(2);
+    expect(MockWebSocketForStore.instances[1].url).toContain('state_id=state-branch-t30');
+  });
+
+  it('fetchCheckpoints populates checkpoints for active state and ignores stale mid-flight responses', async () => {
+    const listSpy = vi.spyOn(api, 'listCheckpoints');
+    expect(await useSimStore.getState().fetchCheckpoints()).toEqual([]);
+    expect(listSpy).not.toHaveBeenCalled();
+
+    const ckptsState1: CheckpointSummaryDTO[] = [
+      {
+        checkpoint_id: 'ckpt-s1',
+        active_state_id: 'state-uuid-1',
+        snapshot_state_id: 'snap-s1',
+        checkpoint_name: 'S1 Checkpoint',
+        checkpoint_type: 'MANUAL',
+        sim_time: 50.0,
+        event_seq_at_snapshot: 10,
+        state_digest: 'd1',
+        created_at: '2026-11-20T12:00:00Z',
+      },
+    ];
+
+    useSimStore.setState({
+      activeProfileId: 'default_warehouse',
+      activeStateId: 'state-uuid-1',
+    });
+    listSpy.mockResolvedValueOnce(ckptsState1);
+
+    const fetched = await useSimStore.getState().fetchCheckpoints();
+    expect(fetched).toEqual(ckptsState1);
+    expect(useSimStore.getState().checkpoints).toEqual(ckptsState1);
+
+    // Mid-flight state change must ignore stale response
+    let resolveStale!: (value: CheckpointSummaryDTO[]) => void;
+    const stalePromise = new Promise<CheckpointSummaryDTO[]>((resolve) => {
+      resolveStale = resolve;
+    });
+    listSpy.mockReturnValueOnce(stalePromise);
+
+    const inFlight = useSimStore.getState().fetchCheckpoints();
+    useSimStore.setState({ activeStateId: 'state-uuid-2', checkpoints: [] });
+
+    resolveStale(ckptsState1);
+    await inFlight;
+    expect(useSimStore.getState().checkpoints).toEqual([]);
+
+    // Silent vs non-silent error handling
+    listSpy.mockRejectedValueOnce(new Error('Silent error'));
+    await useSimStore.getState().fetchCheckpoints(undefined, { silent: true });
+    expect(useSimStore.getState().lastError).toBeNull();
+
+    listSpy.mockRejectedValueOnce(new Error('Checkpoints unavailable'));
+    await useSimStore.getState().fetchCheckpoints();
+    expect(useSimStore.getState().lastError).toBe('Checkpoints unavailable');
+  });
+
+  it('setReplayTimelineOpen and toggleReplayTimeline control drawer state and reset on reset()', () => {
+    expect(useSimStore.getState().isReplayTimelineOpen).toBe(false);
+
+    useSimStore.getState().setReplayTimelineOpen(true);
+    expect(useSimStore.getState().isReplayTimelineOpen).toBe(true);
+
+    useSimStore.getState().toggleReplayTimeline();
+    expect(useSimStore.getState().isReplayTimelineOpen).toBe(false);
+
+    useSimStore.getState().toggleReplayTimeline();
+    expect(useSimStore.getState().isReplayTimelineOpen).toBe(true);
+
+    useSimStore.getState().reset();
+    expect(useSimStore.getState().isReplayTimelineOpen).toBe(false);
+  });
+
+  it('WebSocket onSnapshot synchronizes state_id changes and REPLAY -> LIVE transitions cleanly', async () => {
+    vi.spyOn(api, 'loadProfile').mockResolvedValueOnce(mockSnapshot);
+    await useSimStore.getState().loadProfile('default_warehouse');
+
+    const ws = MockWebSocketForStore.instances[0];
+
+    // 1. REPLAY -> LIVE transition clears replaySimTime & isReplayPlaying without resetting state
+    useSimStore.setState({
+      mode: 'REPLAY',
+      replaySimTime: 40.0,
+      isReplayPlaying: true,
+    });
+    const revisionBeforeExit = useSimStore.getState().dataRevision;
+
+    ws.simulateSnapshot({
+      ...mockSnapshot,
+      mode: 'LIVE',
+      sim_time: 105.0,
+    });
+
+    expect(useSimStore.getState().mode).toBe('LIVE');
+    expect(useSimStore.getState().replaySimTime).toBeNull();
+    expect(useSimStore.getState().isReplayPlaying).toBe(false);
+    expect(useSimStore.getState().snapshot?.sim_time).toBe(105.0);
+    expect(useSimStore.getState().dataRevision).toBe(revisionBeforeExit);
+
+    // 2. Backend-driven state_id switch clears stale caches, increments dataRevision, and refreshes
+    useSimStore.setState({
+      mode: 'REPLAY',
+      replaySimTime: 25.0,
+      isReplayPlaying: true,
+      selectedEntityId: 'LU-OLD',
+      selectedEntityType: 'LU',
+      zoneDetail: {
+        profile_id: 'default_warehouse',
+        state_id: 'state-uuid-1',
+        sim_time: 105,
+        sim_time_formatted: '00:01:45',
+        zone_id: 'ZONE_1_HIGH_BAY',
+        zone_name: 'High Bay',
+        metrics: {},
+        sku_breakdown: [],
+        stationary_lus: [],
+        total_lus_count: 0,
+        stations: [],
+        inbound_queues: [],
+        outbound_queues: [],
+        extra: {},
+      },
+      orderTimeline: {
+        profile_id: 'default_warehouse',
+        state_id: 'state-uuid-1',
+        current_sim_time: 105,
+        total_orders: 0,
+        filtered_orders_count: 0,
+        counts_by_stage: {},
+        orders: [],
+      },
+      ordersConfig: {
+        profile_id: 'default_warehouse',
+        state_id: 'state-uuid-1',
+        sim_time: 105,
+        auto_generate_pios: true,
+        auto_mode: 'statistical',
+        auto_wave_batch_size: null,
+        order_arrival_interval_s: 120,
+        strategy_name: 'statistical_multi_sku',
+        avg_items_needed_per_order: 2,
+        sku_count_distribution: 'POISSON',
+        avg_cases_per_item: 2,
+        cases_per_item_distribution: 'POISSON',
+        simultaneous_items_picked: 1,
+        planned_start_lead_time_s: 600,
+        staging_slack_time_s: 1800,
+        target_outbound_cubature: 'CUB-EURO-PALLET-STD',
+        random_seed: 1,
+        custom_options: {},
+        exact_orders: [],
+        exact_wave_queue: [],
+        queue_exhausted_behavior: 'stop',
+        exact_wave_cursor: 0,
+        remaining_exact_waves: 0,
+        next_wave_sim_time: null,
+        target_cubature: {
+          name: 'CUB-EURO-PALLET-STD',
+          loading_aid_code: 'EURO',
+          max_load_volume_m3: 1.44,
+          max_weight_kg: 1000,
+        },
+        available_items: [],
+      },
+      timelineData: {
+        profile_id: 'default_warehouse',
+        state_id: 'state-uuid-1',
+        min_sim_time: 0,
+        max_sim_time: 105,
+        current_sim_time: 105,
+        max_trays: 200,
+        target_hours_of_supply: 2.0,
+        series: [],
+        markers: [],
+      },
+    });
+
+    const timelineSpy = vi.spyOn(api, 'getTimeline').mockResolvedValueOnce({
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-2',
+      min_sim_time: 0,
+      max_sim_time: 50,
+      current_sim_time: 50,
+      max_trays: 200,
+      target_hours_of_supply: 2.0,
+      series: [],
+      markers: [],
+    });
+    const ordersConfigSpy = vi
+      .spyOn(api, 'getOrdersConfig')
+      .mockRejectedValueOnce(new Error('ignore'));
+    const listCkptsSpy = vi.spyOn(api, 'listCheckpoints').mockResolvedValueOnce([]);
+    const getProfilesSpy = vi.spyOn(api, 'getProfiles').mockResolvedValueOnce([]);
+
+    const switchedSnapshot: WarehouseSnapshotPayload = {
+      ...mockSnapshot,
+      state_id: 'state-uuid-2',
+      state_name: 'Switched Branch',
+      mode: 'LIVE',
+      sim_time: 50.0,
+    };
+    ws.simulateSnapshot(switchedSnapshot);
+
+    const switchedState = useSimStore.getState();
+    expect(switchedState.activeStateId).toBe('state-uuid-2');
+    expect(switchedState.snapshot).toEqual(switchedSnapshot);
+    expect(switchedState.mode).toBe('LIVE');
+    expect(switchedState.replaySimTime).toBeNull();
+    expect(switchedState.isReplayPlaying).toBe(false);
+    expect(switchedState.selectedEntityId).toBeNull();
+    expect(switchedState.zoneDetail).toBeNull();
+    expect(switchedState.orderTimeline).toBeNull();
+    expect(switchedState.ordersConfig).toBeNull();
+    expect(switchedState.dataRevision).toBe(revisionBeforeExit + 1);
+
+    await vi.waitFor(() => {
+      expect(timelineSpy).toHaveBeenCalledWith('default_warehouse', 'state-uuid-2', undefined);
+      expect(ordersConfigSpy).toHaveBeenCalledWith('default_warehouse');
+      expect(listCkptsSpy).toHaveBeenCalledWith('default_warehouse', 'state-uuid-2');
+      expect(getProfilesSpy).toHaveBeenCalled();
+    });
   });
 });
