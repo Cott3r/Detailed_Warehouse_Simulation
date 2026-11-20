@@ -1910,6 +1910,12 @@ class SimulationManager:
                     except Exception:
                         pass
 
+                def _first_present(*values: Optional[float]) -> Optional[float]:
+                    for value in values:
+                        if value is not None:
+                            return float(value)
+                    return None
+
                 items: list[OrderTimelineItem] = []
 
                 for pio in pios:
@@ -1917,56 +1923,120 @@ class SimulationManager:
                     created_sim_time = creation_time_map.get(
                         pio.pio_number, max(0.0, float(pio.planned_start_time) - 120.0)
                     )
+                    target_station_code = (
+                        station_map.get(pio.target_station_id)
+                        if pio.target_station_id
+                        else None
+                    )
 
-                    # Linked RPOs via TPOs
+                    # Linked RPOs via TPOs (deterministic sort)
                     pio_tpos = tpos_by_pio.get(pio.id, [])
                     linked_rpo_ids = {
                         t.related_rpo_id for t in pio_tpos if t.related_rpo_id is not None
                     }
-                    linked_rpos = [rpo_map[r_id] for r_id in linked_rpo_ids if r_id in rpo_map]
+                    linked_rpos = sorted(
+                        (rpo_map[r_id] for r_id in linked_rpo_ids if r_id in rpo_map),
+                        key=lambda r: (
+                            float(r.actual_start_time)
+                            if r.actual_start_time is not None
+                            else float(r.planned_start_time),
+                            r.rpo_number,
+                        ),
+                    )
                     linked_rpo_count = len(linked_rpos)
 
-                    # Repacking start and end times
-                    repacking_start_time: Optional[float] = None
-                    repacking_end_time: Optional[float] = None
-                    if linked_rpos:
-                        candidate_starts: list[float] = []
-                        for r in linked_rpos:
-                            if r.actual_start_time is not None:
-                                candidate_starts.append(float(r.actual_start_time))
-                            else:
-                                for t in pio_tpos:
-                                    if t.related_rpo_id == r.id:
-                                        if t.start_time is not None:
-                                            candidate_starts.append(float(t.start_time))
-                                        elif t.release_time is not None:
-                                            candidate_starts.append(float(t.release_time))
-                                candidate_starts.append(float(pio.planned_start_time))
-                        repacking_start_time = (
-                            min(candidate_starts)
-                            if candidate_starts
-                            else float(pio.planned_start_time)
+                    # Per-RPO REPACKING stages + summary timestamps
+                    repacking_stages: list[OrderTimelineStage] = []
+                    rpo_starts: list[float] = []
+                    rpo_ends: list[float] = []
+                    all_rpos_completed = bool(linked_rpos)
+
+                    for rpo in linked_rpos:
+                        r_forward = [t for t in pio_tpos if t.related_rpo_id == rpo.id]
+                        b_tpos = corridor_b_tpos_by_rpo.get(rpo.id, [])
+
+                        start_candidates: list[float] = []
+                        if rpo.actual_start_time is not None:
+                            start_candidates.append(float(rpo.actual_start_time))
+                        for t in r_forward:
+                            if t.start_time is not None:
+                                start_candidates.append(float(t.start_time))
+                            elif t.release_time is not None:
+                                start_candidates.append(float(t.release_time))
+
+                        if start_candidates:
+                            r_start: Optional[float] = min(start_candidates)
+                        elif rpo.status in (
+                            OrderStatus.RELEASED,
+                            OrderStatus.IN_PROGRESS,
+                            OrderStatus.COMPLETED,
+                        ):
+                            r_start = float(rpo.planned_start_time)
+                        else:
+                            r_start = None
+
+                        b_tpos_completed = all(
+                            bt.status == OrderStatus.COMPLETED for bt in b_tpos
+                        )
+                        if r_start is None:
+                            r_status = "PENDING"
+                            r_end: Optional[float] = None
+                            all_rpos_completed = False
+                        elif rpo.status == OrderStatus.COMPLETED and b_tpos_completed:
+                            r_status = "COMPLETED"
+                            end_candidates = [r_start]
+                            if rpo.actual_finish_time is not None:
+                                end_candidates.append(float(rpo.actual_finish_time))
+                            for bt in b_tpos:
+                                if bt.arrival_time is not None:
+                                    end_candidates.append(float(bt.arrival_time))
+                                elif bt.start_time is not None:
+                                    end_candidates.append(float(bt.start_time))
+                            r_end = max(end_candidates)
+                            rpo_ends.append(r_end)
+                        else:
+                            r_status = (
+                                "BLOCKED"
+                                if pio.status == OrderStatus.BLOCKED
+                                else "ACTIVE"
+                            )
+                            r_end = max(r_start, current_sim_time)
+                            all_rpos_completed = False
+
+                        if r_start is not None:
+                            rpo_starts.append(r_start)
+
+                        r_label = (
+                            f"{rpo.rpo_number} · {station_map[rpo.target_station_id]}"
+                            if rpo.target_station_id in station_map
+                            else rpo.rpo_number
+                        )
+                        repacking_stages.append(
+                            OrderTimelineStage(
+                                stage="REPACKING",
+                                status=r_status,
+                                start_sim_time=r_start,
+                                end_sim_time=r_end,
+                                duration_s=(
+                                    round(max(0.0, r_end - r_start), 3)
+                                    if (r_start is not None and r_end is not None)
+                                    else None
+                                ),
+                                instance_id=rpo.rpo_number,
+                                label=r_label,
+                                entity_id=rpo.id,
+                                entity_code=rpo.rpo_number,
+                            )
                         )
 
-                        all_completed = all(r.status == OrderStatus.COMPLETED for r in linked_rpos)
-                        if all_completed:
-                            candidate_ends: list[float] = []
-                            for r in linked_rpos:
-                                for b_tpo in corridor_b_tpos_by_rpo.get(r.id, []):
-                                    if b_tpo.arrival_time is not None:
-                                        candidate_ends.append(float(b_tpo.arrival_time))
-                                    elif b_tpo.start_time is not None:
-                                        candidate_ends.append(float(b_tpo.start_time))
-                                if r.actual_finish_time is not None:
-                                    candidate_ends.append(float(r.actual_finish_time))
-                            if candidate_ends:
-                                repacking_end_time = max(candidate_ends)
-                            else:
-                                repacking_end_time = float(
-                                    pio.actual_start_time or pio.planned_start_time
-                                )
-                        else:
-                            repacking_end_time = None
+                    repacking_start_time: Optional[float] = (
+                        min(rpo_starts) if rpo_starts else None
+                    )
+                    repacking_end_time: Optional[float] = (
+                        max(rpo_ends)
+                        if (linked_rpos and all_rpos_completed and rpo_ends)
+                        else None
+                    )
 
                     # Picking start and end times
                     picking_start_time = (
@@ -1980,22 +2050,44 @@ class SimulationManager:
                         else None
                     )
 
-                    # Corridor D TPO (shipping)
-                    corridor_d_tpo: Optional[TransportOrder] = None
-                    for t in pio_tpos:
-                        if t.target_zone in ("SHIPPING_BUFFER", "ZONE_5_SHIPPING_BUFFER"):
-                            corridor_d_tpo = t
-                            break
+                    # Corridor D TPOs (shipping) sorted deterministically
+                    corridor_d_tpos = sorted(
+                        (
+                            t
+                            for t in pio_tpos
+                            if t.target_zone
+                            in ("SHIPPING_BUFFER", "ZONE_5_SHIPPING_BUFFER")
+                        ),
+                        key=lambda t: (
+                            float(t.start_time)
+                            if t.start_time is not None
+                            else (
+                                float(t.release_time)
+                                if t.release_time is not None
+                                else float("inf")
+                            ),
+                            t.tpo_number,
+                        ),
+                    )
 
                     shipped_sim_time: Optional[float] = None
-                    if corridor_d_tpo is not None and corridor_d_tpo.status == OrderStatus.COMPLETED:
-                        shipped_sim_time = float(
-                            corridor_d_tpo.arrival_time
-                            or corridor_d_tpo.start_time
-                            or (pio.actual_finish_time or current_sim_time)
-                        )
+                    if corridor_d_tpos and all(
+                        t.status == OrderStatus.COMPLETED for t in corridor_d_tpos
+                    ):
+                        shipped_candidates: list[float] = []
+                        for d_tpo in corridor_d_tpos:
+                            t_shipped = _first_present(
+                                d_tpo.arrival_time,
+                                d_tpo.start_time,
+                                pio.actual_finish_time,
+                                current_sim_time,
+                            )
+                            if t_shipped is not None:
+                                shipped_candidates.append(t_shipped)
+                        if shipped_candidates:
+                            shipped_sim_time = max(shipped_candidates)
                     elif (
-                        corridor_d_tpo is None
+                        not corridor_d_tpos
                         and pio.status == OrderStatus.COMPLETED
                         and picking_end_time is not None
                     ):
@@ -2004,12 +2096,14 @@ class SimulationManager:
                     # Determine lifecycle_stage
                     if pio.status == OrderStatus.BLOCKED:
                         lifecycle_stage = "BLOCKED"
-                    elif corridor_d_tpo is not None and corridor_d_tpo.status == OrderStatus.COMPLETED:
+                    elif corridor_d_tpos and all(
+                        t.status == OrderStatus.COMPLETED for t in corridor_d_tpos
+                    ):
                         lifecycle_stage = "SHIPPED"
-                    elif (
-                        corridor_d_tpo is not None
-                        and corridor_d_tpo.status
+                    elif corridor_d_tpos and any(
+                        t.status
                         in (OrderStatus.IN_PROGRESS, OrderStatus.WAITING_FOR_TRANSPORT)
+                        for t in corridor_d_tpos
                     ):
                         lifecycle_stage = "SHIPPING"
                     elif pio.status == OrderStatus.COMPLETED:
@@ -2034,7 +2128,9 @@ class SimulationManager:
                     if shipped_sim_time is not None:
                         is_on_time = shipped_sim_time <= float(pio.latest_finish_time)
                     elif pio.actual_finish_time is not None:
-                        is_on_time = float(pio.actual_finish_time) <= float(pio.latest_finish_time)
+                        is_on_time = float(pio.actual_finish_time) <= float(
+                            pio.latest_finish_time
+                        )
                     elif pio.status == OrderStatus.BLOCKED:
                         is_on_time = False
                     else:
@@ -2047,7 +2143,7 @@ class SimulationManager:
                     if lifecycle_stage == "PLANNED":
                         p_status = "ACTIVE"
                         p_start = created_sim_time
-                        p_end = current_sim_time
+                        p_end = max(p_start, current_sim_time)
                     elif (
                         lifecycle_stage == "BLOCKED"
                         and repacking_start_time is None
@@ -2055,14 +2151,17 @@ class SimulationManager:
                     ):
                         p_status = "BLOCKED"
                         p_start = created_sim_time
-                        p_end = current_sim_time
+                        p_end = max(p_start, current_sim_time)
                     else:
                         p_status = "COMPLETED"
                         p_start = created_sim_time
-                        p_end = (
-                            repacking_start_time
-                            or picking_start_time
-                            or float(pio.planned_start_time)
+                        raw_p_end = _first_present(
+                            repacking_start_time,
+                            picking_start_time,
+                            float(pio.planned_start_time),
+                        )
+                        p_end = max(
+                            p_start, raw_p_end if raw_p_end is not None else p_start
                         )
 
                     stages.append(
@@ -2071,46 +2170,16 @@ class SimulationManager:
                             status=p_status,
                             start_sim_time=p_start,
                             end_sim_time=p_end,
-                            duration_s=(
-                                round(p_end - p_start, 3)
-                                if (p_start is not None and p_end is not None)
-                                else None
-                            ),
+                            duration_s=round(max(0.0, p_end - p_start), 3),
+                            instance_id="PLANNED",
+                            label="Planned",
+                            entity_id=pio.id,
+                            entity_code=pio.pio_number,
                         )
                     )
 
-                    # Stage 2: REPACKING (if linked RPOs exist)
-                    if linked_rpo_count > 0:
-                        if repacking_start_time is None:
-                            r_status = "PENDING"
-                            r_start = None
-                            r_end = None
-                        elif repacking_end_time is not None:
-                            r_status = "COMPLETED"
-                            r_start = repacking_start_time
-                            r_end = repacking_end_time
-                        elif lifecycle_stage == "BLOCKED":
-                            r_status = "BLOCKED"
-                            r_start = repacking_start_time
-                            r_end = current_sim_time
-                        else:
-                            r_status = "ACTIVE"
-                            r_start = repacking_start_time
-                            r_end = current_sim_time
-
-                        stages.append(
-                            OrderTimelineStage(
-                                stage="REPACKING",
-                                status=r_status,
-                                start_sim_time=r_start,
-                                end_sim_time=r_end,
-                                duration_s=(
-                                    round(r_end - r_start, 3)
-                                    if (r_start is not None and r_end is not None)
-                                    else None
-                                ),
-                            )
-                        )
+                    # Stage 2: REPACKING (one stage per linked RPO)
+                    stages.extend(repacking_stages)
 
                     # Stage 3: PICKING
                     if picking_start_time is None:
@@ -2120,16 +2189,21 @@ class SimulationManager:
                     elif picking_end_time is not None:
                         k_status = "COMPLETED"
                         k_start = picking_start_time
-                        k_end = picking_end_time
+                        k_end = max(k_start, picking_end_time)
                     elif lifecycle_stage == "BLOCKED":
                         k_status = "BLOCKED"
                         k_start = picking_start_time
-                        k_end = current_sim_time
+                        k_end = max(k_start, current_sim_time)
                     else:
                         k_status = "ACTIVE"
                         k_start = picking_start_time
-                        k_end = current_sim_time
+                        k_end = max(k_start, current_sim_time)
 
+                    k_label = (
+                        f"{pio.pio_number} · {target_station_code}"
+                        if target_station_code
+                        else pio.pio_number
+                    )
                     stages.append(
                         OrderTimelineStage(
                             stage="PICKING",
@@ -2137,43 +2211,164 @@ class SimulationManager:
                             start_sim_time=k_start,
                             end_sim_time=k_end,
                             duration_s=(
-                                round(k_end - k_start, 3)
+                                round(max(0.0, k_end - k_start), 3)
                                 if (k_start is not None and k_end is not None)
                                 else None
                             ),
+                            instance_id=pio.pio_number,
+                            label=k_label,
+                            entity_id=pio.id,
+                            entity_code=pio.pio_number,
                         )
                     )
 
-                    # Stage 4: SHIPPING / SHIPPED
-                    if picking_end_time is None:
-                        s_stage = "SHIPPING"
-                        s_status = "PENDING"
-                        s_start = None
-                        s_end = None
-                    elif shipped_sim_time is not None:
-                        s_stage = "SHIPPED"
-                        s_status = "COMPLETED"
-                        s_start = picking_end_time
-                        s_end = shipped_sim_time
+                    # Stage 4: SHIPPING (per Corridor D TPO) and SHIPPED (completion milestone)
+                    if corridor_d_tpos:
+                        for d_tpo in corridor_d_tpos:
+                            if (
+                                d_tpo.start_time is not None
+                                or d_tpo.release_time is not None
+                            ):
+                                s_start = _first_present(
+                                    d_tpo.start_time, d_tpo.release_time
+                                )
+                            elif d_tpo.status in (
+                                OrderStatus.IN_PROGRESS,
+                                OrderStatus.WAITING_FOR_TRANSPORT,
+                                OrderStatus.COMPLETED,
+                            ):
+                                s_start = _first_present(
+                                    picking_end_time, d_tpo.arrival_time
+                                )
+                            else:
+                                s_start = None
+
+                            if s_start is None:
+                                s_status = "PENDING"
+                                s_end = None
+                            elif d_tpo.status == OrderStatus.COMPLETED:
+                                s_status = "COMPLETED"
+                                raw_s_end = _first_present(
+                                    d_tpo.arrival_time,
+                                    d_tpo.start_time,
+                                    picking_end_time,
+                                    current_sim_time,
+                                )
+                                s_end = max(
+                                    s_start,
+                                    raw_s_end if raw_s_end is not None else s_start,
+                                )
+                            else:
+                                s_status = (
+                                    "BLOCKED"
+                                    if (
+                                        d_tpo.status == OrderStatus.BLOCKED
+                                        or lifecycle_stage == "BLOCKED"
+                                    )
+                                    else "ACTIVE"
+                                )
+                                s_end = max(s_start, current_sim_time)
+
+                            stages.append(
+                                OrderTimelineStage(
+                                    stage="SHIPPING",
+                                    status=s_status,
+                                    start_sim_time=s_start,
+                                    end_sim_time=s_end,
+                                    duration_s=(
+                                        round(max(0.0, s_end - s_start), 3)
+                                        if (s_start is not None and s_end is not None)
+                                        else None
+                                    ),
+                                    instance_id=d_tpo.tpo_number,
+                                    label=f"{d_tpo.tpo_number} · Shipping",
+                                    entity_id=d_tpo.id,
+                                    entity_code=d_tpo.tpo_number,
+                                )
+                            )
+
+                        if (
+                            all(
+                                t.status == OrderStatus.COMPLETED
+                                for t in corridor_d_tpos
+                            )
+                            and shipped_sim_time is not None
+                        ):
+                            stages.append(
+                                OrderTimelineStage(
+                                    stage="SHIPPED",
+                                    status="COMPLETED",
+                                    start_sim_time=shipped_sim_time,
+                                    end_sim_time=shipped_sim_time,
+                                    duration_s=0.0,
+                                    instance_id="SHIPPED",
+                                    label="Shipped",
+                                    entity_id=pio.id,
+                                    entity_code=pio.pio_number,
+                                )
+                            )
                     else:
-                        s_stage = "SHIPPING"
-                        s_status = "ACTIVE"
-                        s_start = picking_end_time
-                        s_end = current_sim_time
-
-                    stages.append(
-                        OrderTimelineStage(
-                            stage=s_stage,
-                            status=s_status,
-                            start_sim_time=s_start,
-                            end_sim_time=s_end,
-                            duration_s=(
-                                round(s_end - s_start, 3)
-                                if (s_start is not None and s_end is not None)
-                                else None
-                            ),
-                        )
-                    )
+                        if picking_end_time is None:
+                            stages.append(
+                                OrderTimelineStage(
+                                    stage="SHIPPING",
+                                    status="PENDING",
+                                    start_sim_time=None,
+                                    end_sim_time=None,
+                                    duration_s=None,
+                                    instance_id="SHIPPING",
+                                    label="Shipping",
+                                    entity_id=pio.id,
+                                    entity_code=pio.pio_number,
+                                )
+                            )
+                        elif shipped_sim_time is not None:
+                            s_end = max(picking_end_time, shipped_sim_time)
+                            stages.append(
+                                OrderTimelineStage(
+                                    stage="SHIPPING",
+                                    status="COMPLETED",
+                                    start_sim_time=picking_end_time,
+                                    end_sim_time=s_end,
+                                    duration_s=round(
+                                        max(0.0, s_end - picking_end_time), 3
+                                    ),
+                                    instance_id="SHIPPING",
+                                    label="Shipping",
+                                    entity_id=pio.id,
+                                    entity_code=pio.pio_number,
+                                )
+                            )
+                            stages.append(
+                                OrderTimelineStage(
+                                    stage="SHIPPED",
+                                    status="COMPLETED",
+                                    start_sim_time=shipped_sim_time,
+                                    end_sim_time=shipped_sim_time,
+                                    duration_s=0.0,
+                                    instance_id="SHIPPED",
+                                    label="Shipped",
+                                    entity_id=pio.id,
+                                    entity_code=pio.pio_number,
+                                )
+                            )
+                        else:
+                            s_end = max(picking_end_time, current_sim_time)
+                            stages.append(
+                                OrderTimelineStage(
+                                    stage="SHIPPING",
+                                    status="ACTIVE",
+                                    start_sim_time=picking_end_time,
+                                    end_sim_time=s_end,
+                                    duration_s=round(
+                                        max(0.0, s_end - picking_end_time), 3
+                                    ),
+                                    instance_id="SHIPPING",
+                                    label="Shipping",
+                                    entity_id=pio.id,
+                                    entity_code=pio.pio_number,
+                                )
+                            )
 
                     # Stage 5: BLOCKED (if blocked)
                     if lifecycle_stage == "BLOCKED":
@@ -2181,18 +2376,21 @@ class SimulationManager:
                             OrderTimelineStage(
                                 stage="BLOCKED",
                                 status="BLOCKED",
-                                start_sim_time=repacking_start_time or float(pio.planned_start_time),
+                                start_sim_time=(
+                                    repacking_start_time
+                                    if repacking_start_time is not None
+                                    else float(pio.planned_start_time)
+                                ),
                                 end_sim_time=None,
                                 duration_s=None,
+                                instance_id="BLOCKED",
+                                label="Blocked",
+                                entity_id=pio.id,
+                                entity_code=pio.pio_number,
                             )
                         )
 
                     sku_count = len(lines_by_pio.get(pio.id, []))
-                    target_station_code = (
-                        station_map.get(pio.target_station_id)
-                        if pio.target_station_id
-                        else None
-                    )
 
                     item = OrderTimelineItem(
                         pio_id=pio.id,

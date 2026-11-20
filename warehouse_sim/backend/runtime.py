@@ -625,6 +625,94 @@ class ProfileRunner:
                     else None
                 )
 
+                all_tpos = uow.orders.get_transport_orders(state_id)
+                pio_tpos = [t for t in all_tpos if t.related_pio_id == pio_obj.id]
+                linked_rpo_ids = {
+                    t.related_rpo_id
+                    for t in pio_tpos
+                    if t.related_rpo_id is not None
+                }
+                stations = uow.session.exec(
+                    select(RepackingStation).where(
+                        RepackingStation.state_id == state_id
+                    )
+                ).all()
+                station_map = {s.id: s.station_code for s in stations}
+
+                linked_rpos = []
+                if linked_rpo_ids:
+                    linked_rpos = sorted(
+                        (
+                            r
+                            for r in uow.orders.get_repacking_orders(state_id)
+                            if r.id in linked_rpo_ids
+                        ),
+                        key=lambda r: (
+                            float(r.actual_start_time)
+                            if r.actual_start_time is not None
+                            else float(r.planned_start_time),
+                            r.rpo_number,
+                        ),
+                    )
+                linked_rpos_payload = [
+                    {
+                        "entity_id": str(r.id),
+                        "rpo_number": r.rpo_number,
+                        "status": r.status.value,
+                        "target_station_code": (
+                            station_map.get(r.target_station_id)
+                            if r.target_station_id
+                            else None
+                        ),
+                        "layers_to_repack": r.layers_to_repack,
+                        "cases_to_yield": r.cases_to_yield,
+                        "actual_start_time": r.actual_start_time,
+                        "actual_finish_time": r.actual_finish_time,
+                    }
+                    for r in linked_rpos
+                ]
+
+                shipping_tpos = sorted(
+                    (
+                        t
+                        for t in pio_tpos
+                        if t.target_zone
+                        in ("SHIPPING_BUFFER", "ZONE_5_SHIPPING_BUFFER")
+                    ),
+                    key=lambda t: (
+                        float(t.start_time)
+                        if t.start_time is not None
+                        else (
+                            float(t.release_time)
+                            if t.release_time is not None
+                            else float("inf")
+                        ),
+                        t.tpo_number,
+                    ),
+                )
+                shipping_tpos_payload = [
+                    {
+                        "entity_id": str(t.id),
+                        "tpo_number": t.tpo_number,
+                        "status": t.status.value,
+                        "source_zone": t.source_zone,
+                        "target_zone": t.target_zone,
+                        "start_time": t.start_time,
+                        "arrival_time": t.arrival_time,
+                    }
+                    for t in shipping_tpos
+                ]
+
+                order_lineage = {
+                    "planned_start_time": pio_obj.planned_start_time,
+                    "planned_finish_time": pio_obj.planned_finish_time,
+                    "latest_finish_time": pio_obj.latest_finish_time,
+                    "actual_start_time": pio_obj.actual_start_time,
+                    "actual_finish_time": pio_obj.actual_finish_time,
+                    "linked_rpos": linked_rpos_payload,
+                    "shipping_tpos": shipping_tpos_payload,
+                }
+
                 general_info = {
                     "pio_number": pio_obj.pio_number,
                     "status": pio_obj.status.value,
@@ -646,6 +734,7 @@ class ProfileRunner:
                     status=pio_obj.status.value,
                     general_info=general_info,
                     cubature=cub_dict,
+                    order_lineage=order_lineage,
                     items=lines_list,
                     raw_data=pio_obj.model_dump(mode="json"),
                 )
