@@ -31,6 +31,7 @@ from warehouse_sim.src.models import (
     StationType,
     StorageArea,
     StorageAreaType,
+    TelemetrySample,
     TransportOrder,
 )
 from warehouse_sim.src.simulation.clock import EventType, SimEvent, SimulationClock
@@ -1352,6 +1353,230 @@ class SCPEngine:
             self._prune_auto_checkpoints(uow)
 
         return ckpt
+
+    def _persist_telemetry_sample_copy(
+        self,
+        uow: UnitOfWork,
+        profile_id: UUID,
+        source_sample: TelemetrySample,
+        sim_time: float,
+    ) -> TelemetrySample:
+        """Copies a TelemetrySample onto self.state_id at sim_time using active MovementLogs for corridor flows."""
+        t_start = max(0.0, sim_time - 60.0)
+        has_active_logs = bool(uow.replay.get_movement_logs(self.state_id, end_time=sim_time))
+        if has_active_logs:
+            window_logs = uow.replay.get_movement_logs(
+                self.state_id, start_time=t_start, end_time=sim_time
+            )
+            flow_a_fwd = float(
+                sum(1 for m in window_logs if m.corridor_id == CorridorId.CORRIDOR_A_FORWARD)
+            )
+            flow_a_ret = float(
+                sum(1 for m in window_logs if m.corridor_id == CorridorId.CORRIDOR_A_RETURN)
+            )
+            flow_b = float(
+                sum(1 for m in window_logs if m.corridor_id == CorridorId.CORRIDOR_B)
+            )
+            flow_c = float(
+                sum(1 for m in window_logs if m.corridor_id == CorridorId.CORRIDOR_C)
+            )
+            flow_d = float(
+                sum(1 for m in window_logs if m.corridor_id == CorridorId.CORRIDOR_D)
+            )
+        else:
+            flow_a_fwd = source_sample.corridor_a_fwd_lus_per_min
+            flow_a_ret = source_sample.corridor_a_ret_lus_per_min
+            flow_b = source_sample.corridor_b_lus_per_min
+            flow_c = source_sample.corridor_c_lus_per_min
+            flow_d = source_sample.corridor_d_lus_per_min
+
+        copied = TelemetrySample(
+            profile_id=profile_id,
+            state_id=self.state_id,
+            sim_time=sim_time,
+            high_bay_pallets=source_sample.high_bay_pallets,
+            scp_reserve_trays=source_sample.scp_reserve_trays,
+            scp_reserve_max_trays=source_sample.scp_reserve_max_trays,
+            scp_reserve_utilization_pct=source_sample.scp_reserve_utilization_pct,
+            hours_of_supply=source_sample.hours_of_supply,
+            shipping_buffer_pallets=source_sample.shipping_buffer_pallets,
+            corridor_a_fwd_lus_per_min=flow_a_fwd,
+            corridor_a_ret_lus_per_min=flow_a_ret,
+            corridor_b_lus_per_min=flow_b,
+            corridor_c_lus_per_min=flow_c,
+            corridor_d_lus_per_min=flow_d,
+            high_bay_pallets_by_item_json=source_sample.high_bay_pallets_by_item_json,
+            scp_reserve_cases=source_sample.scp_reserve_cases,
+            scp_reserve_cases_by_item_json=source_sample.scp_reserve_cases_by_item_json,
+            active_repacking_stations=source_sample.active_repacking_stations,
+            active_tpos=source_sample.active_tpos,
+            active_picking_stations=source_sample.active_picking_stations,
+        )
+        uow.replay.add_telemetry_sample(copied)
+        uow.session.flush()
+        return copied
+
+    def create_checkpoint_at_time(
+        self,
+        checkpoint_name: str,
+        target_sim_time: Optional[float] = None,
+        checkpoint_type: CheckpointType = CheckpointType.MANUAL,
+    ) -> SimulationCheckpoint:
+        """Creates a checkpoint at current or any historical timestamp [0, clock.sim_time] without mutating parent."""
+        if target_sim_time is None:
+            return self.create_checkpoint(checkpoint_name, checkpoint_type)
+
+        T = round(float(target_sim_time), 6)
+        now = round(float(self.clock.sim_time), 6)
+        if T < 0.0 or T > now:
+            raise InvalidRewindTargetError(
+                f"Target sim_time {T} is out of bounds [0.0, {now}]"
+            )
+        if T == now:
+            return self.create_checkpoint(checkpoint_name, checkpoint_type)
+
+        # UoW 1: Resolve nearest prior checkpoint; fast-clone on exact hit or prepare isolated temp state
+        with self.db.unit_of_work() as uow:
+            active_state = uow.states.get_by_id(self.state_id)
+            if active_state is None:
+                raise ValueError(f"SimulationState {self.state_id} not found")
+
+            nearest_ckpt = uow.states.find_nearest_checkpoint_before(self.state_id, T)
+            if nearest_ckpt is None:
+                raise InvalidRewindTargetError(f"No checkpoint found <= {T}")
+
+            nearest_ckpt_id = nearest_ckpt.id
+            nearest_ckpt_time = round(float(nearest_ckpt.sim_time), 6)
+
+            if nearest_ckpt_time == T:
+                new_snap = uow.states.clone_snapshot_for_checkpoint(
+                    nearest_ckpt.snapshot_state_id,
+                    f"{checkpoint_name}_snapshot",
+                )
+                ckpt = SimulationCheckpoint(
+                    active_state_id=self.state_id,
+                    snapshot_state_id=new_snap.id,
+                    parent_checkpoint_id=nearest_ckpt_id,
+                    checkpoint_name=checkpoint_name,
+                    checkpoint_type=checkpoint_type,
+                    sim_time=T,
+                    event_seq_at_snapshot=new_snap.next_event_seq,
+                    state_digest=nearest_ckpt.state_digest,
+                )
+                uow.states.save_checkpoint(ckpt)
+                if uow.replay.get_telemetry_sample_at(self.state_id, T) is None:
+                    snap_sample = self.recorder.record_telemetry_sample(uow, new_snap, T)
+                    self._persist_telemetry_sample_copy(
+                        uow, active_state.profile_id, snap_sample, T
+                    )
+                    uow.session.delete(snap_sample)
+                    uow.session.flush()
+                if checkpoint_type == CheckpointType.AUTO:
+                    self._prune_auto_checkpoints(uow)
+                return ckpt
+
+            temp_state_id, snap_to_temp_map, nearest_rev_map = (
+                uow.states.prepare_temp_state_from_checkpoint(
+                    nearest_ckpt_id,
+                    f"{checkpoint_name}_temp",
+                )
+            )
+
+        # Outside UoW: deterministically replay temp_state up to T without locking SQLite
+        try:
+            temp_engine = SCPEngine(
+                temp_state_id,
+                self.config,
+                self.db,
+                auto_generate_pios=self._explicit_auto_generate_override,
+            )
+            temp_engine.run_slice(T)
+
+            # UoW 2: Persist TelemetrySample on self.state_id if missing and finalize temp_state as snapshot
+            with self.db.unit_of_work() as uow:
+                active_state = uow.states.get_by_id(self.state_id)
+                if active_state is None:
+                    raise ValueError(f"SimulationState {self.state_id} not found")
+
+                if uow.replay.get_telemetry_sample_at(self.state_id, T) is None:
+                    temp_sample = uow.replay.get_telemetry_sample_at(temp_state_id, T)
+                    if temp_sample is None:
+                        temp_state = uow.states.get_by_id(temp_state_id)
+                        if temp_state is not None:
+                            temp_sample = self.recorder.record_telemetry_sample(
+                                uow, temp_state, T
+                            )
+                    if temp_sample is not None:
+                        self._persist_telemetry_sample_copy(
+                            uow, active_state.profile_id, temp_sample, T
+                        )
+
+                ckpt = uow.states.finalize_temp_state_as_checkpoint(
+                    active_state_id=self.state_id,
+                    temp_state_id=temp_state_id,
+                    checkpoint_name=checkpoint_name,
+                    checkpoint_type=checkpoint_type,
+                    parent_checkpoint_id=nearest_ckpt_id,
+                    snap_to_temp_map=snap_to_temp_map,
+                    snap_reverse_map=nearest_rev_map,
+                )
+                if checkpoint_type == CheckpointType.AUTO:
+                    self._prune_auto_checkpoints(uow)
+                return ckpt
+        except Exception:
+            with self.db.unit_of_work() as cleanup_uow:
+                temp_state = cleanup_uow.states.get_by_id(temp_state_id)
+                if temp_state is not None:
+                    for tc in cleanup_uow.states.list_checkpoints(temp_state_id):
+                        cleanup_uow.states.delete_checkpoint(tc)
+                    cleanup_uow.states.delete(temp_state)
+            raise
+
+    def branch_from_checkpoint(
+        self,
+        checkpoint_id: UUID,
+        new_state_name: Optional[str] = None,
+    ) -> SimulationState:
+        """Non-destructively creates an isolated SimulationState branched from checkpoint_id."""
+        with self.db.unit_of_work() as uow:
+            return uow.states.branch_from_checkpoint(checkpoint_id, new_state_name)
+
+    def branch_at_time(
+        self,
+        target_sim_time: float,
+        new_state_name: Optional[str] = None,
+        checkpoint_name: Optional[str] = None,
+    ) -> SimulationState:
+        """Non-destructively branches into a new SimulationState at target_sim_time in [0, clock.sim_time]."""
+        T = round(float(target_sim_time), 6)
+        now = round(float(self.clock.sim_time), 6)
+        if T < 0.0 or T > now:
+            raise InvalidRewindTargetError(
+                f"Target sim_time {T} is out of bounds [0.0, {now}]"
+            )
+
+        ckpt: Optional[SimulationCheckpoint] = None
+        if checkpoint_name is None:
+            with self.db.unit_of_work() as uow:
+                matching = [
+                    c
+                    for c in uow.states.list_checkpoints(self.state_id)
+                    if round(float(c.sim_time), 6) == T
+                ]
+                if matching:
+                    matching.sort(key=lambda c: (c.created_at, c.event_seq_at_snapshot))
+                    candidate = matching[-1]
+                    if T < now or candidate.state_digest == uow.states.compute_state_digest(self.state_id):
+                        ckpt = candidate
+
+        if ckpt is None:
+            ckpt = self.create_checkpoint_at_time(
+                checkpoint_name=checkpoint_name or f"BRANCH_POINT_{T:.1f}s",
+                target_sim_time=T,
+                checkpoint_type=CheckpointType.MANUAL,
+            )
+
+        return self.branch_from_checkpoint(ckpt.id, new_state_name=new_state_name)
 
     def revert_to_checkpoint(
         self,
