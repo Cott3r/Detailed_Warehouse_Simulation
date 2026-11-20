@@ -11,12 +11,23 @@
  * - POST /api/simulation/{profile_id}/orders/generate
  * - GET  /api/simulation/{profile_id}/state
  * - GET  /api/simulation/{profile_id}/timeline
+ * - GET  /api/simulation/{profile_id}/checkpoints
+ * - POST /api/simulation/{profile_id}/checkpoints
+ * - POST /api/simulation/{profile_id}/checkpoints/{checkpoint_id}/branch
+ * - POST /api/simulation/{profile_id}/states/branch
+ * - GET  /api/simulation/{profile_id}/statistics
  * - GET  /api/simulation/{profile_id}/entities/{entity_id}
  * - GET  /api/simulation/{profile_id}/zones/{zone_id}
  * - GET  /api/simulation/{profile_id}/orders/timeline
  */
 
 import type {
+  BranchAtTimeRequest,
+  BranchCheckpointRequest,
+  BranchStateResponse,
+  CheckpointResponse,
+  CheckpointSummaryDTO,
+  CreateCheckpointRequest,
   EntityInspectorDetail,
   GenerateOrdersRequest,
   GenerateOrdersResponse,
@@ -25,6 +36,7 @@ import type {
   PIOConfigResponse,
   ProfileWithStatesDTO,
   SimulationControlRequest,
+  SimulationStatisticsResponse,
   TimelineResponse,
   UpdatePIOConfigRequest,
   WarehouseSnapshotPayload,
@@ -341,6 +353,95 @@ export async function getOrderTimeline(
   );
 }
 
+/**
+ * Lists all checkpoints for the active state or a specified state within a profile.
+ */
+export async function listCheckpoints(
+  profileId: string,
+  stateId?: string,
+): Promise<CheckpointSummaryDTO[]> {
+  const params = new URLSearchParams();
+  if (stateId) {
+    params.set('state_id', stateId);
+  }
+  const query = params.toString() ? `?${params.toString()}` : '';
+  return request<CheckpointSummaryDTO[]>(
+    `/simulation/${encodeURIComponent(profileId)}/checkpoints${query}`,
+  );
+}
+
+/**
+ * Saves a manual checkpoint at live or historical sim_time without mutating live progress.
+ */
+export async function createCheckpoint(
+  profileId: string,
+  req: CreateCheckpointRequest = {},
+): Promise<CheckpointResponse> {
+  return request<CheckpointResponse>(
+    `/simulation/${encodeURIComponent(profileId)}/checkpoints`,
+    {
+      method: 'POST',
+      body: JSON.stringify(req),
+    },
+  );
+}
+
+/**
+ * Non-destructively creates a branched simulation state from an existing checkpoint.
+ */
+export async function branchFromCheckpoint(
+  profileId: string,
+  checkpointId: string,
+  req: BranchCheckpointRequest = {},
+): Promise<BranchStateResponse> {
+  return request<BranchStateResponse>(
+    `/simulation/${encodeURIComponent(profileId)}/checkpoints/${encodeURIComponent(checkpointId)}/branch`,
+    {
+      method: 'POST',
+      body: JSON.stringify(req),
+    },
+  );
+}
+
+/**
+ * Non-destructively creates a checkpoint (if needed) and branches at a historical sim_time.
+ */
+export async function branchAtTime(
+  profileId: string,
+  req: BranchAtTimeRequest,
+): Promise<BranchStateResponse> {
+  return request<BranchStateResponse>(
+    `/simulation/${encodeURIComponent(profileId)}/states/branch`,
+    {
+      method: 'POST',
+      body: JSON.stringify(req),
+    },
+  );
+}
+
+/**
+ * Fetches current point-in-time extended statistics alongside historical time-series data.
+ */
+export async function getStatistics(
+  profileId: string,
+  options?: { stateId?: string; simTime?: number; maxPoints?: number },
+): Promise<SimulationStatisticsResponse> {
+  const params = new URLSearchParams();
+  if (options?.stateId) {
+    params.set('state_id', options.stateId);
+  }
+  if (options?.simTime !== undefined && options?.simTime !== null) {
+    params.set('sim_time', options.simTime.toString());
+  }
+  if (options?.maxPoints !== undefined && options?.maxPoints !== null) {
+    params.set('max_points', options.maxPoints.toString());
+  }
+  const query = params.toString() ? `?${params.toString()}` : '';
+  return request<SimulationStatisticsResponse>(
+    `/simulation/${encodeURIComponent(profileId)}/statistics${query}`,
+  );
+}
+
 export const api = {
   getHealth,
   getProfiles,
@@ -351,6 +452,11 @@ export const api = {
   generateOrders,
   getSimulationState,
   getTimeline,
+  listCheckpoints,
+  createCheckpoint,
+  branchFromCheckpoint,
+  branchAtTime,
+  getStatistics,
   getEntityDetail,
   getZoneDetail,
   getOrderTimeline,

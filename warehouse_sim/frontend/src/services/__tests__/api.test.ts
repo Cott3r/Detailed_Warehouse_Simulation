@@ -2,7 +2,10 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   api,
   ApiError,
+  branchAtTime,
+  branchFromCheckpoint,
   controlSimulation,
+  createCheckpoint,
   generateOrders,
   getEntityDetail,
   getHealth,
@@ -10,18 +13,24 @@ import {
   getOrderTimeline,
   getProfiles,
   getSimulationState,
+  getStatistics,
   getTimeline,
   getZoneDetail,
+  listCheckpoints,
   loadProfile,
   updateOrdersConfig,
 } from '../api';
 import type {
+  BranchStateResponse,
+  CheckpointResponse,
+  CheckpointSummaryDTO,
   EntityInspectorDetail,
   GenerateOrdersResponse,
   OrderTimelineResponse,
   PIOConfigResponse,
   ProfileWithStatesDTO,
   SimulationControlRequest,
+  SimulationStatisticsResponse,
   TimelineResponse,
   UpdatePIOConfigRequest,
   WarehouseSnapshotPayload,
@@ -688,6 +697,334 @@ describe('REST API Client (src/services/api.ts)', () => {
     ).rejects.toMatchObject({
       status: 422,
       message: 'Unknown SKU item_number: SKU-999',
+    });
+  });
+
+  it('loadProfile sends create_new + master_seed and checkpoint_id branching bodies', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => mockSnapshot,
+    });
+
+    await loadProfile({
+      profile_name: 'default_warehouse',
+      create_new: true,
+      new_state_name: 'Fresh Run',
+      master_seed: 777,
+    });
+
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/profiles/load',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          profile_name: 'default_warehouse',
+          create_new: true,
+          new_state_name: 'Fresh Run',
+          master_seed: 777,
+        }),
+      }),
+    );
+
+    await loadProfile({
+      profile_name: 'default_warehouse',
+      checkpoint_id: 'ckpt-abc',
+      new_state_name: 'Branched Run',
+    });
+
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/profiles/load',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          profile_name: 'default_warehouse',
+          checkpoint_id: 'ckpt-abc',
+          new_state_name: 'Branched Run',
+        }),
+      }),
+    );
+  });
+
+  it('listCheckpoints fetches checkpoints with optional state_id and URI encoding', async () => {
+    const mockCheckpoints: CheckpointSummaryDTO[] = [
+      {
+        checkpoint_id: 'ckpt-1',
+        active_state_id: 'state-1',
+        snapshot_state_id: 'snap-1',
+        checkpoint_name: 'Genesis',
+        checkpoint_type: 'GENESIS',
+        sim_time: 0,
+        event_seq_at_snapshot: 0,
+        state_digest: 'sha256:000',
+        created_at: '2026-11-20T10:00:00Z',
+        parent_checkpoint_id: null,
+      },
+    ];
+
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => mockCheckpoints,
+    });
+
+    const resWithoutState = await listCheckpoints('default_warehouse');
+    expect(resWithoutState).toHaveLength(1);
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/simulation/default_warehouse/checkpoints',
+      expect.any(Object),
+    );
+
+    await api.listCheckpoints('profile a/b', 'state-123');
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/simulation/profile%20a%2Fb/checkpoints?state_id=state-123',
+      expect.any(Object),
+    );
+  });
+
+  it('createCheckpoint posts default empty payload and explicit t=0 payload', async () => {
+    const mockResp: CheckpointResponse = {
+      checkpoint: {
+        checkpoint_id: 'ckpt-manual-0',
+        active_state_id: 'state-1',
+        snapshot_state_id: 'snap-0',
+        checkpoint_name: 'T0 Manual',
+        checkpoint_type: 'MANUAL',
+        sim_time: 0,
+        event_seq_at_snapshot: 0,
+        state_digest: 'sha256:t0',
+        created_at: '2026-11-20T10:01:00Z',
+        parent_checkpoint_id: null,
+      },
+      snapshot: mockSnapshot,
+    };
+
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => mockResp,
+    });
+
+    const defaultRes = await createCheckpoint('default_warehouse');
+    expect(defaultRes.checkpoint.checkpoint_id).toBe('ckpt-manual-0');
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/simulation/default_warehouse/checkpoints',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({}),
+      }),
+    );
+
+    await api.createCheckpoint('profile a', {
+      checkpoint_name: 'T0 Manual',
+      target_sim_time: 0,
+      state_id: 'state-1',
+    });
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/simulation/profile%20a/checkpoints',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          checkpoint_name: 'T0 Manual',
+          target_sim_time: 0,
+          state_id: 'state-1',
+        }),
+      }),
+    );
+  });
+
+  it('branchFromCheckpoint and branchAtTime post to branching routes with URI encoding', async () => {
+    const mockBranchResp: BranchStateResponse = {
+      state: {
+        state_id: 'state-branch',
+        profile_name: 'default_warehouse',
+        state_name: 'Branch Run',
+        sim_time: 120.0,
+        speed_multiplier: 1.0,
+        status: 'PAUSED',
+        hours_of_supply: 2.5,
+        master_seed: 42,
+        state_digest: 'sha256:branch',
+        created_at: '2026-11-20T10:02:00Z',
+        updated_at: '2026-11-20T10:02:00Z',
+        parent_state_id: 'state-1',
+        parent_checkpoint_id: 'ckpt-1',
+        genesis_checkpoint_id: 'ckpt-genesis',
+      },
+      source_checkpoint_id: 'ckpt-1',
+      snapshot: mockSnapshot,
+    };
+
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => mockBranchResp,
+    });
+
+    const ckptBranchRes = await branchFromCheckpoint('profile/1', 'ckpt/9', {
+      new_state_name: 'Branch Run',
+      activate: true,
+    });
+    expect(ckptBranchRes.state.parent_checkpoint_id).toBe('ckpt-1');
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/simulation/profile%2F1/checkpoints/ckpt%2F9/branch',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          new_state_name: 'Branch Run',
+          activate: true,
+        }),
+      }),
+    );
+
+    const timeBranchRes = await branchAtTime('default_warehouse', {
+      target_sim_time: 0,
+      new_state_name: 'Branch @ T0',
+      checkpoint_name: 'Before Wave',
+      activate: false,
+    });
+    expect(timeBranchRes.source_checkpoint_id).toBe('ckpt-1');
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/simulation/default_warehouse/states/branch',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          target_sim_time: 0,
+          new_state_name: 'Branch @ T0',
+          checkpoint_name: 'Before Wave',
+          activate: false,
+        }),
+      }),
+    );
+  });
+
+  it('getStatistics fetches statistics with state_id, sim_time=0, and max_points', async () => {
+    const mockStats: SimulationStatisticsResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'state-1',
+      sim_time: 0,
+      mode: 'REPLAY',
+      current: {
+        high_bay_pallets_total: 80,
+        high_bay_pallets_by_item: { 'SKU-001': 80 },
+        scp_reserve_cases_total: 320,
+        scp_reserve_cases_by_item: { 'SKU-001': 320 },
+        active_repacking_stations: 1,
+        active_tpos: 4,
+        active_picking_stations: 2,
+      },
+      min_sim_time: 0,
+      max_sim_time: 300,
+      series: [
+        {
+          sim_time: 0,
+          scp_reserve_trays: 40,
+          scp_reserve_utilization_pct: 20.0,
+          hours_of_supply: 1.5,
+          high_bay_pallets_total: 80,
+          high_bay_pallets_by_item: { 'SKU-001': 80 },
+          scp_reserve_cases_total: 320,
+          scp_reserve_cases_by_item: { 'SKU-001': 320 },
+          active_repacking_stations: 1,
+          active_tpos: 4,
+          active_picking_stations: 2,
+        },
+      ],
+      markers: [],
+    };
+
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => mockStats,
+    });
+
+    const plainStats = await getStatistics('default_warehouse');
+    expect(plainStats.current.high_bay_pallets_total).toBe(80);
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/simulation/default_warehouse/statistics',
+      expect.any(Object),
+    );
+
+    const parameterized = await api.getStatistics('warehouse a/b', {
+      stateId: 'state-1',
+      simTime: 0,
+      maxPoints: 250,
+    });
+    expect(parameterized.series[0].scp_reserve_cases_by_item?.['SKU-001']).toBe(320);
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/simulation/warehouse%20a%2Fb/statistics?state_id=state-1&sim_time=0&max_points=250',
+      expect.any(Object),
+    );
+  });
+
+  it('propagates ApiError on 404/409/422 across checkpoint, branching, and statistics routes', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 404,
+      statusText: 'Not Found',
+      text: async () =>
+        JSON.stringify({
+          detail: 'Checkpoint ckpt-foreign does not belong to profile default_warehouse.',
+        }),
+    });
+
+    await expect(
+      branchFromCheckpoint('default_warehouse', 'ckpt-foreign'),
+    ).rejects.toMatchObject({
+      status: 404,
+      message: 'Checkpoint ckpt-foreign does not belong to profile default_warehouse.',
+    });
+
+    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 409,
+      statusText: 'Conflict',
+      text: async () =>
+        JSON.stringify({
+          detail: 'State conflict while creating checkpoint.',
+        }),
+    });
+
+    await expect(
+      createCheckpoint('default_warehouse', { checkpoint_name: 'Conflict' }),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: 'State conflict while creating checkpoint.',
+    });
+
+    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 422,
+      statusText: 'Unprocessable Entity',
+      text: async () =>
+        JSON.stringify({
+          detail: 'target_sim_time 9999.0 exceeds state max sim_time 120.0.',
+        }),
+    });
+
+    await expect(
+      branchAtTime('default_warehouse', { target_sim_time: 9999.0 }),
+    ).rejects.toMatchObject({
+      status: 422,
+      message: 'target_sim_time 9999.0 exceeds state max sim_time 120.0.',
+    });
+
+    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 422,
+      statusText: 'Unprocessable Entity',
+      text: async () =>
+        JSON.stringify({
+          detail: 'sim_time must be >= 0.0',
+        }),
+    });
+
+    await expect(
+      getStatistics('default_warehouse', { simTime: -5 }),
+    ).rejects.toMatchObject({
+      status: 422,
+      message: 'sim_time must be >= 0.0',
     });
   });
 });
