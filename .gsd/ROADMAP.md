@@ -11,7 +11,7 @@
   - Active repacking stations count at any time
   - Active transport orders (TPOs) count at any given time
   - Active picking stations count at any given time
-- [ ] **Unified Profile, Savestate & Checkpoint API (`sim_service.py`, `runtime.py`, `routes.py`, `schemas.py`)**: Expose the full hierarchy of warehouse profiles, branched simulation states, and checkpoints (`GET /api/profiles`), support explicitly creating a brand-new `t = 0` savestate from any profile, switching between any saved state or warehouse, saving checkpoints at live or replay `sim_time`, loading/branching from any checkpoint, and serving the extended time-series statistics via `/timeline` and snapshot/statistics payloads.
+- [x] **Unified Profile, Savestate & Checkpoint API (`sim_service.py`, `runtime.py`, `routes.py`, `schemas.py`)**: Expose the full hierarchy of warehouse profiles, branched simulation states, and checkpoints (`GET /api/profiles`), support explicitly creating a brand-new `t = 0` savestate from any profile, switching between any saved state or warehouse, saving checkpoints at live or replay `sim_time`, loading/branching from any checkpoint, and serving the extended time-series statistics via `/timeline` and snapshot/statistics payloads.
 - [ ] **Frontend Profile/State/Checkpoint Selector, Save/Branch Controls & Statistics UI (`ControlHeader.tsx`, `ReplayTimeline.tsx`, `useSimStore.ts`)**: Upgrade the profile selection UI to display profiles, states, and branching checkpoints together (allowing switching between any warehouse, state, or checkpoint, plus creating a brand-new `t = 0` savestate from any profile), provide intuitive Save Checkpoint / Branch Checkpoint controls in live and replay modes, and display the 5 new time-series statistics (per-item & total High Bay pallets, per-item & total SCP Reserve cases, active repacking stations, active TPOs, active picking stations) in the frontend UI.
 - [ ] **Tests & Build Verification**: Comprehensive backend `pytest` unit/integration tests and frontend Vitest, `tsc --noEmit`, and `vite build` verification with zero regressions.
 
@@ -25,7 +25,7 @@
 **Objective**: Extend `SimulationState`, `SimulationCheckpoint`, and `TelemetrySample` schemas and SQLite auto-migrations in `models.py` and `database.py` to store branch lineage (`parent_state_id`, `parent_checkpoint_id`) and the 5 required statistics series (per-item & total High Bay pallets, per-item & total SCP Reserve cases, active repacking stations, active TPOs, active picking stations); update `MovementRecorder`, `StateRepository`, and `SCPEngine` so statistics are recorded accurately across simulation events and historical `MovementLog`/`TelemetrySample` data is cloned when branching from any checkpoint or timestamp `t`.
 
 ### Phase 2: Service Facade & FastAPI Endpoints for Checkpoints, Branching & Statistics
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 **Objective**: Extend `SimulationManager`, `ProfileRunner`, `RunnerRegistry`, and FastAPI routes/schemas (`GET /api/profiles`, `POST /api/profiles/load`, `POST /api/simulation/{profile_id}/control`, `GET /api/simulation/{profile_id}/timeline`, and state/checkpoint endpoints) to support creating a brand-new `t = 0` savestate from any profile, switching between any profile or state, saving a checkpoint at current or historical `sim_time`, branching/loading from any checkpoint, and returning full per-item and aggregate statistics series.
 
 ### Phase 3: Frontend Unified Profile/State/Checkpoint Selector & Save/Branch Controls
