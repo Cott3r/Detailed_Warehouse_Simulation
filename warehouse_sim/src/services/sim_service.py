@@ -364,6 +364,26 @@ class SimulationManager:
         if self._engine is not None:
             self._config = self._engine.config
 
+    @staticmethod
+    def _require_non_snapshot_state(uow: UnitOfWork, state_id: UUID) -> SimulationState:
+        """Fetches a SimulationState by ID, rejecting internal checkpoint snapshots."""
+        st = uow.states.get_by_id(state_id)
+        if st is None or st.is_checkpoint_snapshot:
+            raise StateNotFoundError(f"State {state_id} not found.")
+        return st
+
+    @classmethod
+    def _load_non_snapshot_state_and_config(
+        cls, uow: UnitOfWork, state_id: UUID
+    ) -> tuple[SimulationState, str, WarehouseConfig]:
+        """Fetches a non-snapshot SimulationState along with its profile name and WarehouseConfig."""
+        st = cls._require_non_snapshot_state(uow, state_id)
+        prof = uow.profiles.get_by_id(st.profile_id)
+        if prof is None:
+            raise ProfileNotFoundError(f"Profile {st.profile_id} not found.")
+        cfg = WarehouseConfig.model_validate(yaml.safe_load(prof.config_yaml))
+        return st, prof.profile_name, cfg
+
     # -------------------------------------------------------------------------
     # Snapshot Builder (Internal)
     # -------------------------------------------------------------------------
@@ -604,29 +624,75 @@ class SimulationManager:
                 )
                 return _state_to_summary_dto(st, profile_name)
 
-    def save_state(self, checkpoint_name: Optional[str] = None) -> CheckpointSummaryDTO:
-        """Flushes current state and creates an isolated MANUAL SimulationCheckpoint snapshot."""
-        if self.is_running:
+    def save_state(
+        self,
+        checkpoint_name: Optional[str] = None,
+        target_sim_time: Optional[float] = None,
+        state_id: Optional[UUID] = None,
+    ) -> CheckpointSummaryDTO:
+        """Flushes current or historical state and creates an isolated MANUAL SimulationCheckpoint."""
+        target_active = state_id is None or state_id == self._active_state_id
+        if target_active and self.is_running:
             self.pause()
 
         with self._lock:
-            if self._active_state_id is None or self._engine is None:
-                raise StateNotFoundError("No active state initialized.")
+            target_active = state_id is None or state_id == self._active_state_id
+            if target_active:
+                if self._active_state_id is None or self._engine is None:
+                    raise StateNotFoundError("No active state initialized.")
 
-            ckpt_name = checkpoint_name or f"MANUAL-{int(self._engine.clock.sim_time)}"
-            ckpt = self._engine.create_checkpoint(ckpt_name, CheckpointType.MANUAL)
+                ref_time = (
+                    target_sim_time
+                    if target_sim_time is not None
+                    else self._engine.clock.sim_time
+                )
+                ckpt_name = checkpoint_name or f"MANUAL-{int(ref_time)}"
+                if target_sim_time is None:
+                    ckpt = self._engine.create_checkpoint(ckpt_name, CheckpointType.MANUAL)
+                else:
+                    ckpt = self._engine.create_checkpoint_at_time(
+                        ckpt_name,
+                        target_sim_time=target_sim_time,
+                        checkpoint_type=CheckpointType.MANUAL,
+                    )
 
-            with self.db.unit_of_work() as uow:
-                st = uow.states.get_by_id(self._active_state_id)
-                if st is not None:
-                    self._cached_metrics = self._build_metrics_snapshot_in_uow(
-                        uow, st, self._config, self._engine.clock.status, self._engine.clock.speed_multiplier
-                    )
-                    self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
-                        uow, st.id, st.sim_time, mode="LIVE"
-                    )
+                with self.db.unit_of_work() as uow:
+                    st = uow.states.get_by_id(self._active_state_id)
+                    if st is not None:
+                        self._cached_metrics = self._build_metrics_snapshot_in_uow(
+                            uow, st, self._config, self._engine.clock.status, self._engine.clock.speed_multiplier
+                        )
+                        self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
+                            uow, st.id, st.sim_time, mode="LIVE"
+                        )
+            else:
+                with self.db.unit_of_work() as uow:
+                    st, _, cfg = self._load_non_snapshot_state_and_config(uow, state_id)
+                    st_sim_time = st.sim_time
+
+                temp_engine = SCPEngine(state_id, cfg, self.db)
+                ref_time = target_sim_time if target_sim_time is not None else st_sim_time
+                ckpt_name = checkpoint_name or f"MANUAL-{int(ref_time)}"
+                ckpt = temp_engine.create_checkpoint_at_time(
+                    ckpt_name,
+                    target_sim_time=target_sim_time,
+                    checkpoint_type=CheckpointType.MANUAL,
+                )
 
             return _checkpoint_to_summary_dto(ckpt)
+
+    def create_checkpoint(
+        self,
+        checkpoint_name: Optional[str] = None,
+        target_sim_time: Optional[float] = None,
+        state_id: Optional[UUID] = None,
+    ) -> CheckpointSummaryDTO:
+        """Creates a MANUAL checkpoint at live or historical sim_time (delegates to save_state)."""
+        return self.save_state(
+            checkpoint_name=checkpoint_name,
+            target_sim_time=target_sim_time,
+            state_id=state_id,
+        )
 
     def resume_state(self, state_id: UUID) -> StateSummaryDTO:
         """Loads an existing SimulationState from SQLite and rebuilds the exact event queue and PRNG state."""
@@ -635,16 +701,9 @@ class SimulationManager:
 
         with self._lock:
             with self.db.unit_of_work() as uow:
-                state = uow.states.get_by_id(state_id)
-                if state is None or state.is_checkpoint_snapshot:
-                    raise StateNotFoundError(f"State {state_id} not found.")
-
-                profile = uow.profiles.get_by_id(state.profile_id)
-                if profile is None:
-                    raise ProfileNotFoundError(f"Profile {state.profile_id} not found.")
-
-                config = WarehouseConfig.model_validate(yaml.safe_load(profile.config_yaml))
-                profile_name = profile.profile_name
+                state, profile_name, config = self._load_non_snapshot_state_and_config(
+                    uow, state_id
+                )
                 speed_multiplier = state.speed_multiplier
                 status = state.status
 
@@ -666,6 +725,94 @@ class SimulationManager:
                 self._cached_snapshot = self.recorder.reconstruct_snapshot_at(
                     uow, st.id, st.sim_time, mode="LIVE"
                 )
+                return _state_to_summary_dto(st, profile_name)
+
+    def branch_from_checkpoint(
+        self,
+        checkpoint_id: UUID,
+        new_state_name: Optional[str] = None,
+        activate: bool = True,
+    ) -> StateSummaryDTO:
+        """Non-destructively creates an isolated SimulationState branched from checkpoint_id."""
+        if activate and self.is_running:
+            self.pause()
+
+        with self._lock:
+            with self.db.unit_of_work() as uow:
+                ckpt = uow.states.get_checkpoint(checkpoint_id)
+                if ckpt is None:
+                    raise CheckpointNotFoundError(
+                        f"Checkpoint {checkpoint_id} not found."
+                    )
+
+                src_state = self._require_non_snapshot_state(uow, ckpt.active_state_id)
+                prof = uow.profiles.get_by_id(src_state.profile_id)
+                if prof is None:
+                    raise ProfileNotFoundError(
+                        f"Profile {src_state.profile_id} not found."
+                    )
+
+                branched = uow.states.branch_from_checkpoint(
+                    checkpoint_id, new_state_name=new_state_name
+                )
+                branched_id = branched.id
+                profile_name = prof.profile_name
+
+            if activate:
+                return self.resume_state(branched_id)
+
+            with self.db.unit_of_work() as uow:
+                st = self._require_non_snapshot_state(uow, branched_id)
+                return _state_to_summary_dto(st, profile_name)
+
+    def branch_at_time(
+        self,
+        target_sim_time: float,
+        new_state_name: Optional[str] = None,
+        checkpoint_name: Optional[str] = None,
+        state_id: Optional[UUID] = None,
+        activate: bool = True,
+    ) -> StateSummaryDTO:
+        """Non-destructively branches into a new SimulationState at target_sim_time in [0.0, state.sim_time]."""
+        if (activate or state_id is None or state_id == self._active_state_id) and self.is_running:
+            self.pause()
+
+        with self._lock:
+            target_sid = state_id or self._active_state_id
+            if target_sid is None:
+                raise StateNotFoundError(
+                    "No active state initialized and no state_id provided."
+                )
+
+            if target_sid == self._active_state_id and self._engine is not None:
+                branched = self._engine.branch_at_time(
+                    target_sim_time,
+                    new_state_name=new_state_name,
+                    checkpoint_name=checkpoint_name,
+                )
+                profile_name = self._active_profile_name or ""
+            else:
+                with self.db.unit_of_work() as uow:
+                    _, profile_name, cfg = self._load_non_snapshot_state_and_config(
+                        uow, target_sid
+                    )
+
+                temp_engine = SCPEngine(target_sid, cfg, self.db)
+                branched = temp_engine.branch_at_time(
+                    target_sim_time,
+                    new_state_name=new_state_name,
+                    checkpoint_name=checkpoint_name,
+                )
+
+            branched_id = branched.id
+            if activate:
+                return self.resume_state(branched_id)
+
+            with self.db.unit_of_work() as uow:
+                st = self._require_non_snapshot_state(uow, branched_id)
+                if not profile_name:
+                    prof = uow.profiles.get_by_id(st.profile_id)
+                    profile_name = prof.profile_name if prof else "unknown"
                 return _state_to_summary_dto(st, profile_name)
 
     def list_states(self, profile_name: Optional[str] = None) -> list[StateSummaryDTO]:
@@ -701,9 +848,7 @@ class SimulationManager:
                 raise StateNotFoundError("No active state initialized and no state_id provided.")
 
             with self.db.unit_of_work() as uow:
-                st = uow.states.get_by_id(sid)
-                if st is None:
-                    raise StateNotFoundError(f"State {sid} not found.")
+                self._require_non_snapshot_state(uow, sid)
 
                 ckpts = uow.states.list_checkpoints(sid)
                 return [_checkpoint_to_summary_dto(c) for c in ckpts]
@@ -1346,15 +1491,7 @@ class SimulationManager:
 
         # Non-active state query (read-only)
         with self.db.unit_of_work() as uow:
-            st = uow.states.get_by_id(state_id)
-            if st is None:
-                raise StateNotFoundError(f"State {state_id} not found.")
-
-            prof = uow.profiles.get_by_id(st.profile_id)
-            if prof is None:
-                raise ProfileNotFoundError(f"Profile {st.profile_id} not found.")
-
-            cfg = WarehouseConfig.model_validate(yaml.safe_load(prof.config_yaml))
+            st, _, cfg = self._load_non_snapshot_state_and_config(uow, state_id)
             return self._build_metrics_snapshot_in_uow(uow, st, cfg, st.status, st.speed_multiplier)
 
     def get_snapshot(
@@ -1374,9 +1511,7 @@ class SimulationManager:
 
         with self._lock:
             with self.db.unit_of_work() as uow:
-                st = uow.states.get_by_id(target_state_id)
-                if st is None:
-                    raise StateNotFoundError(f"State {target_state_id} not found.")
+                st = self._require_non_snapshot_state(uow, target_state_id)
 
                 target_sim_time = float(st.sim_time) if sim_time is None else float(sim_time)
                 snapshot = self.recorder.reconstruct_snapshot_at(
@@ -1396,11 +1531,45 @@ class SimulationManager:
 
         with self._lock:
             with self.db.unit_of_work() as uow:
-                st = uow.states.get_by_id(target_state_id)
-                if st is None:
-                    raise StateNotFoundError(f"State {target_state_id} not found.")
+                self._require_non_snapshot_state(uow, target_state_id)
 
                 return self.recorder.get_timeline_response(uow, target_state_id, max_points=max_points)
+
+    def get_extended_statistics(
+        self,
+        state_id: Optional[UUID] = None,
+        sim_time: Optional[float] = None,
+        max_points: int = 500,
+    ) -> SimulationStatisticsDTO:
+        """Returns combined LIVE/REPLAY extended statistics snapshot and full historical timeline."""
+        target_state_id = state_id or self._active_state_id
+        if target_state_id is None:
+            raise StateNotFoundError("No active state initialized and no state_id provided.")
+
+        if sim_time is not None and float(sim_time) < 0.0:
+            raise InvalidRewindTargetError(
+                f"Target sim_time {sim_time} cannot be negative."
+            )
+
+        mode: Literal["LIVE", "REPLAY"] = "REPLAY" if sim_time is not None else "LIVE"
+        with self._lock:
+            snapshot = self.get_snapshot(
+                state_id=target_state_id,
+                sim_time=sim_time,
+                mode=mode,
+            )
+            timeline = self.get_timeline(
+                state_id=target_state_id,
+                max_points=max_points,
+            )
+            return SimulationStatisticsDTO(
+                profile_name=snapshot.profile_name,
+                state_id=snapshot.state_id,
+                sim_time=snapshot.sim_time,
+                mode=mode,
+                current=snapshot.extended_statistics,
+                timeline=timeline,
+            )
 
     def get_zone_detail(
         self,
@@ -1492,9 +1661,7 @@ class SimulationManager:
 
         with self._lock:
             with self.db.unit_of_work() as uow:
-                st = uow.states.get_by_id(target_state_id)
-                if st is None:
-                    raise StateNotFoundError(f"State {target_state_id} not found.")
+                st = self._require_non_snapshot_state(uow, target_state_id)
 
                 if sim_time is not None:
                     T = min(float(sim_time), float(st.sim_time))
@@ -1896,9 +2063,7 @@ class SimulationManager:
 
         with self._lock:
             with self.db.unit_of_work() as uow:
-                st = uow.states.get_by_id(target_state_id)
-                if st is None:
-                    raise StateNotFoundError(f"State {target_state_id} not found.")
+                st = self._require_non_snapshot_state(uow, target_state_id)
 
                 current_sim_time = float(st.sim_time)
                 profile_id_str = self._active_profile_name or st.state_name
