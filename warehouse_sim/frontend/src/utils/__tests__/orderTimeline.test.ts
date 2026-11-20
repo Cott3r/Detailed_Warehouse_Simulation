@@ -1,11 +1,15 @@
 import { describe, it, expect } from 'vitest';
 import {
+  MIN_ROW_HEIGHT_PX,
+  STAGE_LANE_ORDER,
   STAGE_VISUAL_META,
+  computeOrderRowLayout,
   computeStageSegmentStyle,
   computeTimelineBounds,
   filterOrdersForDisplay,
   formatDuration,
   formatTimelineTime,
+  getStageBarTestId,
   timeToPercent,
 } from '../orderTimeline';
 import type { OrderLifecycleStage, OrderTimelineItem } from '../../types/warehouse';
@@ -289,6 +293,273 @@ describe('orderTimeline utilities', () => {
       expect(filterOrdersForDisplay(orders, '  pio-2026-002 ').map((o) => o.pio_id)).toEqual(['2']);
       expect(filterOrdersForDisplay(orders, 'robot-01').map((o) => o.pio_id)).toEqual(['1']);
       expect(filterOrdersForDisplay(orders, 'NONEXISTENT')).toEqual([]);
+    });
+  });
+
+  describe('computeOrderRowLayout', () => {
+    const bounds = { minTime: 0, maxTime: 240, span: 240, ticks: [0, 60, 120, 180, 240] };
+
+    it('orders visible stages by STAGE_LANE_ORDER, excludes PENDING, and assigns non-overlapping sub-lanes', () => {
+      expect(STAGE_LANE_ORDER).toEqual([
+        'PLANNED',
+        'REPACKING',
+        'PICKING',
+        'SHIPPING',
+        'SHIPPED',
+        'BLOCKED',
+      ]);
+
+      const outOfOrder = makeOrder({
+        pio_id: 'pio-ordered',
+        pio_number: 'PIO-001',
+        stages: [
+          { stage: 'BLOCKED', status: 'BLOCKED', start_sim_time: 75, end_sim_time: null, duration_s: null },
+          { stage: 'SHIPPED', status: 'COMPLETED', start_sim_time: 140, end_sim_time: 160, duration_s: 20 },
+          { stage: 'SHIPPING', status: 'PENDING', start_sim_time: null, end_sim_time: null, duration_s: null },
+          { stage: 'PICKING', status: 'COMPLETED', start_sim_time: 50, end_sim_time: 120, duration_s: 70 },
+          { stage: 'SHIPPING', status: 'COMPLETED', start_sim_time: 120, end_sim_time: 140, duration_s: 20 },
+          { stage: 'REPACKING', status: 'COMPLETED', start_sim_time: 20, end_sim_time: 50, duration_s: 30 },
+          { stage: 'PLANNED', status: 'COMPLETED', start_sim_time: 0, end_sim_time: 20, duration_s: 20 },
+        ],
+      });
+
+      const layout = computeOrderRowLayout(outOfOrder, bounds, 160);
+
+      expect(layout.laneCount).toBe(6);
+      expect(layout.lanes.map((lane) => lane.stage.stage)).toEqual([
+        'PLANNED',
+        'REPACKING',
+        'PICKING',
+        'SHIPPING',
+        'SHIPPED',
+        'BLOCKED',
+      ]);
+      expect(layout.lanes.map((lane) => lane.laneIndex)).toEqual([0, 1, 2, 3, 4, 5]);
+
+      for (let i = 1; i < layout.lanes.length; i++) {
+        const prev = layout.lanes[i - 1];
+        const next = layout.lanes[i];
+        expect(next.topPx).toBeGreaterThanOrEqual(prev.topPx + prev.heightPx);
+      }
+    });
+
+    it('assigns separate sub-lanes, unique keys, test IDs, and labels for multi-instance REPACKING, PICKING, and SHIPPING stages', () => {
+      const multiInstanceOrder = makeOrder({
+        pio_id: 'pio-multi',
+        pio_number: 'PIO-001',
+        stages: [
+          {
+            stage: 'PLANNED',
+            status: 'COMPLETED',
+            start_sim_time: 0,
+            end_sim_time: 10,
+            duration_s: 10,
+          },
+          {
+            stage: 'REPACKING',
+            status: 'COMPLETED',
+            start_sim_time: 10,
+            end_sim_time: 40,
+            duration_s: 30,
+            instance_id: 'RPO-000001',
+            label: 'RPO-000001',
+            entity_id: 'rpo-1',
+            entity_code: 'RPO-000001',
+          },
+          {
+            stage: 'REPACKING',
+            status: 'ACTIVE',
+            start_sim_time: 20,
+            end_sim_time: null,
+            duration_s: null,
+            instance_id: 'RPO-000002',
+            label: '  ',
+            entity_id: 'rpo-2',
+            entity_code: 'RPO-000002',
+          },
+          {
+            stage: 'REPACKING',
+            status: 'COMPLETED',
+            start_sim_time: 30,
+            end_sim_time: 55,
+            duration_s: 25,
+          },
+          {
+            stage: 'PICKING',
+            status: 'COMPLETED',
+            start_sim_time: 45,
+            end_sim_time: 70,
+            duration_s: 25,
+          },
+          {
+            stage: 'PICKING',
+            status: 'ACTIVE',
+            start_sim_time: 70,
+            end_sim_time: null,
+            duration_s: null,
+          },
+          {
+            stage: 'SHIPPING',
+            status: 'COMPLETED',
+            start_sim_time: 80,
+            end_sim_time: 100,
+            duration_s: 20,
+            instance_id: 'TPO-000010',
+            label: 'TPO-000010',
+          },
+          {
+            stage: 'SHIPPING',
+            status: 'ACTIVE',
+            start_sim_time: 90,
+            end_sim_time: null,
+            duration_s: null,
+            instance_id: 'TPO-000011',
+            label: 'TPO-000011',
+          },
+        ],
+      });
+
+      const layout = computeOrderRowLayout(multiInstanceOrder, bounds, 120);
+      expect(layout.laneCount).toBe(8);
+
+      const reactKeys = layout.lanes.map((l) => l.reactKey);
+      const testIds = layout.lanes.map((l) => l.testId);
+      expect(new Set(reactKeys).size).toBe(8);
+      expect(new Set(testIds).size).toBe(8);
+
+      const repackingLanes = layout.lanes.filter((l) => l.stage.stage === 'REPACKING');
+      expect(repackingLanes.map((l) => l.laneIndex)).toEqual([1, 2, 3]);
+      expect(repackingLanes.map((l) => l.occurrenceIndex)).toEqual([0, 1, 2]);
+      expect(repackingLanes.map((l) => l.stageInstanceCount)).toEqual([3, 3, 3]);
+      expect(repackingLanes.map((l) => l.testId)).toEqual([
+        'order-stage-bar-PIO-001-REPACKING-RPO-000001',
+        'order-stage-bar-PIO-001-REPACKING-RPO-000002',
+        'order-stage-bar-PIO-001-REPACKING-3',
+      ]);
+      expect(repackingLanes.map((l) => l.barLabel)).toEqual([
+        'RPO-000001',
+        'RPO-000002',
+        'Repack',
+      ]);
+
+      const pickingLanes = layout.lanes.filter((l) => l.stage.stage === 'PICKING');
+      expect(pickingLanes.map((l) => l.testId)).toEqual([
+        'order-stage-bar-PIO-001-PICKING-1',
+        'order-stage-bar-PIO-001-PICKING-2',
+      ]);
+      expect(pickingLanes.map((l) => l.barLabel)).toEqual(['Pick', 'Pick']);
+
+      const shippingLanes = layout.lanes.filter((l) => l.stage.stage === 'SHIPPING');
+      expect(shippingLanes.map((l) => l.testId)).toEqual([
+        'order-stage-bar-PIO-001-SHIPPING-TPO-000010',
+        'order-stage-bar-PIO-001-SHIPPING-TPO-000011',
+      ]);
+
+      for (let i = 1; i < layout.lanes.length; i++) {
+        expect(layout.lanes[i].topPx).toBeGreaterThanOrEqual(
+          layout.lanes[i - 1].topPx + layout.lanes[i - 1].heightPx,
+        );
+      }
+    });
+
+    it('preserves legacy single-instance data-testid even when instance_id is present', () => {
+      const singleInstanceWithId = makeOrder({
+        pio_number: 'PIO-001',
+        stages: [
+          {
+            stage: 'REPACKING',
+            status: 'COMPLETED',
+            start_sim_time: 10,
+            end_sim_time: 40,
+            duration_s: 30,
+            instance_id: 'RPO-000001',
+            label: 'RPO-000001',
+          },
+        ],
+      });
+
+      const layout = computeOrderRowLayout(singleInstanceWithId, bounds, 100);
+      expect(layout.laneCount).toBe(1);
+      expect(layout.lanes[0].testId).toBe('order-stage-bar-PIO-001-REPACKING');
+      expect(layout.lanes[0].barLabel).toBe('RPO-000001');
+      expect(
+        getStageBarTestId('PIO-001', singleInstanceWithId.stages[0], 0, 1),
+      ).toBe('order-stage-bar-PIO-001-REPACKING');
+      expect(
+        getStageBarTestId('PIO-001', singleInstanceWithId.stages[0], 0, 2),
+      ).toBe('order-stage-bar-PIO-001-REPACKING-RPO-000001');
+    });
+
+    it('guards duplicate instance_ids in malformed inputs without React key or testId collisions', () => {
+      const duplicateIdOrder = makeOrder({
+        pio_id: 'pio-dup',
+        pio_number: 'PIO-009',
+        stages: [
+          {
+            stage: 'REPACKING',
+            status: 'COMPLETED',
+            start_sim_time: 10,
+            end_sim_time: 20,
+            duration_s: 10,
+            instance_id: 'RPO-DUP',
+          },
+          {
+            stage: 'REPACKING',
+            status: 'COMPLETED',
+            start_sim_time: 20,
+            end_sim_time: 30,
+            duration_s: 10,
+            instance_id: 'RPO-DUP',
+          },
+        ],
+      });
+
+      const layout = computeOrderRowLayout(duplicateIdOrder, bounds, 50);
+      expect(layout.laneCount).toBe(2);
+      expect(new Set(layout.lanes.map((l) => l.reactKey)).size).toBe(2);
+      expect(new Set(layout.lanes.map((l) => l.testId)).size).toBe(2);
+    });
+
+    it('scales rowHeightPx monotonically with laneCount and enforces MIN_ROW_HEIGHT_PX for 0 or 1 lanes', () => {
+      const zeroLaneOrder = makeOrder({ stages: [] });
+      const oneLaneOrder = makeOrder({
+        stages: [{ stage: 'PLANNED', status: 'COMPLETED', start_sim_time: 0, end_sim_time: 10, duration_s: 10 }],
+      });
+      const twoLaneOrder = makeOrder({
+        stages: [
+          { stage: 'PLANNED', status: 'COMPLETED', start_sim_time: 0, end_sim_time: 10, duration_s: 10 },
+          { stage: 'PICKING', status: 'ACTIVE', start_sim_time: 10, end_sim_time: null, duration_s: null },
+        ],
+      });
+      const threeLaneOrder = makeOrder({
+        stages: [
+          { stage: 'PLANNED', status: 'COMPLETED', start_sim_time: 0, end_sim_time: 10, duration_s: 10 },
+          { stage: 'REPACKING', status: 'COMPLETED', start_sim_time: 10, end_sim_time: 30, duration_s: 20 },
+          { stage: 'PICKING', status: 'ACTIVE', start_sim_time: 30, end_sim_time: null, duration_s: null },
+        ],
+      });
+      const fourLaneOrder = makeOrder({
+        stages: [
+          { stage: 'PLANNED', status: 'COMPLETED', start_sim_time: 0, end_sim_time: 10, duration_s: 10 },
+          { stage: 'REPACKING', status: 'COMPLETED', start_sim_time: 10, end_sim_time: 30, duration_s: 20 },
+          { stage: 'PICKING', status: 'COMPLETED', start_sim_time: 30, end_sim_time: 60, duration_s: 30 },
+          { stage: 'SHIPPING', status: 'ACTIVE', start_sim_time: 60, end_sim_time: null, duration_s: null },
+        ],
+      });
+
+      const h0 = computeOrderRowLayout(zeroLaneOrder, bounds, 100);
+      const h1 = computeOrderRowLayout(oneLaneOrder, bounds, 100);
+      const h2 = computeOrderRowLayout(twoLaneOrder, bounds, 100);
+      const h3 = computeOrderRowLayout(threeLaneOrder, bounds, 100);
+      const h4 = computeOrderRowLayout(fourLaneOrder, bounds, 100);
+
+      expect(h0.laneCount).toBe(0);
+      expect(h0.rowHeightPx).toBe(MIN_ROW_HEIGHT_PX);
+      expect(h1.laneCount).toBe(1);
+      expect(h1.rowHeightPx).toBe(MIN_ROW_HEIGHT_PX);
+      expect(h2.rowHeightPx).toBeGreaterThan(h1.rowHeightPx);
+      expect(h3.rowHeightPx).toBeGreaterThan(h2.rowHeightPx);
+      expect(h4.rowHeightPx).toBeGreaterThan(h3.rowHeightPx);
     });
   });
 });

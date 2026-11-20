@@ -463,4 +463,76 @@ describe('Warehouse TypeScript Data Contracts', () => {
     expect(response.orders[0].stages).toHaveLength(2);
     expect(response.counts_by_stage.PICKING).toBe(1);
   });
+
+  it('supports backward-compatible 5-field stages and multi-instance OrderTimelineStage metadata', () => {
+    const legacyStage: OrderTimelineStage = {
+      stage: 'REPACKING',
+      status: 'COMPLETED',
+      start_sim_time: 10,
+      end_sim_time: 40,
+      duration_s: 30,
+    };
+
+    const minimalStage: OrderTimelineStage = {
+      stage: 'SHIPPING',
+      status: 'PENDING',
+    };
+
+    const multiInstanceStages: OrderTimelineStage[] = [
+      legacyStage,
+      minimalStage,
+      {
+        stage: 'REPACKING',
+        status: 'COMPLETED',
+        start_sim_time: 12,
+        end_sim_time: 42,
+        duration_s: 30,
+        instance_id: 'RPO-000001',
+        label: 'RPO-000001',
+        entity_id: 'rpo-uuid-1',
+        entity_code: 'RPO-000001',
+      },
+      {
+        stage: 'REPACKING',
+        status: 'ACTIVE',
+        start_sim_time: 18,
+        end_sim_time: null,
+        duration_s: null,
+        instance_id: 'RPO-000002',
+        label: 'RPO-000002',
+        entity_id: 'rpo-uuid-2',
+        entity_code: 'RPO-000002',
+      },
+      {
+        stage: 'SHIPPING',
+        status: 'COMPLETED',
+        start_sim_time: 80,
+        end_sim_time: 95,
+        duration_s: 15,
+        instance_id: null,
+        label: null,
+        entity_id: null,
+        entity_code: null,
+      },
+    ];
+
+    const pioDetail: EntityInspectorDetail = {
+      entity_id: 'pio-1',
+      entity_type: 'PIO',
+      name: 'PIO-00001',
+      status: 'IN_PROGRESS',
+      general_info: { pio_number: 'PIO-00001' },
+      order_lineage: {
+        created_sim_time: 0,
+        planned_start_time: 15,
+        linked_rpo_count: 2,
+      },
+    };
+
+    expect(legacyStage.instance_id).toBeUndefined();
+    expect(multiInstanceStages[2].instance_id).toBe('RPO-000001');
+    expect(multiInstanceStages[2].entity_code).toBe('RPO-000001');
+    expect(multiInstanceStages[4].label).toBeNull();
+    expect(pioDetail.order_lineage?.linked_rpo_count).toBe(2);
+  });
 });
