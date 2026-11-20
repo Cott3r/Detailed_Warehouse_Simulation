@@ -19,8 +19,13 @@ from warehouse_sim.src.models import (
     LoadingUnitItem,
     OrderStatus,
     PickingOrder,
+    PickingOrderLine,
+    RepackingOrder,
+    SimulationEventRecord,
     SimulationRunStatus,
+    StationType,
     StorageAreaType,
+    TransportOrder,
 )
 from warehouse_sim.src.services.sim_service import (
     CheckpointNotFoundError,
@@ -623,4 +628,520 @@ class TestConcurrencyAndBackgroundLoop:
 
         snapshot = loaded_manager.get_snapshot()
         assert snapshot.run_status == "PAUSED"
+
+
+# =============================================================================
+# 6. Multi-Instance Order Timeline Tests
+# =============================================================================
+
+
+class TestOrderTimelineMultiInstance:
+    @staticmethod
+    def _seed_context(mgr: SimulationManager, sim_time: float):
+        state_id = mgr._active_state_id
+        assert state_id is not None
+        with mgr.db.unit_of_work() as uow:
+            st = uow.states.get_by_id(state_id)
+            assert st is not None
+            st.sim_time = sim_time
+            uow.session.add(st)
+            items = uow.inventory.get_items(state_id)
+            pkv = uow.inventory.get_packaging_versions(state_id, items[0].id)[0]
+            aid = uow.inventory.get_loading_aids(state_id)[0]
+            cub = uow.inventory.get_cubatures(state_id)[0]
+            stations = uow.stations.get_stations(state_id)
+            repack_stations = [
+                s for s in stations if s.station_type == StationType.REPACKING
+            ]
+            pick_stations = [
+                s for s in stations if s.station_type == StationType.PICKING
+            ]
+            return state_id, items[0], pkv, aid, cub, repack_stations, pick_stations
+
+    def test_overlapping_completed_rpos_emit_separate_repacking_stages(
+        self, loaded_manager: SimulationManager
+    ):
+        state_id, item, pkv, aid, cub, repack_stations, pick_stations = (
+            self._seed_context(loaded_manager, sim_time=80.0)
+        )
+        rs1 = repack_stations[0]
+        rs2 = repack_stations[1] if len(repack_stations) > 1 else repack_stations[0]
+        ps1 = pick_stations[0]
+
+        with loaded_manager.db.unit_of_work() as uow:
+            pio = PickingOrder(
+                state_id=state_id,
+                pio_number="PIO-9001",
+                target_station_id=ps1.id,
+                target_cubature_id=cub.id,
+                status=OrderStatus.IN_PROGRESS,
+                total_cases_required=16,
+                total_cases_picked=4,
+                planned_start_time=10.0,
+                planned_finish_time=100.0,
+                latest_finish_time=200.0,
+                actual_start_time=68.0,
+            )
+            uow.orders.save_picking_order(pio)
+            uow.orders.save_picking_order_line(
+                PickingOrderLine(
+                    state_id=state_id,
+                    pio_id=pio.id,
+                    item_id=item.id,
+                    pkv_id=pkv.id,
+                    cases_required=16,
+                    sequence_index=0,
+                )
+            )
+            uow.states.save_event(
+                SimulationEventRecord(
+                    state_id=state_id,
+                    sequence_id=1,
+                    sim_time=0.0,
+                    event_type="PIO_BATCH_GENERATED",
+                    payload_json=json.dumps({"order_numbers": ["PIO-9001"]}),
+                )
+            )
+
+            rpo1 = RepackingOrder(
+                state_id=state_id,
+                rpo_number="RPO-9001",
+                item_id=item.id,
+                pkv_id=pkv.id,
+                target_station_id=rs1.id,
+                target_loading_aid_id=aid.id,
+                target_cubature_id=cub.id,
+                layers_to_repack=1,
+                cases_to_yield=8,
+                layers_completed=1,
+                status=OrderStatus.COMPLETED,
+                planned_start_time=10.0,
+                planned_finish_time=40.0,
+                latest_finish_time=100.0,
+                actual_start_time=10.0,
+                actual_finish_time=40.0,
+            )
+            rpo2 = RepackingOrder(
+                state_id=state_id,
+                rpo_number="RPO-9002",
+                item_id=item.id,
+                pkv_id=pkv.id,
+                target_station_id=rs2.id,
+                target_loading_aid_id=aid.id,
+                target_cubature_id=cub.id,
+                layers_to_repack=1,
+                cases_to_yield=8,
+                layers_completed=1,
+                status=OrderStatus.COMPLETED,
+                planned_start_time=20.0,
+                planned_finish_time=65.0,
+                latest_finish_time=120.0,
+                actual_start_time=25.0,
+                actual_finish_time=65.0,
+            )
+            uow.orders.save_repacking_order(rpo1)
+            uow.orders.save_repacking_order(rpo2)
+
+            for idx, rpo in enumerate((rpo1, rpo2), start=1):
+                uow.orders.save_transport_order(
+                    TransportOrder(
+                        state_id=state_id,
+                        tpo_number=f"TPO-90{idx}",
+                        related_rpo_id=rpo.id,
+                        related_pio_id=pio.id,
+                        source_zone="HIGH_BAY_RESERVE",
+                        target_zone=rs1.station_code if idx == 1 else rs2.station_code,
+                        transit_duration_s=5.0,
+                        status=OrderStatus.COMPLETED,
+                        release_time=rpo.actual_start_time or 0.0,
+                        start_time=rpo.actual_start_time,
+                        arrival_time=rpo.actual_start_time,
+                    )
+                )
+
+        tl = loaded_manager.get_order_timeline()
+        order = next(o for o in tl.orders if o.pio_number == "PIO-9001")
+        assert order.linked_rpo_count == 2
+        assert order.repacking_start_time == 10.0
+        assert order.repacking_end_time == 65.0
+
+        repack_stages = [s for s in order.stages if s.stage == "REPACKING"]
+        assert len(repack_stages) == 2
+
+        assert repack_stages[0].instance_id == "RPO-9001"
+        assert repack_stages[0].entity_id == rpo1.id
+        assert repack_stages[0].entity_code == "RPO-9001"
+        assert repack_stages[0].label == f"RPO-9001 · {rs1.station_code}"
+        assert repack_stages[0].status == "COMPLETED"
+        assert repack_stages[0].start_sim_time == 10.0
+        assert repack_stages[0].end_sim_time == 40.0
+        assert repack_stages[0].duration_s == 30.0
+
+        assert repack_stages[1].instance_id == "RPO-9002"
+        assert repack_stages[1].entity_id == rpo2.id
+        assert repack_stages[1].entity_code == "RPO-9002"
+        assert repack_stages[1].label == f"RPO-9002 · {rs2.station_code}"
+        assert repack_stages[1].status == "COMPLETED"
+        assert repack_stages[1].start_sim_time == 25.0
+        assert repack_stages[1].end_sim_time == 65.0
+        assert repack_stages[1].duration_s == 40.0
+
+    def test_mixed_completed_and_active_rpos_keep_repacking_end_none(
+        self, loaded_manager: SimulationManager
+    ):
+        state_id, item, pkv, aid, cub, repack_stations, pick_stations = (
+            self._seed_context(loaded_manager, sim_time=60.0)
+        )
+        rs1 = repack_stations[0]
+        rs2 = repack_stations[1] if len(repack_stations) > 1 else repack_stations[0]
+        ps1 = pick_stations[0]
+
+        with loaded_manager.db.unit_of_work() as uow:
+            pio = PickingOrder(
+                state_id=state_id,
+                pio_number="PIO-9002",
+                target_station_id=ps1.id,
+                target_cubature_id=cub.id,
+                status=OrderStatus.RELEASED,
+                total_cases_required=16,
+                planned_start_time=10.0,
+                planned_finish_time=120.0,
+                latest_finish_time=240.0,
+            )
+            uow.orders.save_picking_order(pio)
+            rpo_done = RepackingOrder(
+                state_id=state_id,
+                rpo_number="RPO-9101",
+                item_id=item.id,
+                pkv_id=pkv.id,
+                target_station_id=rs1.id,
+                target_loading_aid_id=aid.id,
+                target_cubature_id=cub.id,
+                layers_to_repack=1,
+                cases_to_yield=8,
+                layers_completed=1,
+                status=OrderStatus.COMPLETED,
+                planned_start_time=10.0,
+                actual_start_time=10.0,
+                actual_finish_time=40.0,
+            )
+            rpo_active = RepackingOrder(
+                state_id=state_id,
+                rpo_number="RPO-9102",
+                item_id=item.id,
+                pkv_id=pkv.id,
+                target_station_id=rs2.id,
+                target_loading_aid_id=aid.id,
+                target_cubature_id=cub.id,
+                layers_to_repack=1,
+                cases_to_yield=8,
+                layers_completed=0,
+                status=OrderStatus.IN_PROGRESS,
+                planned_start_time=25.0,
+                actual_start_time=25.0,
+                actual_finish_time=None,
+            )
+            uow.orders.save_repacking_order(rpo_done)
+            uow.orders.save_repacking_order(rpo_active)
+
+            # Link both RPOs via forward TPOs
+            uow.orders.save_transport_order(
+                TransportOrder(
+                    state_id=state_id,
+                    tpo_number="TPO-9101",
+                    related_rpo_id=rpo_done.id,
+                    related_pio_id=pio.id,
+                    source_zone="HIGH_BAY_RESERVE",
+                    target_zone=rs1.station_code,
+                    transit_duration_s=5.0,
+                    status=OrderStatus.COMPLETED,
+                    release_time=10.0,
+                    start_time=10.0,
+                    arrival_time=10.0,
+                )
+            )
+            uow.orders.save_transport_order(
+                TransportOrder(
+                    state_id=state_id,
+                    tpo_number="TPO-9102",
+                    related_rpo_id=rpo_active.id,
+                    related_pio_id=pio.id,
+                    source_zone="HIGH_BAY_RESERVE",
+                    target_zone=rs2.station_code,
+                    transit_duration_s=5.0,
+                    status=OrderStatus.COMPLETED,
+                    release_time=25.0,
+                    start_time=25.0,
+                    arrival_time=25.0,
+                )
+            )
+            # Corridor B tray for rpo_done completed at 45.0; rpo_active tray still IN_PROGRESS with future arrival_time=90.0
+            uow.orders.save_transport_order(
+                TransportOrder(
+                    state_id=state_id,
+                    tpo_number="TPO-9103",
+                    related_rpo_id=rpo_done.id,
+                    related_pio_id=None,
+                    source_zone=rs1.station_code,
+                    target_zone="PICKING_RESERVE",
+                    transit_duration_s=5.0,
+                    status=OrderStatus.COMPLETED,
+                    release_time=40.0,
+                    start_time=40.0,
+                    arrival_time=45.0,
+                )
+            )
+            uow.orders.save_transport_order(
+                TransportOrder(
+                    state_id=state_id,
+                    tpo_number="TPO-9104",
+                    related_rpo_id=rpo_active.id,
+                    related_pio_id=None,
+                    source_zone=rs2.station_code,
+                    target_zone="PICKING_RESERVE",
+                    transit_duration_s=30.0,
+                    status=OrderStatus.IN_PROGRESS,
+                    release_time=50.0,
+                    start_time=50.0,
+                    arrival_time=90.0,
+                )
+            )
+
+        tl = loaded_manager.get_order_timeline()
+        order = next(o for o in tl.orders if o.pio_number == "PIO-9002")
+        assert order.linked_rpo_count == 2
+        assert order.repacking_start_time == 10.0
+        assert order.repacking_end_time is None
+
+        repack_stages = [s for s in order.stages if s.stage == "REPACKING"]
+        assert len(repack_stages) == 2
+        assert repack_stages[0].status == "COMPLETED"
+        assert repack_stages[0].start_sim_time == 10.0
+        assert repack_stages[0].end_sim_time == 45.0
+        assert repack_stages[0].duration_s == 35.0
+
+        assert repack_stages[1].status == "ACTIVE"
+        assert repack_stages[1].start_sim_time == 25.0
+        assert repack_stages[1].end_sim_time == 60.0
+        assert repack_stages[1].duration_s == 35.0
+
+    def test_multi_corridor_d_tpos_emit_separate_shipping_and_shipped_milestone(
+        self, loaded_manager: SimulationManager
+    ):
+        state_id, item, pkv, aid, cub, _, pick_stations = self._seed_context(
+            loaded_manager, sim_time=170.0
+        )
+        ps1 = pick_stations[0]
+
+        with loaded_manager.db.unit_of_work() as uow:
+            pio_done = PickingOrder(
+                state_id=state_id,
+                pio_number="PIO-9003",
+                target_station_id=ps1.id,
+                target_cubature_id=cub.id,
+                status=OrderStatus.COMPLETED,
+                total_cases_required=10,
+                total_cases_picked=10,
+                planned_start_time=50.0,
+                planned_finish_time=100.0,
+                latest_finish_time=200.0,
+                actual_start_time=60.0,
+                actual_finish_time=100.0,
+            )
+            uow.orders.save_picking_order(pio_done)
+            d1 = TransportOrder(
+                state_id=state_id,
+                tpo_number="TPO-9201",
+                related_pio_id=pio_done.id,
+                source_zone=ps1.station_code,
+                target_zone="SHIPPING_BUFFER",
+                transit_duration_s=45.0,
+                status=OrderStatus.COMPLETED,
+                release_time=100.0,
+                start_time=100.0,
+                arrival_time=145.0,
+            )
+            d2 = TransportOrder(
+                state_id=state_id,
+                tpo_number="TPO-9202",
+                related_pio_id=pio_done.id,
+                source_zone=ps1.station_code,
+                target_zone="ZONE_5_SHIPPING_BUFFER",
+                transit_duration_s=50.0,
+                status=OrderStatus.COMPLETED,
+                release_time=102.0,
+                start_time=105.0,
+                arrival_time=155.0,
+            )
+            uow.orders.save_transport_order(d1)
+            uow.orders.save_transport_order(d2)
+
+            # Second PIO with one completed and one IN_PROGRESS Corridor D TPO (future arrival_time=220.0)
+            pio_partial = PickingOrder(
+                state_id=state_id,
+                pio_number="PIO-9004",
+                target_station_id=ps1.id,
+                target_cubature_id=cub.id,
+                status=OrderStatus.COMPLETED,
+                total_cases_required=10,
+                total_cases_picked=10,
+                planned_start_time=55.0,
+                planned_finish_time=105.0,
+                latest_finish_time=250.0,
+                actual_start_time=65.0,
+                actual_finish_time=105.0,
+            )
+            uow.orders.save_picking_order(pio_partial)
+            uow.orders.save_transport_order(
+                TransportOrder(
+                    state_id=state_id,
+                    tpo_number="TPO-9203",
+                    related_pio_id=pio_partial.id,
+                    source_zone=ps1.station_code,
+                    target_zone="SHIPPING_BUFFER",
+                    transit_duration_s=40.0,
+                    status=OrderStatus.COMPLETED,
+                    release_time=105.0,
+                    start_time=105.0,
+                    arrival_time=145.0,
+                )
+            )
+            uow.orders.save_transport_order(
+                TransportOrder(
+                    state_id=state_id,
+                    tpo_number="TPO-9204",
+                    related_pio_id=pio_partial.id,
+                    source_zone=ps1.station_code,
+                    target_zone="SHIPPING_BUFFER",
+                    transit_duration_s=90.0,
+                    status=OrderStatus.IN_PROGRESS,
+                    release_time=130.0,
+                    start_time=130.0,
+                    arrival_time=220.0,
+                )
+            )
+
+        tl = loaded_manager.get_order_timeline()
+        done_order = next(o for o in tl.orders if o.pio_number == "PIO-9003")
+        assert done_order.lifecycle_stage == "SHIPPED"
+        assert done_order.shipped_sim_time == 155.0
+
+        shipping_stages = [s for s in done_order.stages if s.stage == "SHIPPING"]
+        assert len(shipping_stages) == 2
+        assert shipping_stages[0].instance_id == "TPO-9201"
+        assert shipping_stages[0].entity_id == d1.id
+        assert shipping_stages[0].entity_code == "TPO-9201"
+        assert shipping_stages[0].label == "TPO-9201 · Shipping"
+        assert shipping_stages[0].status == "COMPLETED"
+        assert shipping_stages[0].start_sim_time == 100.0
+        assert shipping_stages[0].end_sim_time == 145.0
+        assert shipping_stages[0].duration_s == 45.0
+
+        assert shipping_stages[1].instance_id == "TPO-9202"
+        assert shipping_stages[1].entity_id == d2.id
+        assert shipping_stages[1].entity_code == "TPO-9202"
+        assert shipping_stages[1].label == "TPO-9202 · Shipping"
+        assert shipping_stages[1].status == "COMPLETED"
+        assert shipping_stages[1].start_sim_time == 105.0
+        assert shipping_stages[1].end_sim_time == 155.0
+        assert shipping_stages[1].duration_s == 50.0
+
+        shipped_stages = [s for s in done_order.stages if s.stage == "SHIPPED"]
+        assert len(shipped_stages) == 1
+        assert shipped_stages[0].status == "COMPLETED"
+        assert shipped_stages[0].start_sim_time == 155.0
+        assert shipped_stages[0].end_sim_time == 155.0
+        assert shipped_stages[0].duration_s == 0.0
+        assert shipped_stages[0].instance_id == "SHIPPED"
+        assert shipped_stages[0].label == "Shipped"
+        assert shipped_stages[0].entity_id == pio_done.id
+        assert shipped_stages[0].entity_code == "PIO-9003"
+
+        partial_order = next(o for o in tl.orders if o.pio_number == "PIO-9004")
+        assert partial_order.lifecycle_stage == "SHIPPING"
+        assert partial_order.shipped_sim_time is None
+        partial_shipping = [s for s in partial_order.stages if s.stage == "SHIPPING"]
+        assert len(partial_shipping) == 2
+        assert partial_shipping[0].status == "COMPLETED"
+        assert partial_shipping[0].end_sim_time == 145.0
+        assert partial_shipping[1].status == "ACTIVE"
+        assert partial_shipping[1].start_sim_time == 130.0
+        assert partial_shipping[1].end_sim_time == 170.0
+        assert [s for s in partial_order.stages if s.stage == "SHIPPED"] == []
+
+    def test_zero_repacking_start_time_preserved_on_planned_stage(
+        self, loaded_manager: SimulationManager
+    ):
+        state_id, item, pkv, aid, cub, repack_stations, pick_stations = (
+            self._seed_context(loaded_manager, sim_time=20.0)
+        )
+        rs1 = repack_stations[0]
+        ps1 = pick_stations[0]
+
+        with loaded_manager.db.unit_of_work() as uow:
+            pio = PickingOrder(
+                state_id=state_id,
+                pio_number="PIO-9005",
+                target_station_id=ps1.id,
+                target_cubature_id=cub.id,
+                status=OrderStatus.RELEASED,
+                total_cases_required=8,
+                planned_start_time=120.0,
+                planned_finish_time=240.0,
+                latest_finish_time=360.0,
+            )
+            uow.orders.save_picking_order(pio)
+            uow.states.save_event(
+                SimulationEventRecord(
+                    state_id=state_id,
+                    sequence_id=2,
+                    sim_time=0.0,
+                    event_type="PIO_BATCH_GENERATED",
+                    payload_json=json.dumps({"order_numbers": ["PIO-9005"]}),
+                )
+            )
+            rpo = RepackingOrder(
+                state_id=state_id,
+                rpo_number="RPO-9301",
+                item_id=item.id,
+                pkv_id=pkv.id,
+                target_station_id=rs1.id,
+                target_loading_aid_id=aid.id,
+                target_cubature_id=cub.id,
+                layers_to_repack=1,
+                cases_to_yield=8,
+                status=OrderStatus.IN_PROGRESS,
+                planned_start_time=120.0,
+                actual_start_time=0.0,
+            )
+            uow.orders.save_repacking_order(rpo)
+            uow.orders.save_transport_order(
+                TransportOrder(
+                    state_id=state_id,
+                    tpo_number="TPO-9301",
+                    related_rpo_id=rpo.id,
+                    related_pio_id=pio.id,
+                    source_zone="HIGH_BAY_RESERVE",
+                    target_zone=rs1.station_code,
+                    transit_duration_s=0.0,
+                    status=OrderStatus.COMPLETED,
+                    release_time=0.0,
+                    start_time=0.0,
+                    arrival_time=0.0,
+                )
+            )
+
+        tl = loaded_manager.get_order_timeline()
+        order = next(o for o in tl.orders if o.pio_number == "PIO-9005")
+        assert order.repacking_start_time == 0.0
+
+        planned_stage = next(s for s in order.stages if s.stage == "PLANNED")
+        assert planned_stage.status == "COMPLETED"
+        assert planned_stage.start_sim_time == 0.0
+        assert planned_stage.end_sim_time == 0.0
+        assert planned_stage.duration_s == 0.0
+        assert planned_stage.instance_id == "PLANNED"
+        assert planned_stage.label == "Planned"
+        assert planned_stage.entity_id == pio.id
+        assert planned_stage.entity_code == "PIO-9005"
 
