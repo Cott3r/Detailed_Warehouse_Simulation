@@ -9,10 +9,12 @@ import { create } from 'zustand';
 import { api } from '../services/api';
 import { SimWebSocketClient } from '../services/websocket';
 import type {
+  CheckpointSummaryDTO,
   EntityInspectorDetail,
   EntityType,
   GenerateOrdersRequest,
   GenerateOrdersResponse,
+  LoadProfileRequest,
   OrderModalTab,
   OrderTimelineResponse,
   PIOConfigResponse,
@@ -29,6 +31,7 @@ export interface SimState {
   activeProfileId: string | null;
   activeStateId: string | null;
   snapshot: WarehouseSnapshotPayload | null;
+  checkpoints: CheckpointSummaryDTO[];
   isConnected: boolean;
   isReconnecting: boolean;
   reconnectAttempt: number;
@@ -49,6 +52,8 @@ export interface SimState {
   isOrderModalOpen: boolean;
   orderModalTab: OrderModalTab;
   isSavingState: boolean;
+  isBranchingState: boolean;
+  isReplayTimelineOpen: boolean;
   replaySimTime: number | null;
   timelineData: TimelineResponse | null;
   isReplayPlaying: boolean;
@@ -56,9 +61,30 @@ export interface SimState {
   dataRevision: number;
 }
 
+export interface LoadProfileOptions {
+  stateId?: string;
+  checkpointId?: string;
+  createNew?: boolean;
+  newStateName?: string;
+  masterSeed?: number;
+}
+
 export interface SimActions {
   fetchProfiles: () => Promise<void>;
-  loadProfile: (profileName: string, stateId?: string) => Promise<void>;
+  loadProfile: (
+    profileName: string,
+    optionsOrStateId?: string | LoadProfileOptions,
+  ) => Promise<void>;
+  createNewSavestate: (
+    profileName: string,
+    options?: { newStateName?: string; masterSeed?: number },
+  ) => Promise<WarehouseSnapshotPayload>;
+  fetchCheckpoints: (
+    stateId?: string,
+    options?: { silent?: boolean },
+  ) => Promise<CheckpointSummaryDTO[]>;
+  setReplayTimelineOpen: (open: boolean) => void;
+  toggleReplayTimeline: () => void;
   connectWebSocket: (profileId: string, stateId?: string) => void;
   disconnectWebSocket: () => void;
   play: () => Promise<void>;
@@ -96,6 +122,7 @@ const initialState: SimState = {
   activeProfileId: null,
   activeStateId: null,
   snapshot: null,
+  checkpoints: [],
   isConnected: false,
   isReconnecting: false,
   reconnectAttempt: 0,
@@ -116,6 +143,8 @@ const initialState: SimState = {
   isOrderModalOpen: false,
   orderModalTab: 'manual',
   isSavingState: false,
+  isBranchingState: false,
+  isReplayTimelineOpen: false,
   replaySimTime: null,
   timelineData: null,
   isReplayPlaying: false,
@@ -124,123 +153,301 @@ const initialState: SimState = {
 };
 
 let activeWsClient: SimWebSocketClient | null = null;
+let storeResetSeq = 0;
 let ordersConfigResetSeq = 0;
 let ordersConfigFetchSeq = 0;
 
-export const useSimStore = create<SimStore>((set, get) => ({
-  ...initialState,
+function createStateSwitchPatch(state: SimState, snapshot: WarehouseSnapshotPayload) {
+  return {
+    snapshot,
+    activeStateId: snapshot.state_id,
+    mode: snapshot.mode,
+    speedMultiplier: snapshot.speed_multiplier,
+    replaySimTime: null,
+    isReplayPlaying: false,
+    timelineData: null,
+    checkpoints: [],
+    selectedEntityId: null,
+    selectedEntityType: null,
+    selectedEntityDetail: null,
+    isLoadingEntityDetail: false,
+    zoneDetail: null,
+    isLoadingZoneDetail: false,
+    orderTimeline: null,
+    isLoadingOrderTimeline: false,
+    ordersConfig: null,
+    isLoadingOrdersConfig: false,
+    isUpdatingOrdersConfig: false,
+    dataRevision: state.dataRevision + 1,
+  };
+}
 
-  getWsClient: () => activeWsClient,
-
-  reset: () => {
-    if (activeWsClient) {
-      activeWsClient.disconnect();
-      activeWsClient = null;
-    }
-    ordersConfigResetSeq += 1;
-    ordersConfigFetchSeq += 1;
-    set({ ...initialState });
-  },
-
-  fetchProfiles: async () => {
+export const useSimStore = create<SimStore>((set, get) => {
+  const refreshProfilesSilently = async () => {
+    const resetSeq = storeResetSeq;
     try {
       const profiles = await api.getProfiles();
-      set({ profiles, lastError: null });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      set({ lastError: message });
-      throw err;
+      if (resetSeq === storeResetSeq && Array.isArray(profiles)) {
+        set({ profiles });
+      }
+    } catch {
+      // Ignore background profile sync failures so unmocked test suites stay deterministic
     }
-  },
+  };
 
-  loadProfile: async (profileName: string, stateId?: string) => {
-    try {
-      const snapshot = await api.loadProfile({
-        profile_name: profileName,
-        state_id: stateId,
-      });
+  const applyActivatedSnapshot = (
+    snapshot: WarehouseSnapshotPayload,
+    fallbackProfileId?: string,
+  ) => {
+    ordersConfigResetSeq += 1;
+    ordersConfigFetchSeq += 1;
+    const resolvedProfileId =
+      snapshot.profile_name || fallbackProfileId || get().activeProfileId || '';
 
+    set((state) => ({
+      ...createStateSwitchPatch(state, snapshot),
+      activeProfileId: resolvedProfileId,
+      lastError: null,
+    }));
+
+    get().connectWebSocket(resolvedProfileId, snapshot.state_id);
+    void get().fetchTimeline();
+    void get().fetchOrdersConfig();
+    void get().fetchCheckpoints(snapshot.state_id, { silent: true });
+  };
+
+  return {
+    ...initialState,
+
+    getWsClient: () => activeWsClient,
+
+    reset: () => {
+      if (activeWsClient) {
+        activeWsClient.disconnect();
+        activeWsClient = null;
+      }
+      storeResetSeq += 1;
       ordersConfigResetSeq += 1;
       ordersConfigFetchSeq += 1;
+      set({ ...initialState });
+    },
+
+    fetchProfiles: async () => {
+      try {
+        const profiles = await api.getProfiles();
+        set({ profiles, lastError: null });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        set({ lastError: message });
+        throw err;
+      }
+    },
+
+    loadProfile: async (
+      profileName: string,
+      optionsOrStateId?: string | LoadProfileOptions,
+    ) => {
+      try {
+        const isOptions =
+          typeof optionsOrStateId === 'object' && optionsOrStateId !== null;
+        const req: LoadProfileRequest = isOptions
+          ? {
+              profile_name: profileName,
+              ...(optionsOrStateId.stateId !== undefined
+                ? { state_id: optionsOrStateId.stateId }
+                : {}),
+              ...(optionsOrStateId.checkpointId !== undefined
+                ? { checkpoint_id: optionsOrStateId.checkpointId }
+                : {}),
+              ...(optionsOrStateId.createNew !== undefined
+                ? { create_new: optionsOrStateId.createNew }
+                : {}),
+              ...(optionsOrStateId.newStateName
+                ? { new_state_name: optionsOrStateId.newStateName }
+                : {}),
+              ...(optionsOrStateId.masterSeed !== undefined
+                ? { master_seed: optionsOrStateId.masterSeed }
+                : {}),
+            }
+          : {
+              profile_name: profileName,
+              state_id: optionsOrStateId,
+            };
+
+        const snapshot = await api.loadProfile(req);
+        applyActivatedSnapshot(snapshot, profileName);
+
+        if (
+          isOptions &&
+          (optionsOrStateId.createNew || optionsOrStateId.checkpointId)
+        ) {
+          await refreshProfilesSilently();
+        } else {
+          void refreshProfilesSilently();
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        set({ lastError: message });
+        throw err;
+      }
+    },
+
+    createNewSavestate: async (
+      profileName: string,
+      options?: { newStateName?: string; masterSeed?: number },
+    ) => {
+      try {
+        const snapshot = await api.loadProfile({
+          profile_name: profileName,
+          create_new: true,
+          ...(options?.newStateName ? { new_state_name: options.newStateName } : {}),
+          ...(options?.masterSeed !== undefined
+            ? { master_seed: options.masterSeed }
+            : {}),
+        });
+        applyActivatedSnapshot(snapshot, profileName);
+        await refreshProfilesSilently();
+        return snapshot;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        set({ lastError: message });
+        throw err;
+      }
+    },
+
+    fetchCheckpoints: async (
+      stateId?: string,
+      options?: { silent?: boolean },
+    ) => {
+      const { activeProfileId, activeStateId } = get();
+      if (!activeProfileId) {
+        return [];
+      }
+
+      const resetSeq = ordersConfigResetSeq;
+      try {
+        const checkpoints = await api.listCheckpoints(
+          activeProfileId,
+          stateId ?? activeStateId ?? undefined,
+        );
+        const current = get();
+        if (
+          resetSeq === ordersConfigResetSeq &&
+          current.activeProfileId === activeProfileId &&
+          current.activeStateId === activeStateId
+        ) {
+          set({
+            checkpoints,
+            ...(options?.silent ? {} : { lastError: null }),
+          });
+        }
+        return checkpoints;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (!options?.silent) {
+          const current = get();
+          if (
+            resetSeq === ordersConfigResetSeq &&
+            current.activeProfileId === activeProfileId &&
+            current.activeStateId === activeStateId
+          ) {
+            set({ lastError: message });
+          }
+        }
+        return [];
+      }
+    },
+
+    setReplayTimelineOpen: (open: boolean) => {
+      set({ isReplayTimelineOpen: open });
+    },
+
+    toggleReplayTimeline: () => {
+      set((state) => ({ isReplayTimelineOpen: !state.isReplayTimelineOpen }));
+    },
+
+    connectWebSocket: (profileId: string, stateId?: string) => {
+      if (activeWsClient) {
+        activeWsClient.disconnect();
+        activeWsClient = null;
+      }
+
       set({
-        snapshot,
-        activeProfileId: profileName,
-        activeStateId: snapshot.state_id,
-        mode: snapshot.mode,
-        speedMultiplier: snapshot.speed_multiplier,
-        selectedEntityId: null,
-        selectedEntityType: null,
-        selectedEntityDetail: null,
-        isLoadingEntityDetail: false,
-        zoneDetail: null,
-        isLoadingZoneDetail: false,
-        orderTimeline: null,
-        isLoadingOrderTimeline: false,
-        ordersConfig: null,
-        isLoadingOrdersConfig: false,
-        isUpdatingOrdersConfig: false,
-        dataRevision: get().dataRevision + 1,
+        isConnected: false,
+        isReconnecting: false,
+        reconnectAttempt: 0,
         lastError: null,
       });
 
-      get().connectWebSocket(profileName, snapshot.state_id);
-      void get().fetchTimeline();
-      void get().fetchOrdersConfig();
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      set({ lastError: message });
-      throw err;
-    }
-  },
+      activeWsClient = new SimWebSocketClient(profileId, stateId, {
+        onSnapshot: (snapshot: WarehouseSnapshotPayload) => {
+          const prev = get();
+          const stateChanged = Boolean(
+            snapshot.state_id &&
+              prev.activeStateId &&
+              snapshot.state_id !== prev.activeStateId,
+          );
+          const exitedReplay = snapshot.mode === 'LIVE' && prev.mode === 'REPLAY';
 
-  connectWebSocket: (profileId: string, stateId?: string) => {
-    if (activeWsClient) {
-      activeWsClient.disconnect();
-      activeWsClient = null;
-    }
-
-    set({
-      isConnected: false,
-      isReconnecting: false,
-      reconnectAttempt: 0,
-      lastError: null,
-    });
-
-    activeWsClient = new SimWebSocketClient(profileId, stateId, {
-      onSnapshot: (snapshot: WarehouseSnapshotPayload) => {
-        set({
-          snapshot,
-          isConnected: true,
-          isReconnecting: false,
-          reconnectAttempt: 0,
-          mode: snapshot.mode,
-          speedMultiplier: snapshot.speed_multiplier,
-        });
-      },
-      onError: (error) => {
-        set({ lastError: error.message });
-      },
-      onOpen: () => {
-        set({
-          isConnected: true,
-          isReconnecting: false,
-          reconnectAttempt: 0,
-        });
-      },
-      onClose: () => {
-        // Keep existing snapshot rendered during disconnect/reconnect
-        set({ isConnected: false });
-      },
-      onReconnecting: (attempt: number) => {
-        // Keep existing snapshot; mark reconnecting for UI warning banner
-        set({
-          isConnected: false,
-          isReconnecting: true,
-          reconnectAttempt: attempt,
-        });
-      },
-    });
-  },
+          if (stateChanged) {
+            ordersConfigResetSeq += 1;
+            ordersConfigFetchSeq += 1;
+            set((state) => ({
+              ...createStateSwitchPatch(state, snapshot),
+              isConnected: true,
+              isReconnecting: false,
+              reconnectAttempt: 0,
+            }));
+            void get().fetchTimeline();
+            void get().fetchOrdersConfig();
+            void get().fetchCheckpoints(snapshot.state_id, { silent: true });
+            void refreshProfilesSilently();
+          } else if (exitedReplay) {
+            set({
+              snapshot,
+              mode: 'LIVE',
+              replaySimTime: null,
+              isReplayPlaying: false,
+              speedMultiplier: snapshot.speed_multiplier,
+              isConnected: true,
+              isReconnecting: false,
+              reconnectAttempt: 0,
+            });
+          } else {
+            set({
+              snapshot,
+              isConnected: true,
+              isReconnecting: false,
+              reconnectAttempt: 0,
+              mode: snapshot.mode,
+              speedMultiplier: snapshot.speed_multiplier,
+            });
+          }
+        },
+        onError: (error) => {
+          set({ lastError: error.message });
+        },
+        onOpen: () => {
+          set({
+            isConnected: true,
+            isReconnecting: false,
+            reconnectAttempt: 0,
+          });
+        },
+        onClose: () => {
+          // Keep existing snapshot rendered during disconnect/reconnect
+          set({ isConnected: false });
+        },
+        onReconnecting: (attempt: number) => {
+          // Keep existing snapshot; mark reconnecting for UI warning banner
+          set({
+            isConnected: false,
+            isReconnecting: true,
+            reconnectAttempt: attempt,
+          });
+        },
+      });
+    },
 
   disconnectWebSocket: () => {
     if (activeWsClient) {
@@ -577,16 +784,29 @@ export const useSimStore = create<SimStore>((set, get) => ({
     const { activeProfileId, activeStateId } = get();
     if (!activeProfileId) return;
 
+    const resetSeq = ordersConfigResetSeq;
     try {
       const timelineData = await api.getTimeline(
         activeProfileId,
         activeStateId || undefined,
         maxPoints,
       );
-      set({ timelineData, lastError: null });
+      if (
+        resetSeq === ordersConfigResetSeq &&
+        get().activeProfileId === activeProfileId &&
+        get().activeStateId === activeStateId
+      ) {
+        set({ timelineData, lastError: null });
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      set({ lastError: message });
+      if (
+        resetSeq === ordersConfigResetSeq &&
+        get().activeProfileId === activeProfileId &&
+        get().activeStateId === activeStateId
+      ) {
+        set({ lastError: message });
+      }
     }
   },
 
@@ -636,6 +856,7 @@ export const useSimStore = create<SimStore>((set, get) => ({
       }
     }
   },
-}));
+  };
+});
 
 export default useSimStore;
