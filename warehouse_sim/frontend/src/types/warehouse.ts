@@ -218,6 +218,8 @@ export interface SCPReserveZoneState {
   target_hours_of_supply: number;
   health_level: HealthLevel;
   sku_tray_counts: Record<string, number>;
+  total_cases?: number;
+  sku_case_counts?: Record<string, number>;
   sample_trays: StationaryLUSummary[];
 }
 
@@ -230,8 +232,18 @@ export interface ShippingBufferZoneState {
 }
 
 // =============================================================================
-// Root Snapshot Wire Payload
+// Extended Simulation Statistics & Root Snapshot Wire Payload
 // =============================================================================
+
+export interface ExtendedSimulationStatistics {
+  high_bay_pallets_total: number;
+  high_bay_pallets_by_item: Record<string, number>;
+  scp_reserve_cases_total: number;
+  scp_reserve_cases_by_item: Record<string, number>;
+  active_repacking_stations: number;
+  active_tpos: number;
+  active_picking_stations: number;
+}
 
 export interface WarehouseSnapshotPayload {
   profile_id: string;
@@ -250,6 +262,7 @@ export interface WarehouseSnapshotPayload {
   picking_stations: StationCardState[];
   shipping_buffer_zone: ShippingBufferZoneState;
   corridors: Record<CorridorId, CorridorTelemetry>;
+  extended_statistics?: ExtendedSimulationStatistics;
 }
 
 // =============================================================================
@@ -261,6 +274,13 @@ export interface TimelinePoint {
   scp_reserve_trays: number;
   scp_reserve_utilization_pct: number;
   hours_of_supply: number;
+  high_bay_pallets_total?: number;
+  high_bay_pallets_by_item?: Record<string, number>;
+  scp_reserve_cases_total?: number;
+  scp_reserve_cases_by_item?: Record<string, number>;
+  active_repacking_stations?: number;
+  active_tpos?: number;
+  active_picking_stations?: number;
 }
 
 export interface TimelineEventMarker {
@@ -295,6 +315,24 @@ export interface CheckpointSummaryDTO {
   event_seq_at_snapshot: number;
   state_digest: string;
   created_at: string;
+  parent_checkpoint_id?: string | null;
+}
+
+export interface StateSummaryDTO {
+  state_id: string;
+  profile_name: string;
+  state_name: string;
+  sim_time: number;
+  speed_multiplier: number;
+  status: SimulationRunStatus;
+  hours_of_supply: number;
+  master_seed: number;
+  state_digest: string;
+  created_at: string;
+  updated_at: string;
+  parent_state_id?: string | null;
+  parent_checkpoint_id?: string | null;
+  genesis_checkpoint_id?: string | null;
 }
 
 export interface SavedStateItem {
@@ -304,11 +342,18 @@ export interface SavedStateItem {
   status: SimulationRunStatus;
   created_at: string;
   updated_at: string;
+  parent_state_id?: string | null;
+  parent_checkpoint_id?: string | null;
+  genesis_checkpoint_id?: string | null;
+  speed_multiplier?: number;
+  master_seed?: number | null;
   checkpoints: CheckpointSummaryDTO[];
 }
 
 export interface ProfileWithStatesDTO {
+  profile_id?: string | null;
   profile_name: string;
+  active_state_id?: string | null;
   config_yaml?: string | null;
   saved_states: SavedStateItem[];
 }
@@ -317,7 +362,10 @@ export interface LoadProfileRequest {
   profile_name: string;
   yaml_path?: string | null;
   state_id?: string | null;
+  checkpoint_id?: string | null;
   new_state_name?: string | null;
+  create_new?: boolean;
+  master_seed?: number | null;
 }
 
 export interface SimulationControlRequest {
@@ -329,11 +377,56 @@ export interface SimulationControlRequest {
     | 'save_state'
     | 'set_speed'
     | 'rewind'
-    | 'restart';
+    | 'restart'
+    | 'branch';
   speed?: number;
   step_seconds?: number;
   checkpoint_name?: string;
   target_sim_time?: number;
+  checkpoint_id?: string | null;
+  new_state_name?: string | null;
+}
+
+export interface CreateCheckpointRequest {
+  checkpoint_name?: string | null;
+  target_sim_time?: number | null;
+  state_id?: string | null;
+}
+
+export interface CheckpointResponse {
+  checkpoint: CheckpointSummaryDTO;
+  snapshot: WarehouseSnapshotPayload;
+}
+
+export interface BranchCheckpointRequest {
+  new_state_name?: string | null;
+  activate?: boolean;
+}
+
+export interface BranchAtTimeRequest {
+  target_sim_time: number;
+  new_state_name?: string | null;
+  checkpoint_name?: string | null;
+  state_id?: string | null;
+  activate?: boolean;
+}
+
+export interface BranchStateResponse {
+  state: StateSummaryDTO;
+  source_checkpoint_id: string;
+  snapshot: WarehouseSnapshotPayload;
+}
+
+export interface SimulationStatisticsResponse {
+  profile_id: string;
+  state_id: string;
+  sim_time: number;
+  mode: SimMode;
+  current: ExtendedSimulationStatistics;
+  min_sim_time: number;
+  max_sim_time: number;
+  series: TimelinePoint[];
+  markers: TimelineEventMarker[];
 }
 
 export interface ExactOrderLineSpec {

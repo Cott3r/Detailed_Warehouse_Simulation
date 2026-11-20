@@ -1,19 +1,32 @@
 import { describe, it, expect } from 'vitest';
 import type {
+  BranchAtTimeRequest,
+  BranchCheckpointRequest,
+  BranchStateResponse,
   CanonicalZoneId,
+  CheckpointResponse,
+  CheckpointSummaryDTO,
   CorridorTelemetry,
+  CreateCheckpointRequest,
   EntityInspectorDetail,
+  ExtendedSimulationStatistics,
   HighBayZoneState,
   InTransitLU,
+  LoadProfileRequest,
   OrderStatus,
   OrderTimelineItem,
   OrderTimelineResponse,
   OrderTimelineStage,
+  ProfileWithStatesDTO,
   QueuedLU,
+  SavedStateItem,
   SCPReserveZoneState,
   ShippingBufferZoneState,
   SimulationControlRequest,
+  SimulationStatisticsResponse,
+  StateSummaryDTO,
   StationCardState,
+  TimelinePoint,
   TimelineResponse,
   WarehouseSnapshotPayload,
   ZoneDetailResponse,
@@ -534,5 +547,325 @@ describe('Warehouse TypeScript Data Contracts', () => {
     expect(multiInstanceStages[2].entity_code).toBe('RPO-000001');
     expect(multiInstanceStages[4].label).toBeNull();
     expect(pioDetail.order_lineage?.linked_rpo_count).toBe(2);
+  });
+
+  it('supports extended_statistics and SCP case counts on WarehouseSnapshotPayload and TimelinePoint', () => {
+    const extStats: ExtendedSimulationStatistics = {
+      high_bay_pallets_total: 120,
+      high_bay_pallets_by_item: { 'SKU-001': 70, 'SKU-002': 50 },
+      scp_reserve_cases_total: 840,
+      scp_reserve_cases_by_item: { 'SKU-001': 500, 'SKU-002': 340 },
+      active_repacking_stations: 2,
+      active_tpos: 6,
+      active_picking_stations: 3,
+    };
+
+    const scpReserve: SCPReserveZoneState = {
+      zone_id: 'ZONE_3_SCP_RESERVE',
+      current_trays: 120,
+      inbound_reserved_trays: 10,
+      max_trays: 200,
+      utilization_pct: 60.0,
+      hours_of_supply: 2.5,
+      target_hours_of_supply: 2.0,
+      health_level: 'EMERALD',
+      sku_tray_counts: { 'SKU-001': 70, 'SKU-002': 50 },
+      total_cases: 840,
+      sku_case_counts: { 'SKU-001': 500, 'SKU-002': 340 },
+      sample_trays: [],
+    };
+
+    const snapshot: WarehouseSnapshotPayload = {
+      profile_id: 'default_warehouse',
+      profile_name: 'default_warehouse',
+      state_id: 'state-1',
+      state_name: 'Run A',
+      mode: 'LIVE',
+      run_status: 'RUNNING',
+      sim_time: 180.0,
+      sim_time_formatted: '00:03:00',
+      speed_multiplier: 2.0,
+      high_speed_aggregation_active: false,
+      high_bay_zone: {
+        zone_id: 'ZONE_1_HIGH_BAY',
+        total_pallets: 120,
+        full_pallets_count: 100,
+        partial_pallets_count: 20,
+        total_cases: 5000,
+        sku_breakdown: [],
+        sample_lus: [],
+      },
+      repacking_stations: [],
+      scp_reserve_zone: scpReserve,
+      picking_stations: [],
+      shipping_buffer_zone: {
+        zone_id: 'ZONE_5_SHIPPING_BUFFER',
+        completed_pallets_count: 4,
+        total_cases_shipped: 200,
+        on_time_pct: 100.0,
+        outbound_pallets: [],
+      },
+      corridors: {
+        CORRIDOR_A_FORWARD: {
+          corridor_id: 'CORRIDOR_A_FORWARD',
+          source_zone: 'ZONE_1_HIGH_BAY',
+          target_zone: 'ZONE_2_REPACKING',
+          direction: 'FORWARD',
+          loading_aid_type: 'PALLET',
+          active_transit_count: 1,
+          flow_rate_lus_per_min: 1.0,
+          high_speed_aggregated_mode: false,
+          in_transit_lus: [],
+        },
+        CORRIDOR_A_RETURN: {
+          corridor_id: 'CORRIDOR_A_RETURN',
+          source_zone: 'ZONE_2_REPACKING',
+          target_zone: 'ZONE_1_HIGH_BAY',
+          direction: 'RETURN',
+          loading_aid_type: 'PALLET',
+          active_transit_count: 0,
+          flow_rate_lus_per_min: 0,
+          high_speed_aggregated_mode: false,
+          in_transit_lus: [],
+        },
+        CORRIDOR_B: {
+          corridor_id: 'CORRIDOR_B',
+          source_zone: 'ZONE_2_REPACKING',
+          target_zone: 'ZONE_3_SCP_RESERVE',
+          direction: 'UNIDIRECTIONAL',
+          loading_aid_type: 'TRAY',
+          active_transit_count: 2,
+          flow_rate_lus_per_min: 2.0,
+          high_speed_aggregated_mode: false,
+          in_transit_lus: [],
+        },
+        CORRIDOR_C: {
+          corridor_id: 'CORRIDOR_C',
+          source_zone: 'ZONE_3_SCP_RESERVE',
+          target_zone: 'ZONE_4_PICKING',
+          direction: 'UNIDIRECTIONAL',
+          loading_aid_type: 'TRAY',
+          active_transit_count: 2,
+          flow_rate_lus_per_min: 2.0,
+          high_speed_aggregated_mode: false,
+          in_transit_lus: [],
+        },
+        CORRIDOR_D: {
+          corridor_id: 'CORRIDOR_D',
+          source_zone: 'ZONE_4_PICKING',
+          target_zone: 'ZONE_5_SHIPPING_BUFFER',
+          direction: 'UNIDIRECTIONAL',
+          loading_aid_type: 'PALLET',
+          active_transit_count: 1,
+          flow_rate_lus_per_min: 1.0,
+          high_speed_aggregated_mode: false,
+          in_transit_lus: [],
+        },
+      },
+      extended_statistics: extStats,
+    };
+
+    const point: TimelinePoint = {
+      sim_time: 180.0,
+      scp_reserve_trays: 120,
+      scp_reserve_utilization_pct: 60.0,
+      hours_of_supply: 2.5,
+      high_bay_pallets_total: 120,
+      high_bay_pallets_by_item: { 'SKU-001': 70, 'SKU-002': 50 },
+      scp_reserve_cases_total: 840,
+      scp_reserve_cases_by_item: { 'SKU-001': 500, 'SKU-002': 340 },
+      active_repacking_stations: 2,
+      active_tpos: 6,
+      active_picking_stations: 3,
+    };
+
+    const timeline: TimelineResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'state-1',
+      min_sim_time: 0,
+      max_sim_time: 180,
+      current_sim_time: 180,
+      max_trays: 200,
+      target_hours_of_supply: 2.0,
+      series: [point],
+      markers: [],
+    };
+
+    const statsResponse: SimulationStatisticsResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'state-1',
+      sim_time: 180.0,
+      mode: 'LIVE',
+      current: extStats,
+      min_sim_time: 0,
+      max_sim_time: 180,
+      series: [point],
+      markers: [],
+    };
+
+    expect(snapshot.scp_reserve_zone.total_cases).toBe(840);
+    expect(snapshot.scp_reserve_zone.sku_case_counts?.['SKU-001']).toBe(500);
+    expect(snapshot.extended_statistics?.active_tpos).toBe(6);
+    expect(timeline.series[0].high_bay_pallets_by_item?.['SKU-002']).toBe(50);
+    expect(statsResponse.current.active_picking_stations).toBe(3);
+  });
+
+  it('validates hierarchical profile/state/checkpoint lineage and checkpoint/branch request-response contracts', () => {
+    const genesisCheckpoint: CheckpointSummaryDTO = {
+      checkpoint_id: 'ckpt-genesis',
+      active_state_id: 'state-root',
+      snapshot_state_id: 'snap-genesis',
+      checkpoint_name: 'Genesis',
+      checkpoint_type: 'GENESIS',
+      sim_time: 0,
+      event_seq_at_snapshot: 0,
+      state_digest: 'sha256:genesis',
+      created_at: '2026-11-20T10:00:00Z',
+      parent_checkpoint_id: null,
+    };
+
+    const manualCheckpoint: CheckpointSummaryDTO = {
+      checkpoint_id: 'ckpt-mid',
+      active_state_id: 'state-root',
+      snapshot_state_id: 'snap-mid',
+      checkpoint_name: 'Midday Peak',
+      checkpoint_type: 'MANUAL',
+      sim_time: 300.0,
+      event_seq_at_snapshot: 42,
+      state_digest: 'sha256:mid',
+      created_at: '2026-11-20T10:05:00Z',
+      parent_checkpoint_id: 'ckpt-genesis',
+    };
+
+    const branchedStateItem: SavedStateItem = {
+      state_id: 'state-branch-1',
+      state_name: 'Branch @ 300s',
+      sim_time: 300.0,
+      status: 'PAUSED',
+      created_at: '2026-11-20T10:06:00Z',
+      updated_at: '2026-11-20T10:06:00Z',
+      parent_state_id: 'state-root',
+      parent_checkpoint_id: 'ckpt-mid',
+      genesis_checkpoint_id: 'ckpt-genesis',
+      speed_multiplier: 5.0,
+      master_seed: 99,
+      checkpoints: [manualCheckpoint],
+    };
+
+    const profileTree: ProfileWithStatesDTO = {
+      profile_id: 'prof-uuid-1',
+      profile_name: 'default_warehouse',
+      active_state_id: 'state-branch-1',
+      config_yaml: 'default_warehouse.yaml',
+      saved_states: [
+        {
+          state_id: 'state-root',
+          state_name: 'Root Run',
+          sim_time: 600.0,
+          status: 'PAUSED',
+          created_at: '2026-11-20T10:00:00Z',
+          updated_at: '2026-11-20T10:10:00Z',
+          parent_state_id: null,
+          parent_checkpoint_id: null,
+          genesis_checkpoint_id: 'ckpt-genesis',
+          speed_multiplier: 1.0,
+          master_seed: 42,
+          checkpoints: [genesisCheckpoint, manualCheckpoint],
+        },
+        branchedStateItem,
+      ],
+    };
+
+    const createNewReq: LoadProfileRequest = {
+      profile_name: 'default_warehouse',
+      create_new: true,
+      new_state_name: 'Fresh Run',
+      master_seed: 1234,
+    };
+
+    const loadCheckpointReq: LoadProfileRequest = {
+      profile_name: 'default_warehouse',
+      checkpoint_id: 'ckpt-mid',
+      new_state_name: 'Branch from Selector',
+    };
+
+    const restartCtrl: SimulationControlRequest = { action: 'restart' };
+    const branchCtrl: SimulationControlRequest = {
+      action: 'branch',
+      checkpoint_id: 'ckpt-mid',
+      new_state_name: 'Ctrl Branch',
+    };
+
+    const createCkptReq: CreateCheckpointRequest = {
+      checkpoint_name: 'Before Wave',
+      target_sim_time: 0,
+      state_id: 'state-root',
+    };
+
+    const branchCkptReq: BranchCheckpointRequest = {
+      new_state_name: 'What-if Branch',
+      activate: true,
+    };
+
+    const branchAtTimeReq: BranchAtTimeRequest = {
+      target_sim_time: 240.0,
+      new_state_name: 'Branch @ 240s',
+      checkpoint_name: 'Ckpt @ 240s',
+      state_id: 'state-root',
+      activate: true,
+    };
+
+    const stateSummary: StateSummaryDTO = {
+      state_id: 'state-branch-1',
+      profile_name: 'default_warehouse',
+      state_name: 'Branch @ 300s',
+      sim_time: 300.0,
+      speed_multiplier: 5.0,
+      status: 'PAUSED',
+      hours_of_supply: 2.3,
+      master_seed: 99,
+      state_digest: 'sha256:branch',
+      created_at: '2026-11-20T10:06:00Z',
+      updated_at: '2026-11-20T10:06:00Z',
+      parent_state_id: 'state-root',
+      parent_checkpoint_id: 'ckpt-mid',
+      genesis_checkpoint_id: 'ckpt-genesis',
+    };
+
+    const minimalSnapshot = {
+      profile_id: 'default_warehouse',
+      profile_name: 'default_warehouse',
+      state_id: 'state-branch-1',
+      state_name: 'Branch @ 300s',
+    } as WarehouseSnapshotPayload;
+
+    const ckptResponse: CheckpointResponse = {
+      checkpoint: manualCheckpoint,
+      snapshot: minimalSnapshot,
+    };
+
+    const branchResponse: BranchStateResponse = {
+      state: stateSummary,
+      source_checkpoint_id: 'ckpt-mid',
+      snapshot: minimalSnapshot,
+    };
+
+    expect(profileTree.profile_id).toBe('prof-uuid-1');
+    expect(profileTree.active_state_id).toBe('state-branch-1');
+    expect(profileTree.saved_states[1].parent_state_id).toBe('state-root');
+    expect(profileTree.saved_states[1].parent_checkpoint_id).toBe('ckpt-mid');
+    expect(profileTree.saved_states[1].master_seed).toBe(99);
+    expect(manualCheckpoint.parent_checkpoint_id).toBe('ckpt-genesis');
+    expect(createNewReq.create_new).toBe(true);
+    expect(createNewReq.master_seed).toBe(1234);
+    expect(loadCheckpointReq.checkpoint_id).toBe('ckpt-mid');
+    expect(restartCtrl.action).toBe('restart');
+    expect(branchCtrl.action).toBe('branch');
+    expect(createCkptReq.target_sim_time).toBe(0);
+    expect(branchCkptReq.activate).toBe(true);
+    expect(branchAtTimeReq.target_sim_time).toBe(240.0);
+    expect(ckptResponse.checkpoint.checkpoint_id).toBe('ckpt-mid');
+    expect(branchResponse.state.parent_checkpoint_id).toBe('ckpt-mid');
+    expect(branchResponse.source_checkpoint_id).toBe('ckpt-mid');
   });
 });
