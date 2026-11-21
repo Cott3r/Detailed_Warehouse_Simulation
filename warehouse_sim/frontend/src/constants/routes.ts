@@ -10,6 +10,7 @@ export interface ZoneRouteMeta {
 }
 
 export const ORDER_TIMELINE_PATH = '/orders';
+export const STATISTICS_PATH = '/statistics';
 
 export const ZONE_ROUTES: ZoneRouteMeta[] = [
   {
