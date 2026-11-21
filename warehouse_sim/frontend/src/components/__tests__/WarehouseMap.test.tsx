@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, within } from '@testing-library/react';
 import { MemoryRouter, Routes, Route, useLocation } from 'react-router-dom';
 import { WarehouseMap } from '../WarehouseMap';
+import { STATISTICS_PATH } from '../../constants/routes';
 import { useSimStore } from '../../store/useSimStore';
 import type { WarehouseSnapshotPayload } from '../../types/warehouse';
 
@@ -299,6 +300,7 @@ function renderWithRouter(ui: React.ReactElement, initialEntry = '/') {
       <Routes>
         <Route path="/" element={ui} />
         <Route path="/zones/:slug" element={<div>Zone Detail Route</div>} />
+        <Route path={STATISTICS_PATH} element={<div>Statistics Route</div>} />
       </Routes>
     </MemoryRouter>
   );
@@ -504,6 +506,48 @@ describe('WarehouseMap Component', () => {
     expect(screen.getByTestId('hud-sim-time')).toHaveTextContent('00:02:05');
     expect(screen.getByTestId('hud-in-transit-count')).toHaveTextContent('3 LUs');
     expect(screen.getByTestId('hud-aggregation-status')).toHaveTextContent('DISCRETE TOKENS (30Hz)');
+  });
+
+  it('renders hud-extended-stats with extended_statistics and navigates to /statistics inside Router', () => {
+    const snapshotWithStats: WarehouseSnapshotPayload = {
+      ...mockSnapshot,
+      extended_statistics: {
+        high_bay_pallets_total: 42,
+        high_bay_pallets_by_item: { 'SKU-001': 42 },
+        scp_reserve_cases_total: 320,
+        scp_reserve_cases_by_item: { 'SKU-001': 320 },
+        active_repacking_stations: 2,
+        active_tpos: 7,
+        active_picking_stations: 3,
+      },
+    };
+
+    renderWithRouter(<WarehouseMap snapshot={snapshotWithStats} />);
+
+    const badge = screen.getByTestId('hud-extended-stats');
+    expect(badge.tagName).toBe('A');
+    expect(badge).toHaveAttribute('href', STATISTICS_PATH);
+    expect(badge).toHaveTextContent('HB: 42 plt');
+    expect(badge).toHaveTextContent('SCP: 320 cs');
+    expect(badge).toHaveTextContent('RS: 2');
+    expect(badge).toHaveTextContent('PS: 3');
+    expect(badge).toHaveTextContent('TPO: 7');
+
+    fireEvent.click(badge);
+    expect(screen.getByTestId('current-route-path')).toHaveTextContent(STATISTICS_PATH);
+    expect(screen.getByText('Statistics Route')).toBeInTheDocument();
+  });
+
+  it('renders hud-extended-stats fallback metrics safely when extended_statistics is omitted and outside Router', () => {
+    render(<WarehouseMap />);
+
+    const badge = screen.getByTestId('hud-extended-stats');
+    expect(badge.tagName).toBe('DIV');
+    expect(badge).toHaveTextContent('HB: 150 plt');
+    expect(badge).toHaveTextContent('SCP: 0 cs');
+    expect(badge).toHaveTextContent('RS: 1');
+    expect(badge).toHaveTextContent('PS: 1');
+    expect(badge).toHaveTextContent('TPO: 3');
   });
 
   it('displays high-speed aggregation badge in HUD when speed multiplier is >= 1000', () => {

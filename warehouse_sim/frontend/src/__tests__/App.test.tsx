@@ -3,12 +3,17 @@ import { render, screen, waitFor, fireEvent, cleanup, act } from '@testing-libra
 import { MemoryRouter } from 'react-router-dom';
 import { App } from '../App';
 import { useSimStore } from '../store/useSimStore';
-import { ZONE_ROUTES, ORDER_TIMELINE_PATH } from '../constants/routes';
+import {
+  ZONE_ROUTES,
+  ORDER_TIMELINE_PATH,
+  STATISTICS_PATH,
+} from '../constants/routes';
 import type {
   EntityType,
   WarehouseSnapshotPayload,
   ProfileWithStatesDTO,
   ZoneDetailResponse,
+  SimulationStatisticsResponse,
 } from '../types/warehouse';
 
 function renderApp(initialEntries: string[] = ['/']) {
@@ -159,9 +164,12 @@ describe('App Application Shell', () => {
       orderTimeline: null,
       isLoadingOrderTimeline: false,
       timelineData: null,
+      statistics: null,
+      isLoadingStatistics: false,
       fetchProfiles: vi.fn().mockResolvedValue(undefined),
       loadProfile: vi.fn().mockResolvedValue(undefined),
       fetchTimeline: vi.fn().mockResolvedValue(undefined),
+      fetchStatistics: vi.fn().mockResolvedValue(null),
       fetchZoneDetail: vi.fn().mockResolvedValue(undefined),
       fetchOrderTimeline: vi.fn().mockResolvedValue(undefined),
       fetchOrdersConfig: vi.fn().mockResolvedValue(null),
@@ -313,6 +321,109 @@ describe('App Application Shell', () => {
     await waitFor(() => {
       expect(fetchOrderTimelineSpy).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it('renders StatisticsPage on /statistics, fetches statistics, and displays 5 KPI cards and 3 charts', async () => {
+    const fetchStatisticsSpy = vi.fn().mockResolvedValue(null);
+    const mockStats: SimulationStatisticsResponse = {
+      profile_id: 'default_warehouse',
+      state_id: 'state-uuid-1',
+      sim_time: 120.0,
+      mode: 'LIVE',
+      current: {
+        high_bay_pallets_total: 100,
+        high_bay_pallets_by_item: { 'SKU-001': 60, 'SKU-002': 40 },
+        scp_reserve_cases_total: 420,
+        scp_reserve_cases_by_item: { 'SKU-001': 250, 'SKU-002': 170 },
+        active_repacking_stations: 2,
+        active_tpos: 4,
+        active_picking_stations: 3,
+      },
+      min_sim_time: 0,
+      max_sim_time: 120,
+      series: [
+        {
+          sim_time: 0,
+          scp_reserve_trays: 120,
+          scp_reserve_utilization_pct: 60,
+          hours_of_supply: 2.0,
+          high_bay_pallets_total: 110,
+          high_bay_pallets_by_item: { 'SKU-001': 70, 'SKU-002': 40 },
+          scp_reserve_cases_total: 380,
+          scp_reserve_cases_by_item: { 'SKU-001': 220, 'SKU-002': 160 },
+          active_repacking_stations: 1,
+          active_tpos: 2,
+          active_picking_stations: 1,
+        },
+        {
+          sim_time: 120,
+          scp_reserve_trays: 150,
+          scp_reserve_utilization_pct: 75,
+          hours_of_supply: 2.5,
+          high_bay_pallets_total: 100,
+          high_bay_pallets_by_item: { 'SKU-001': 60, 'SKU-002': 40 },
+          scp_reserve_cases_total: 420,
+          scp_reserve_cases_by_item: { 'SKU-001': 250, 'SKU-002': 170 },
+          active_repacking_stations: 2,
+          active_tpos: 4,
+          active_picking_stations: 3,
+        },
+      ],
+      markers: [],
+    };
+
+    useSimStore.setState({
+      fetchStatistics: fetchStatisticsSpy,
+      statistics: mockStats,
+    });
+
+    renderApp([STATISTICS_PATH]);
+
+    expect(screen.getByTestId('statistics-page')).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { name: 'Simulation Time-Series Statistics' })
+    ).toBeInTheDocument();
+
+    expect(screen.getByTestId('kpi-high-bay-pallets')).toHaveTextContent('100');
+    expect(screen.getByTestId('kpi-scp-reserve-cases')).toHaveTextContent('420');
+    expect(screen.getByTestId('kpi-active-repacking')).toHaveTextContent('2');
+    expect(screen.getByTestId('kpi-active-tpos')).toHaveTextContent('4');
+    expect(screen.getByTestId('kpi-active-picking')).toHaveTextContent('3');
+
+    expect(screen.getByTestId('chart-high-bay-pallets')).toBeInTheDocument();
+    expect(screen.getByTestId('chart-scp-reserve-cases')).toBeInTheDocument();
+    expect(screen.getByTestId('chart-active-resources')).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(fetchStatisticsSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('navigates between Overview and Statistics via ControlHeader link and Back to Overview link', () => {
+    renderApp(['/']);
+
+    expect(screen.getByTestId('warehouse-map-canvas')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('link', { name: 'Statistics' }));
+    expect(screen.getByTestId('statistics-page')).toBeInTheDocument();
+    expect(screen.queryByTestId('warehouse-map-canvas')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('link', { name: /← Back to Overview/i }));
+    expect(screen.getByTestId('warehouse-map-canvas')).toBeInTheDocument();
+    expect(screen.queryByTestId('statistics-page')).not.toBeInTheDocument();
+  });
+
+  it('opens collapsible ReplayTimeline drawer while remaining on /statistics', () => {
+    renderApp([STATISTICS_PATH]);
+
+    expect(screen.getByTestId('statistics-page')).toBeInTheDocument();
+    expect(screen.queryByTestId('replay-timeline-slot')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('toggle-replay-timeline-btn'));
+
+    expect(screen.getByTestId('replay-timeline-slot')).toBeInTheDocument();
+    expect(screen.getByTestId('replay-timeline')).toBeInTheDocument();
+    expect(screen.getByTestId('statistics-page')).toBeInTheDocument();
   });
 
   it('redirects unknown routes to / Overview', () => {

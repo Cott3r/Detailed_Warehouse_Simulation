@@ -3,7 +3,11 @@ import { render, screen, fireEvent, within, act, waitFor } from '@testing-librar
 import { MemoryRouter } from 'react-router-dom';
 import { ControlHeader } from '../ControlHeader';
 import { useSimStore } from '../../store/useSimStore';
-import { ZONE_ROUTES, ORDER_TIMELINE_PATH } from '../../constants/routes';
+import {
+  ZONE_ROUTES,
+  ORDER_TIMELINE_PATH,
+  STATISTICS_PATH,
+} from '../../constants/routes';
 import type {
   BranchStateResponse,
   CheckpointSummaryDTO,
@@ -456,7 +460,25 @@ describe('ControlHeader Component', () => {
 
     const orderLink = within(nav).getByRole('link', { name: 'Order Timeline' });
     expect(orderLink).toHaveAttribute('href', ORDER_TIMELINE_PATH);
+    const statsLink = within(nav).getByRole('link', { name: 'Statistics' });
+    expect(statsLink).toHaveAttribute('href', STATISTICS_PATH);
     expect(screen.queryByTitle(/switch to/i)).not.toBeInTheDocument();
+  });
+
+  it('highlights active Statistics nav link and leaves Overview and Order Timeline inactive on /statistics', () => {
+    renderHeader([STATISTICS_PATH]);
+
+    const nav = screen.getByTestId('primary-nav');
+    const overviewLink = within(nav).getByRole('link', { name: 'Overview' });
+    const orderLink = within(nav).getByRole('link', { name: 'Order Timeline' });
+    const statsLink = within(nav).getByRole('link', { name: 'Statistics' });
+
+    expect(statsLink).toHaveAttribute('aria-current', 'page');
+    expect(statsLink.className).toContain('bg-sky-600/20');
+    expect(overviewLink).not.toHaveAttribute('aria-current', 'page');
+    expect(overviewLink.className).not.toContain('bg-sky-600/20');
+    expect(orderLink).not.toHaveAttribute('aria-current', 'page');
+    expect(orderLink.className).not.toContain('bg-sky-600/20');
   });
 
   it('highlights active zone route link and leaves Overview inactive on /zones/repacking', () => {
