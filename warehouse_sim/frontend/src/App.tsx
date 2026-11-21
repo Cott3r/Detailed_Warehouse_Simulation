@@ -8,7 +8,12 @@ import { OrderGeneratorModal } from './components/OrderGeneratorModal';
 import { ReplayTimeline } from './components/ReplayTimeline';
 import { ZoneDetailPage } from './pages/ZoneDetailPage';
 import { OrderTimelinePage } from './pages/OrderTimelinePage';
-import { ZONE_ROUTES, ORDER_TIMELINE_PATH } from './constants/routes';
+import { StatisticsPage } from './pages/StatisticsPage';
+import {
+  ZONE_ROUTES,
+  ORDER_TIMELINE_PATH,
+  STATISTICS_PATH,
+} from './constants/routes';
 import { useSimStore } from './store/useSimStore';
 
 export const App: React.FC = () => {
@@ -120,6 +125,7 @@ export const App: React.FC = () => {
                 />
               ))}
               <Route path={ORDER_TIMELINE_PATH} element={<OrderTimelinePage />} />
+              <Route path={STATISTICS_PATH} element={<StatisticsPage />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
           )}

@@ -1,8 +1,10 @@
 import type React from 'react';
-import { useInRouterContext, useNavigate } from 'react-router-dom';
+import { Link, useInRouterContext, useNavigate } from 'react-router-dom';
 import { useSimStore } from '../store/useSimStore';
 import { ZoneCard, type ZoneType } from './ZoneCard';
 import { TransitCorridor } from './TransitCorridor';
+import { STATISTICS_PATH } from '../constants/routes';
+import { deriveSnapshotFallbackStatistics } from '../utils/statistics';
 import type {
   WarehouseSnapshotPayload,
   CorridorTelemetry,
@@ -10,7 +12,7 @@ import type {
   EntityType,
   LoadingAidType,
 } from '../types/warehouse';
-import { Activity, Clock, Layers, Zap } from 'lucide-react';
+import { Activity, BarChart3, Clock, Layers, Zap } from 'lucide-react';
 
 export const MAP_LAYOUT = {
   paddingX: 24,
@@ -417,6 +419,51 @@ export function WarehouseMap({
     0
   );
 
+  const extStats =
+    snapshot.extended_statistics ?? deriveSnapshotFallbackStatistics(snapshot);
+
+  const extendedStatsInner = (
+    <>
+      <BarChart3 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+      <span className="text-slate-200">
+        HB:{' '}
+        <span className="text-sky-300 font-bold">
+          {extStats.high_bay_pallets_total}
+        </span>{' '}
+        plt
+      </span>
+      <span className="text-slate-600" aria-hidden="true">
+        |
+      </span>
+      <span className="text-slate-200">
+        SCP:{' '}
+        <span className="text-emerald-300 font-bold">
+          {extStats.scp_reserve_cases_total}
+        </span>{' '}
+        cs
+      </span>
+      <span className="text-slate-600" aria-hidden="true">
+        |
+      </span>
+      <span className="text-slate-200">
+        RS:{' '}
+        <span className="text-amber-300 font-bold">
+          {extStats.active_repacking_stations}
+        </span>
+      </span>
+      <span className="text-slate-200">
+        PS:{' '}
+        <span className="text-violet-300 font-bold">
+          {extStats.active_picking_stations}
+        </span>
+      </span>
+      <span className="text-slate-200">
+        TPO:{' '}
+        <span className="text-teal-300 font-bold">{extStats.active_tpos}</span>
+      </span>
+    </>
+  );
+
   // Corridor Telemetry Fallbacks (guarantees rendering if backend omits a corridor)
   const corridorAForward: CorridorTelemetry =
     snapshot.corridors?.['CORRIDOR_A_FORWARD'] ??
@@ -580,6 +627,24 @@ export function WarehouseMap({
         </div>
 
         <div className="flex items-center gap-2 pointer-events-auto">
+          {inRouter ? (
+            <Link
+              to={STATISTICS_PATH}
+              data-testid="hud-extended-stats"
+              title="View Simulation Time-Series Statistics"
+              className="flex items-center gap-2 px-2.5 py-1 rounded bg-slate-900/90 hover:bg-slate-800/95 border border-slate-700/80 hover:border-sky-500/60 text-slate-300 shadow-md backdrop-blur-xs transition whitespace-nowrap"
+            >
+              {extendedStatsInner}
+            </Link>
+          ) : (
+            <div
+              data-testid="hud-extended-stats"
+              className="flex items-center gap-2 px-2.5 py-1 rounded bg-slate-900/90 border border-slate-700/80 text-slate-300 shadow-md backdrop-blur-xs whitespace-nowrap"
+            >
+              {extendedStatsInner}
+            </div>
+          )}
+
           <div
             data-testid="hud-aggregation-status"
             className={`flex items-center gap-1.5 px-2.5 py-1 rounded border font-semibold shadow-md backdrop-blur-xs ${

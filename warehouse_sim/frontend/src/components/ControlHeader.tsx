@@ -13,10 +13,15 @@ import {
   X,
   LayoutGrid,
   GanttChart,
+  BarChart3,
   Repeat,
 } from 'lucide-react';
 import { useSimStore } from '../store/useSimStore';
-import { ZONE_ROUTES, ORDER_TIMELINE_PATH } from '../constants/routes';
+import {
+  ZONE_ROUTES,
+  ORDER_TIMELINE_PATH,
+  STATISTICS_PATH,
+} from '../constants/routes';
 import { formatTimelineTime } from '../utils/orderTimeline';
 import {
   ProfileStateSelector,
@@ -528,6 +533,15 @@ export const ControlHeader: React.FC = () => {
         >
           <GanttChart className="w-3.5 h-3.5" />
           <span>Order Timeline</span>
+        </NavLink>
+
+        <NavLink
+          to={STATISTICS_PATH}
+          className={navLinkClass}
+          title="Simulation Time-Series Statistics"
+        >
+          <BarChart3 className="w-3.5 h-3.5" />
+          <span>Statistics</span>
         </NavLink>
 
         <button
