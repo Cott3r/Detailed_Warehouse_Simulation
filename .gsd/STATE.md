@@ -5,16 +5,15 @@
 
 ## Current Position
 - **Milestone**: `v8.0` — Scalable External/Procedural SKU Catalogs & Repacking Optimization YAML Export (`warehouse_sim`)
-- **Phase**: Not started (Phases `1`–`4` planned)
-- **Status**: Milestone planned
+- **Phase**: `1` (`External & Procedural SKU Catalog Schema & Generator`)
+- **Task**: Planning complete
+- **Status**: Ready for execution
 
 ## Last Session Summary
-- Completed and archived Milestone `v7.0` (tag `v7.0`).
-- Created Milestone `v8.0` in `.gsd/ROADMAP.md`, `.gsd/SPEC.md`, `.gsd/DECISIONS.md`, and `.gsd/STATE.md` with 4 phases:
-  1. Phase 1: External & Procedural SKU Catalog Schema & Generator
-  2. Phase 2: 10,000-SKU Engine, Persistence, Telemetry & UI Scalability
-  3. Phase 3: Section 5.1 Discrete Time-Bucket Repacking Optimization YAML Export (Backend & CLI)
-  4. Phase 4: Frontend Export Controls & End-to-End Verification
+- Completed Phase 1 research (`.gsd/phases/1/RESEARCH.md`) and created `3` verified execution plans across `3` waves (`checker: pass (after 2 iteration(s))`):
+  - `01-PLAN.md` (Wave 1, 3 tasks): Procedural item-archetype schema and deterministic 10,000+ SKU `PCG64` generator
+  - `02-PLAN.md` (Wave 2, 3 tasks): `WarehouseConfig` external/procedural catalog integration and self-contained SQLite YAML persistence
+  - `03-PLAN.md` (Wave 3, 3 tasks): Baseline warehouse profile migration to external catalogs and 10,000-SKU reference profile/catalog
 
 ## In-Progress Work
 - None.
@@ -23,4 +22,4 @@
 - None.
 
 ## Next Steps
-1. Run `/plan 1` to create Phase 1 execution plans (`External & Procedural SKU Catalog Schema & Generator`).
+1. `/execute 1` — Run all Phase 1 plans (`01-PLAN.md` → `02-PLAN.md` → `03-PLAN.md`).
