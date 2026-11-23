@@ -1205,4 +1205,44 @@ def test_zero_initial_picking_reserve_override_and_round_trip(tmp_path: Path):
     assert all(it.initial_picking_reserve_cases == 0 for it in proc_reloaded.items)
 
 
+def test_reference_profile_warehouse_10000_skus():
+    cfg1 = load_warehouse_config("warehouse_sim/config/warehouse_10000_skus.yaml")
+    cfg2 = load_warehouse_config("warehouse_sim/config/warehouse_10000_skus.yaml")
+
+    assert cfg1.profile_name == "warehouse_10000_skus"
+    assert cfg1.items == cfg2.items
+    assert len(cfg1.items) == 10_000
+
+    item_numbers = [item.item_number for item in cfg1.items]
+    assert len(set(item_numbers)) == 10_000
+    assert item_numbers == [f"SKU-{idx:05d}" for idx in range(1, 10_001)]
+    assert {item.abc_class for item in cfg1.items} == {"A", "B", "C"}
+
+    total_pallets = sum(item.initial_high_bay_pallets for item in cfg1.items)
+    assert 20_000 <= total_pallets <= 50_000
+
+    total_reserve = sum(item.initial_picking_reserve_cases for item in cfg1.items)
+    assert total_reserve <= 2500 <= cfg1.storage.picking_reserve_max_trays
+
+    persisted_yaml = cfg1.to_persisted_yaml()
+    assert len(persisted_yaml.encode("utf-8")) < 10_000
+    reloaded = WarehouseConfig.model_validate(yaml_safe_load_fast(persisted_yaml))
+    assert reloaded.items == cfg1.items
+
+
+def test_runner_registry_ignores_catalogs_subdir(tmp_path: Path):
+    registry = RunnerRegistry(
+        db_url=f"sqlite:///{tmp_path / 'registry.db'}",
+        config_dir=Path("warehouse_sim/config"),
+    )
+    profiles = registry.list_profiles_with_states()
+    profile_names = [profile.profile_name for profile in profiles]
+    assert sorted(profile_names) == [
+        "default_warehouse",
+        "default_warehouse_zero_reserve",
+        "high_throughput_warehouse",
+        "warehouse_10000_skus",
+    ]
+    assert all("catalog" not in name for name in profile_names)
+
 
