@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Boxes,
@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Warehouse,
 } from 'lucide-react';
+import type { ZoneLUExplorerServerQueryPatch } from '../components/zone-detail/ZoneDetailShared';
 import { ZoneSpecificViewRouter } from '../components/zone-detail/ZoneSpecificViews';
 import { getZoneMetaBySlug } from '../constants/routes';
 import { useSimAutoRefresh } from '../hooks/useSimAutoRefresh';
@@ -16,6 +17,7 @@ import { useSimStore } from '../store/useSimStore';
 import type {
   CanonicalZoneId,
   WarehouseSnapshotPayload,
+  ZoneDetailQueryOptions,
   ZoneSlug,
 } from '../types/warehouse';
 
@@ -48,7 +50,10 @@ function getFallbackZoneSummary(
       return {
         totalLusCount: snapshot.high_bay_zone.total_pallets,
         stationsCount: 0,
-        skuCount: snapshot.high_bay_zone.sku_breakdown.length,
+        skuCount:
+          typeof snapshot.high_bay_zone.active_sku_count === 'number'
+            ? snapshot.high_bay_zone.active_sku_count
+            : snapshot.high_bay_zone.sku_breakdown.length,
         contextNote: `${snapshot.high_bay_zone.total_cases} total cases (${snapshot.high_bay_zone.full_pallets_count} full / ${snapshot.high_bay_zone.partial_pallets_count} partial pallets)`,
       };
     case 'ZONE_2_REPACKING': {
@@ -66,7 +71,10 @@ function getFallbackZoneSummary(
       return {
         totalLusCount: snapshot.scp_reserve_zone.current_trays,
         stationsCount: 0,
-        skuCount: Object.keys(snapshot.scp_reserve_zone.sku_tray_counts).length,
+        skuCount:
+          typeof snapshot.scp_reserve_zone.stocked_sku_count === 'number'
+            ? snapshot.scp_reserve_zone.stocked_sku_count
+            : Object.keys(snapshot.scp_reserve_zone.sku_tray_counts).length,
         contextNote: `${snapshot.scp_reserve_zone.current_trays} / ${snapshot.scp_reserve_zone.max_trays} trays (${snapshot.scp_reserve_zone.utilization_pct.toFixed(1)}% utilization)`,
       };
     case 'ZONE_4_PICKING': {
@@ -115,6 +123,103 @@ export const ZoneDetailPage: React.FC<ZoneDetailPageProps> = ({ zoneSlug }) => {
         : undefined;
   const isReplayMode = mode === 'REPLAY' || snapshot?.mode === 'REPLAY';
 
+  const [luOffset, setLuOffset] = useState(0);
+  const [luSearch, setLuSearch] = useState('');
+  const [debouncedLuSearch, setDebouncedLuSearch] = useState('');
+  const [luTypeFilter, setLuTypeFilter] = useState('ALL');
+  const [luSkuFilter, setLuSkuFilter] = useState<string | null>(null);
+  const [skuOffset, setSkuOffset] = useState(0);
+  const [skuSearch, setSkuSearch] = useState('');
+  const [debouncedSkuSearch, setDebouncedSkuSearch] = useState('');
+
+  useEffect(() => {
+    setLuOffset(0);
+    setLuSearch('');
+    setDebouncedLuSearch('');
+    setLuTypeFilter('ALL');
+    setLuSkuFilter(null);
+    setSkuOffset(0);
+    setSkuSearch('');
+    setDebouncedSkuSearch('');
+  }, [meta.zoneId, activeProfileId, activeStateId]);
+
+  useEffect(() => {
+    const trimmed = luSearch.trim();
+    if (trimmed === debouncedLuSearch) return;
+    if (!trimmed) {
+      setDebouncedLuSearch('');
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedLuSearch(trimmed);
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [luSearch, debouncedLuSearch]);
+
+  useEffect(() => {
+    const trimmed = skuSearch.trim();
+    if (trimmed === debouncedSkuSearch) return;
+    if (!trimmed) {
+      setDebouncedSkuSearch('');
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedSkuSearch(trimmed);
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [skuSearch, debouncedSkuSearch]);
+
+  const currentDetail =
+    zoneDetail?.zone_id === meta.zoneId ? zoneDetail : null;
+  const isPaginatedZone = Boolean(currentDetail?.is_paginated);
+  const hasActiveServerQuery =
+    luOffset > 0 ||
+    Boolean(debouncedLuSearch) ||
+    (Boolean(luTypeFilter) && luTypeFilter !== 'ALL') ||
+    Boolean(luSkuFilter) ||
+    skuOffset > 0 ||
+    Boolean(debouncedSkuSearch);
+
+  const buildServerQueryOptions = useCallback(
+    (): Omit<ZoneDetailQueryOptions, 'stateId'> => ({
+      ...(effectiveReplayTime !== undefined ? { simTime: effectiveReplayTime } : {}),
+      limit: 100,
+      offset: luOffset,
+      search: debouncedLuSearch || undefined,
+      luType:
+        luTypeFilter && luTypeFilter !== 'ALL' ? luTypeFilter : undefined,
+      skuFilter: luSkuFilter || undefined,
+      skuLimit: 100,
+      skuOffset,
+      skuSearch: debouncedSkuSearch || undefined,
+    }),
+    [
+      effectiveReplayTime,
+      luOffset,
+      debouncedLuSearch,
+      luTypeFilter,
+      luSkuFilter,
+      skuOffset,
+      debouncedSkuSearch,
+    ]
+  );
+
+  const triggerZoneFetch = useCallback(() => {
+    if (!fetchZoneDetail) return;
+    if (isPaginatedZone && hasActiveServerQuery) {
+      void fetchZoneDetail(meta.zoneId, buildServerQueryOptions());
+    } else {
+      void fetchZoneDetail(meta.zoneId, effectiveReplayTime);
+    }
+  }, [
+    fetchZoneDetail,
+    isPaginatedZone,
+    hasActiveServerQuery,
+    meta.zoneId,
+    buildServerQueryOptions,
+    effectiveReplayTime,
+  ]);
+
   useSimAutoRefresh({
     enabled: Boolean(activeProfileId && meta.zoneId),
     scopeKey: `${activeProfileId ?? ''}|${activeStateId ?? ''}|${meta.zoneId}|${effectiveReplayTime ?? 'live'}`,
@@ -122,14 +227,168 @@ export const ZoneDetailPage: React.FC<ZoneDetailPageProps> = ({ zoneSlug }) => {
     runStatus: snapshot?.run_status,
     mode: isReplayMode ? 'REPLAY' : (snapshot?.mode ?? mode),
     dataRevision,
-    onRefresh: () => fetchZoneDetail?.(meta.zoneId, effectiveReplayTime),
+    onRefresh: triggerZoneFetch,
   });
 
-  const currentDetail =
-    zoneDetail?.zone_id === meta.zoneId ? zoneDetail : null;
+  useEffect(() => {
+    if (!activeProfileId || !isPaginatedZone || !fetchZoneDetail) return;
+    if (!hasActiveServerQuery) return;
+    void fetchZoneDetail(meta.zoneId, buildServerQueryOptions());
+  }, [
+    activeProfileId,
+    isPaginatedZone,
+    fetchZoneDetail,
+    hasActiveServerQuery,
+    meta.zoneId,
+    buildServerQueryOptions,
+  ]);
+
+  const handleLuServerQueryChange = useCallback(
+    (patch: ZoneLUExplorerServerQueryPatch) => {
+      if (patch.offset !== undefined) {
+        setLuOffset(patch.offset);
+      }
+      if (patch.search !== undefined) {
+        setLuSearch(patch.search);
+      }
+      if (patch.luType !== undefined) {
+        setLuTypeFilter(patch.luType);
+      }
+      if (patch.skuFilter !== undefined) {
+        setLuSkuFilter(patch.skuFilter);
+      }
+      if (
+        currentDetail?.is_paginated &&
+        patch.search === '' &&
+        (patch.offset ?? luOffset) === 0 &&
+        (patch.luType ?? luTypeFilter) === 'ALL' &&
+        (patch.skuFilter !== undefined ? patch.skuFilter : luSkuFilter) === null &&
+        skuOffset === 0 &&
+        !debouncedSkuSearch
+      ) {
+        void fetchZoneDetail?.(meta.zoneId, buildServerQueryOptions());
+      }
+    },
+    [
+      currentDetail?.is_paginated,
+      luOffset,
+      luTypeFilter,
+      luSkuFilter,
+      skuOffset,
+      debouncedSkuSearch,
+      fetchZoneDetail,
+      meta.zoneId,
+      buildServerQueryOptions,
+    ]
+  );
+
+  const handleSkuSearchChange = useCallback(
+    (nextSearch: string) => {
+      setSkuSearch(nextSearch);
+      setSkuOffset(0);
+      if (
+        currentDetail?.is_paginated &&
+        nextSearch === '' &&
+        luOffset === 0 &&
+        !debouncedLuSearch &&
+        luTypeFilter === 'ALL' &&
+        luSkuFilter === null
+      ) {
+        void fetchZoneDetail?.(meta.zoneId, {
+          ...(effectiveReplayTime !== undefined ? { simTime: effectiveReplayTime } : {}),
+          limit: 100,
+          offset: 0,
+          skuLimit: 100,
+          skuOffset: 0,
+        });
+      }
+    },
+    [
+      currentDetail?.is_paginated,
+      luOffset,
+      debouncedLuSearch,
+      luTypeFilter,
+      luSkuFilter,
+      fetchZoneDetail,
+      meta.zoneId,
+      effectiveReplayTime,
+    ]
+  );
+
+  const handleSkuPageChange = useCallback(
+    (nextOffset: number) => {
+      setSkuOffset(nextOffset);
+      if (
+        currentDetail?.is_paginated &&
+        nextOffset === 0 &&
+        !debouncedSkuSearch &&
+        luOffset === 0 &&
+        !debouncedLuSearch &&
+        luTypeFilter === 'ALL' &&
+        luSkuFilter === null
+      ) {
+        void fetchZoneDetail?.(meta.zoneId, {
+          ...(effectiveReplayTime !== undefined ? { simTime: effectiveReplayTime } : {}),
+          limit: 100,
+          offset: 0,
+          skuLimit: 100,
+          skuOffset: 0,
+        });
+      }
+    },
+    [
+      currentDetail?.is_paginated,
+      debouncedSkuSearch,
+      luOffset,
+      debouncedLuSearch,
+      luTypeFilter,
+      luSkuFilter,
+      fetchZoneDetail,
+      meta.zoneId,
+      effectiveReplayTime,
+    ]
+  );
+
+  const handleSkuFilterClick = useCallback(
+    (nextSku: string | null) => {
+      setLuSkuFilter(nextSku);
+      setLuOffset(0);
+      if (
+        currentDetail?.is_paginated &&
+        nextSku === null &&
+        luOffset === 0 &&
+        !debouncedLuSearch &&
+        luTypeFilter === 'ALL' &&
+        skuOffset === 0 &&
+        !debouncedSkuSearch
+      ) {
+        void fetchZoneDetail?.(meta.zoneId, {
+          ...(effectiveReplayTime !== undefined ? { simTime: effectiveReplayTime } : {}),
+          limit: 100,
+          offset: 0,
+          skuLimit: 100,
+          skuOffset: 0,
+        });
+      }
+    },
+    [
+      currentDetail?.is_paginated,
+      luOffset,
+      debouncedLuSearch,
+      luTypeFilter,
+      skuOffset,
+      debouncedSkuSearch,
+      fetchZoneDetail,
+      meta.zoneId,
+      effectiveReplayTime,
+    ]
+  );
+
   const fallback = getFallbackZoneSummary(meta.zoneId, snapshot);
 
-  const totalLusCount = currentDetail?.total_lus_count ?? fallback.totalLusCount;
+  const totalLusCount =
+    currentDetail?.total_lus_count ??
+    (currentDetail ? currentDetail.stationary_lus.length : fallback.totalLusCount);
   const stationsCount = currentDetail?.stations.length ?? fallback.stationsCount;
   const rawSkuTrayCounts = currentDetail?.metrics?.sku_tray_counts;
   const zone3SkuCount =
@@ -138,10 +397,21 @@ export const ZoneDetailPage: React.FC<ZoneDetailPageProps> = ({ zoneSlug }) => {
     !Array.isArray(rawSkuTrayCounts)
       ? Object.keys(rawSkuTrayCounts as Record<string, number>).length
       : 0;
-  const skuCount =
-    meta.zoneId === 'ZONE_3_SCP_RESERVE' && currentDetail
-      ? zone3SkuCount
-      : (currentDetail?.sku_breakdown.length ?? fallback.skuCount);
+  const skuCount = currentDetail
+    ? meta.zoneId === 'ZONE_3_SCP_RESERVE'
+      ? (typeof currentDetail.total_skus_count === 'number'
+          ? currentDetail.total_skus_count
+          : typeof currentDetail.metrics?.stocked_sku_count === 'number'
+            ? currentDetail.metrics.stocked_sku_count
+            : zone3SkuCount)
+      : meta.zoneId === 'ZONE_1_HIGH_BAY'
+        ? (typeof currentDetail.total_skus_count === 'number'
+            ? currentDetail.total_skus_count
+            : typeof currentDetail.metrics?.active_sku_count === 'number'
+              ? currentDetail.metrics.active_sku_count
+              : currentDetail.sku_breakdown.length)
+        : (currentDetail.total_skus_count ?? currentDetail.sku_breakdown.length)
+    : fallback.skuCount;
 
   const displaySimTime =
     currentDetail?.sim_time_formatted ??
@@ -207,7 +477,7 @@ export const ZoneDetailPage: React.FC<ZoneDetailPageProps> = ({ zoneSlug }) => {
 
             <button
               type="button"
-              onClick={() => void fetchZoneDetail?.(meta.zoneId, effectiveReplayTime)}
+              onClick={triggerZoneFetch}
               disabled={!activeProfileId}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 text-xs font-medium text-slate-200 transition cursor-pointer disabled:cursor-not-allowed"
             >
@@ -304,6 +574,25 @@ export const ZoneDetailPage: React.FC<ZoneDetailPageProps> = ({ zoneSlug }) => {
           <ZoneSpecificViewRouter
             detail={currentDetail}
             onSelectEntity={(id, type) => void selectEntity?.(id, type)}
+            skuOffset={skuOffset}
+            skuLimit={100}
+            totalSkusCount={currentDetail.total_skus_count}
+            filteredSkusCount={currentDetail.filtered_skus_count}
+            hasMoreSkus={currentDetail.has_more_skus}
+            skuSearch={skuSearch}
+            onSkuSearchChange={handleSkuSearchChange}
+            onSkuPageChange={handleSkuPageChange}
+            onSkuFilterClick={
+              isPaginatedZone ? handleSkuFilterClick : undefined
+            }
+            activeSkuFilter={isPaginatedZone ? luSkuFilter : undefined}
+            luOffset={luOffset}
+            luLimit={100}
+            luSearch={luSearch}
+            luTypeFilter={luTypeFilter}
+            onLuServerQueryChange={
+              isPaginatedZone ? handleLuServerQueryChange : undefined
+            }
           />
         ) : isLoadingZoneDetail ? (
           <section

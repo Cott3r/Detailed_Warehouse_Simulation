@@ -1,18 +1,23 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   Boxes,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Cpu,
   Layers,
   Package,
+  Search,
   Truck,
+  X,
 } from 'lucide-react';
 import { formatCountdown, getSkuDotColor } from '../ZoneCard';
 import {
   ZoneLUExplorer,
+  type ZoneLUExplorerServerQueryPatch,
   ZoneMetricTile,
   ZoneQueuePanel,
   ZoneStationGrid,
@@ -24,9 +29,27 @@ import type {
   ZoneDetailResponse,
 } from '../../types/warehouse';
 
+const SKU_CLIENT_PAGE_SIZE = 50;
+const SKU_SERVER_PAGE_SIZE = 100;
+
 export interface ZoneDetailViewProps {
   detail: ZoneDetailResponse;
   onSelectEntity: (id: string, type: EntityType) => void;
+  skuOffset?: number;
+  skuLimit?: number;
+  totalSkusCount?: number | null;
+  filteredSkusCount?: number | null;
+  hasMoreSkus?: boolean;
+  skuSearch?: string;
+  onSkuSearchChange?: (search: string) => void;
+  onSkuPageChange?: (nextOffset: number) => void;
+  onSkuFilterClick?: (sku: string | null) => void;
+  activeSkuFilter?: string | null;
+  luOffset?: number;
+  luLimit?: number;
+  luSearch?: string;
+  luTypeFilter?: string;
+  onLuServerQueryChange?: (patch: ZoneLUExplorerServerQueryPatch) => void;
 }
 
 function asMetricNumber(value: unknown, fallback: number): number {
@@ -102,19 +125,260 @@ function AbcClassBadge({ abcClass }: { abcClass: SKUBreakdownItem['abc_class'] }
   );
 }
 
+function buildLUExplorerServerProps(props: ZoneDetailViewProps) {
+  const {
+    detail,
+    luOffset,
+    luLimit,
+    luSearch,
+    luTypeFilter,
+    activeSkuFilter,
+    onLuServerQueryChange,
+  } = props;
+  if (!detail.is_paginated) {
+    return {};
+  }
+  return {
+    isServerPaginated: true,
+    totalLusCount: detail.total_lus_count,
+    filteredLusCount: detail.filtered_lus_count ?? detail.total_lus_count,
+    hasMoreLus: Boolean(detail.has_more_lus),
+    serverOffset: luOffset ?? 0,
+    serverLimit: luLimit ?? 100,
+    serverSearch: luSearch ?? '',
+    serverLuType: luTypeFilter ?? 'ALL',
+    serverSkuFilter: activeSkuFilter ?? null,
+    onServerQueryChange: onLuServerQueryChange,
+  };
+}
+
+function useSkuPagination<T>(
+  rows: T[],
+  props: ZoneDetailViewProps,
+  defaultTotalCount: number,
+  matchesSearch: (row: T, queryLower: string) => boolean
+) {
+  const {
+    detail,
+    skuOffset = 0,
+    skuLimit = SKU_SERVER_PAGE_SIZE,
+    totalSkusCount,
+    filteredSkusCount,
+    hasMoreSkus,
+    skuSearch = '',
+    onSkuSearchChange,
+    onSkuPageChange,
+  } = props;
+
+  const isServerPaginated = Boolean(detail.is_paginated);
+  const [localSearch, setLocalSearch] = useState('');
+  const [localPage, setLocalPage] = useState(1);
+
+  useEffect(() => {
+    setLocalPage(1);
+  }, [localSearch, rows.length]);
+
+  const showControls = isServerPaginated || rows.length > SKU_CLIENT_PAGE_SIZE;
+
+  const filteredClientRows = useMemo(() => {
+    if (isServerPaginated || !showControls) {
+      return rows;
+    }
+    const q = localSearch.trim().toLowerCase();
+    if (!q) {
+      return rows;
+    }
+    return rows.filter((row) => matchesSearch(row, q));
+  }, [isServerPaginated, showControls, rows, localSearch, matchesSearch]);
+
+  const effectiveTotalSkus =
+    totalSkusCount ?? detail.total_skus_count ?? defaultTotalCount;
+  const effectiveFilteredSkus = isServerPaginated
+    ? (filteredSkusCount ?? detail.filtered_skus_count ?? effectiveTotalSkus)
+    : filteredClientRows.length;
+
+  const pageSize = isServerPaginated ? Math.max(1, skuLimit) : SKU_CLIENT_PAGE_SIZE;
+  const totalPages = Math.max(1, Math.ceil(effectiveFilteredSkus / pageSize));
+  const safePage = isServerPaginated
+    ? Math.floor(Math.max(0, skuOffset) / pageSize) + 1
+    : Math.min(localPage, totalPages);
+
+  const visibleRows = useMemo(() => {
+    if (isServerPaginated || !showControls) {
+      return rows;
+    }
+    const start = (safePage - 1) * SKU_CLIENT_PAGE_SIZE;
+    return filteredClientRows.slice(start, start + SKU_CLIENT_PAGE_SIZE);
+  }, [isServerPaginated, showControls, rows, filteredClientRows, safePage]);
+
+  const rangeStart = isServerPaginated
+    ? visibleRows.length === 0
+      ? 0
+      : skuOffset + 1
+    : visibleRows.length === 0
+      ? 0
+      : (safePage - 1) * SKU_CLIENT_PAGE_SIZE + 1;
+  const rangeEnd = isServerPaginated
+    ? skuOffset + visibleRows.length
+    : (safePage - 1) * SKU_CLIENT_PAGE_SIZE + visibleRows.length;
+
+  const canPrev = isServerPaginated ? skuOffset > 0 : safePage > 1;
+  const canNext = isServerPaginated
+    ? Boolean(hasMoreSkus ?? detail.has_more_skus) ||
+      skuOffset + visibleRows.length < effectiveFilteredSkus
+    : safePage < totalPages;
+
+  const handleSearchChange = (nextSearch: string) => {
+    if (isServerPaginated) {
+      onSkuSearchChange?.(nextSearch);
+    } else {
+      setLocalSearch(nextSearch);
+    }
+  };
+
+  const handlePrev = () => {
+    if (isServerPaginated) {
+      onSkuPageChange?.(Math.max(0, skuOffset - pageSize));
+    } else {
+      setLocalPage((p) => Math.max(1, p - 1));
+    }
+  };
+
+  const handleNext = () => {
+    if (isServerPaginated) {
+      onSkuPageChange?.(skuOffset + pageSize);
+    } else {
+      setLocalPage((p) => Math.min(totalPages, p + 1));
+    }
+  };
+
+  return {
+    isServerPaginated,
+    showControls,
+    visibleRows,
+    effectiveTotalSkus,
+    effectiveFilteredSkus,
+    searchValue: isServerPaginated ? skuSearch : localSearch,
+    handleSearchChange,
+    rangeStart,
+    rangeEnd,
+    safePage,
+    totalPages,
+    canPrev,
+    canNext,
+    handlePrev,
+    handleNext,
+  };
+}
+
+function SkuSearchInput({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (nextValue: string) => void;
+}) {
+  return (
+    <div className="relative w-full sm:w-64">
+      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+      <input
+        type="text"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder="Search SKU or name..."
+        aria-label="Search SKUs"
+        data-testid="sku-table-search"
+        className="w-full pl-8 pr-7 py-1.5 rounded bg-slate-950 border border-slate-700 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
+      />
+      {value && (
+        <button
+          type="button"
+          onClick={() => onChange('')}
+          aria-label="Clear SKU search"
+          className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      )}
+    </div>
+  );
+}
+
+function SkuPaginationFooter({
+  rangeStart,
+  rangeEnd,
+  filteredCount,
+  safePage,
+  totalPages,
+  canPrev,
+  canNext,
+  onPrev,
+  onNext,
+}: {
+  rangeStart: number;
+  rangeEnd: number;
+  filteredCount: number;
+  safePage: number;
+  totalPages: number;
+  canPrev: boolean;
+  canNext: boolean;
+  onPrev: () => void;
+  onNext: () => void;
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+      <div data-testid="sku-table-range" className="text-[11px] font-mono text-slate-400">
+        Showing {rangeStart.toLocaleString()}–{rangeEnd.toLocaleString()} of{' '}
+        {filteredCount.toLocaleString()}
+      </div>
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          data-testid="sku-page-prev"
+          disabled={!canPrev}
+          onClick={onPrev}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-950 border border-slate-700 text-xs font-mono text-slate-200 disabled:opacity-40 hover:bg-slate-800 cursor-pointer disabled:cursor-not-allowed"
+        >
+          <ChevronLeft className="w-3.5 h-3.5" />
+          Previous
+        </button>
+        <span className="px-2 text-xs font-mono text-slate-400">
+          Page {safePage} of {totalPages}
+        </span>
+        <button
+          type="button"
+          data-testid="sku-page-next"
+          disabled={!canNext}
+          onClick={onNext}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-950 border border-slate-700 text-xs font-mono text-slate-200 disabled:opacity-40 hover:bg-slate-800 cursor-pointer disabled:cursor-not-allowed"
+        >
+          Next
+          <ChevronRight className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
 // =============================================================================
 // Zone 1: High Bay Reserve
 // =============================================================================
 
 /**
  * Full High Bay Reserve view: KPI strip, interactive SKU breakdown table,
- * uncapped Pallet Explorer, and Corridor A queues.
+ * Pallet Explorer, and Corridor A queues.
  */
-export const HighBayDetailView: React.FC<ZoneDetailViewProps> = ({
-  detail,
-  onSelectEntity,
-}) => {
+export const HighBayDetailView: React.FC<ZoneDetailViewProps> = (props) => {
+  const {
+    detail,
+    onSelectEntity,
+    onSkuFilterClick,
+    activeSkuFilter,
+  } = props;
   const [selectedSku, setSelectedSku] = useState<string | null>(null);
+
+  const effectiveSkuFilter =
+    activeSkuFilter !== undefined ? activeSkuFilter : selectedSku;
 
   const totalPallets = asMetricNumber(
     detail.metrics.total_pallets,
@@ -133,8 +397,27 @@ export const HighBayDetailView: React.FC<ZoneDetailViewProps> = ({
     detail.stationary_lus.reduce((sum, lu) => sum + lu.quantity_cases, 0)
   );
 
+  const defaultTotalSkus =
+    typeof detail.metrics.active_sku_count === 'number'
+      ? detail.metrics.active_sku_count
+      : detail.sku_breakdown.length;
+
+  const skuPagination = useSkuPagination(
+    detail.sku_breakdown,
+    props,
+    defaultTotalSkus,
+    (sku, q) =>
+      sku.item_number.toLowerCase().includes(q) ||
+      sku.item_name.toLowerCase().includes(q)
+  );
+
   const toggleSku = (itemNumber: string) => {
-    setSelectedSku((prev) => (prev === itemNumber ? null : itemNumber));
+    const nextSku = effectiveSkuFilter === itemNumber ? null : itemNumber;
+    if (onSkuFilterClick) {
+      onSkuFilterClick(nextSku);
+    } else {
+      setSelectedSku(nextSku);
+    }
   };
 
   return (
@@ -143,19 +426,19 @@ export const HighBayDetailView: React.FC<ZoneDetailViewProps> = ({
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <ZoneMetricTile
           label="Total Pallets"
-          value={totalPallets}
+          value={totalPallets.toLocaleString()}
           accentClass="text-sky-300"
           icon={<Boxes className="w-5 h-5 text-sky-400/80" />}
         />
         <ZoneMetricTile
           label="Full Pallets"
-          value={fullPallets}
+          value={fullPallets.toLocaleString()}
           accentClass="text-slate-100"
           icon={<Package className="w-5 h-5 text-emerald-400/80" />}
         />
         <ZoneMetricTile
           label="Partial Pallets"
-          value={partialPallets}
+          value={partialPallets.toLocaleString()}
           accentClass="text-amber-300"
           icon={<Layers className="w-5 h-5 text-amber-400/80" />}
         />
@@ -178,18 +461,33 @@ export const HighBayDetailView: React.FC<ZoneDetailViewProps> = ({
             <h2 className="text-xs font-bold uppercase tracking-wider text-slate-200">
               SKU Breakdown
             </h2>
-            <span className="px-2 py-0.5 rounded bg-slate-800 text-[11px] font-mono text-slate-300">
-              {detail.sku_breakdown.length} SKUs
+            <span
+              data-testid="high-bay-sku-count-badge"
+              className="px-2 py-0.5 rounded bg-slate-800 text-[11px] font-mono text-slate-300"
+            >
+              {skuPagination.effectiveFilteredSkus !== skuPagination.effectiveTotalSkus
+                ? `${skuPagination.effectiveFilteredSkus.toLocaleString()} / ${skuPagination.effectiveTotalSkus.toLocaleString()} SKUs`
+                : `${skuPagination.effectiveTotalSkus.toLocaleString()} SKUs`}
             </span>
           </div>
-          <span className="text-[11px] font-mono text-slate-400">
-            Click a SKU row to filter pallets below
-          </span>
+          <div className="flex flex-wrap items-center gap-3">
+            {skuPagination.showControls && (
+              <SkuSearchInput
+                value={skuPagination.searchValue}
+                onChange={skuPagination.handleSearchChange}
+              />
+            )}
+            <span className="text-[11px] font-mono text-slate-400">
+              Click a SKU row to filter pallets below
+            </span>
+          </div>
         </div>
 
-        {detail.sku_breakdown.length === 0 ? (
+        {skuPagination.visibleRows.length === 0 ? (
           <div className="rounded border border-dashed border-slate-800 bg-slate-950/50 p-5 text-center text-xs font-mono text-slate-400">
-            No SKUs currently stored in High Bay Reserve.
+            {skuPagination.effectiveTotalSkus === 0
+              ? 'No SKUs currently stored in High Bay Reserve.'
+              : 'No SKUs match the active search.'}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -206,8 +504,8 @@ export const HighBayDetailView: React.FC<ZoneDetailViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
-                {detail.sku_breakdown.map((sku) => {
-                  const isSelected = selectedSku === sku.item_number;
+                {skuPagination.visibleRows.map((sku) => {
+                  const isSelected = effectiveSkuFilter === sku.item_number;
                   return (
                     <tr
                       key={sku.item_id}
@@ -260,17 +558,38 @@ export const HighBayDetailView: React.FC<ZoneDetailViewProps> = ({
             </table>
           </div>
         )}
+
+        {skuPagination.showControls && (
+          <SkuPaginationFooter
+            rangeStart={skuPagination.rangeStart}
+            rangeEnd={skuPagination.rangeEnd}
+            filteredCount={skuPagination.effectiveFilteredSkus}
+            safePage={skuPagination.safePage}
+            totalPages={skuPagination.totalPages}
+            canPrev={skuPagination.canPrev}
+            canNext={skuPagination.canNext}
+            onPrev={skuPagination.handlePrev}
+            onNext={skuPagination.handleNext}
+          />
+        )}
       </section>
 
-      {/* Uncapped Pallet Inventory */}
+      {/* Pallet Inventory */}
       <ZoneLUExplorer
         title="Pallet Inventory"
         lus={detail.stationary_lus}
         mode="PALLET"
-        skuFilter={selectedSku}
-        onClearSkuFilter={() => setSelectedSku(null)}
+        skuFilter={effectiveSkuFilter}
+        onClearSkuFilter={() => {
+          if (onSkuFilterClick) {
+            onSkuFilterClick(null);
+          } else {
+            setSelectedSku(null);
+          }
+        }}
         onSelectEntity={onSelectEntity}
         emptyMessage="No pallets currently stored in High Bay Reserve."
+        {...buildLUExplorerServerProps(props)}
       />
 
       {/* Corridor Queues */}
@@ -291,10 +610,8 @@ export const HighBayDetailView: React.FC<ZoneDetailViewProps> = ({
  * Full Repacking Stations view: station fleet KPIs, individual Robot/Worker station cards,
  * docked At-Station LUs, and inbound/outbound corridor queues.
  */
-export const RepackingDetailView: React.FC<ZoneDetailViewProps> = ({
-  detail,
-  onSelectEntity,
-}) => {
+export const RepackingDetailView: React.FC<ZoneDetailViewProps> = (props) => {
+  const { detail, onSelectEntity } = props;
   const fleet = computeStationFleetStats(detail);
 
   return (
@@ -342,6 +659,7 @@ export const RepackingDetailView: React.FC<ZoneDetailViewProps> = ({
         mode="MIXED"
         onSelectEntity={onSelectEntity}
         emptyMessage="No pallets or staging trays currently docked at repacking stations."
+        {...buildLUExplorerServerProps(props)}
       />
 
       {/* Corridor Queues */}
@@ -360,13 +678,20 @@ export const RepackingDetailView: React.FC<ZoneDetailViewProps> = ({
 
 /**
  * Full Picking Reserve view: Reserve health & tray capacity panel (with max_trays===0 guard),
- * SKU distribution read from metrics.sku_tray_counts, uncapped Tray Explorer, and Corridor B/C queues.
+ * SKU distribution read from metrics.sku_tray_counts, Tray Explorer, and Corridor B/C queues.
  */
-export const PickingReserveDetailView: React.FC<ZoneDetailViewProps> = ({
-  detail,
-  onSelectEntity,
-}) => {
+export const PickingReserveDetailView: React.FC<ZoneDetailViewProps> = (props) => {
+  const {
+    detail,
+    onSelectEntity,
+    hasMoreSkus,
+    onSkuFilterClick,
+    activeSkuFilter,
+  } = props;
   const [selectedSku, setSelectedSku] = useState<string | null>(null);
+
+  const effectiveSkuFilter =
+    activeSkuFilter !== undefined ? activeSkuFilter : selectedSku;
 
   const currentTrays = asMetricNumber(
     detail.metrics.current_trays,
@@ -401,6 +726,25 @@ export const PickingReserveDetailView: React.FC<ZoneDetailViewProps> = ({
     [skuEntries]
   );
 
+  const defaultTotalSkus =
+    typeof detail.metrics.stocked_sku_count === 'number'
+      ? detail.metrics.stocked_sku_count
+      : skuEntries.length;
+
+  const skuPagination = useSkuPagination(
+    skuEntries,
+    props,
+    defaultTotalSkus,
+    ([itemNumber], q) => itemNumber.toLowerCase().includes(q)
+  );
+
+  const shareDenominator =
+    detail.is_paginated || detail.has_more_skus || Boolean(hasMoreSkus)
+      ? currentTrays > 0
+        ? currentTrays
+        : totalSkuTrays
+      : totalSkuTrays;
+
   const healthBadgeStyle =
     healthLevel === 'CRIMSON'
       ? 'bg-red-950 text-red-300 border-red-500'
@@ -416,7 +760,12 @@ export const PickingReserveDetailView: React.FC<ZoneDetailViewProps> = ({
       : 'bg-emerald-500';
 
   const toggleSku = (itemNumber: string) => {
-    setSelectedSku((prev) => (prev === itemNumber ? null : itemNumber));
+    const nextSku = effectiveSkuFilter === itemNumber ? null : itemNumber;
+    if (onSkuFilterClick) {
+      onSkuFilterClick(nextSku);
+    } else {
+      setSelectedSku(nextSku);
+    }
   };
 
   return (
@@ -499,18 +848,33 @@ export const PickingReserveDetailView: React.FC<ZoneDetailViewProps> = ({
             <h2 className="text-xs font-bold uppercase tracking-wider text-slate-200">
               SKU Tray Distribution
             </h2>
-            <span className="px-2 py-0.5 rounded bg-slate-800 text-[11px] font-mono text-slate-300">
-              {skuEntries.length} SKUs
+            <span
+              data-testid="picking-reserve-sku-count-badge"
+              className="px-2 py-0.5 rounded bg-slate-800 text-[11px] font-mono text-slate-300"
+            >
+              {skuPagination.effectiveFilteredSkus !== skuPagination.effectiveTotalSkus
+                ? `${skuPagination.effectiveFilteredSkus.toLocaleString()} / ${skuPagination.effectiveTotalSkus.toLocaleString()} SKUs`
+                : `${skuPagination.effectiveTotalSkus.toLocaleString()} SKUs`}
             </span>
           </div>
-          <span className="text-[11px] font-mono text-slate-400">
-            Click a SKU row to filter trays below
-          </span>
+          <div className="flex flex-wrap items-center gap-3">
+            {skuPagination.showControls && (
+              <SkuSearchInput
+                value={skuPagination.searchValue}
+                onChange={skuPagination.handleSearchChange}
+              />
+            )}
+            <span className="text-[11px] font-mono text-slate-400">
+              Click a SKU row to filter trays below
+            </span>
+          </div>
         </div>
 
-        {skuEntries.length === 0 ? (
+        {skuPagination.visibleRows.length === 0 ? (
           <div className="rounded border border-dashed border-slate-800 bg-slate-950/50 p-5 text-center text-xs font-mono text-slate-400">
-            No trays stocked in Picking Reserve.
+            {skuPagination.effectiveTotalSkus === 0
+              ? 'No trays stocked in Picking Reserve.'
+              : 'No SKUs match the active search.'}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -524,10 +888,10 @@ export const PickingReserveDetailView: React.FC<ZoneDetailViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
-                {skuEntries.map(([itemNumber, count]) => {
+                {skuPagination.visibleRows.map(([itemNumber, count]) => {
                   const sharePct =
-                    totalSkuTrays > 0 ? (count / totalSkuTrays) * 100 : 0;
-                  const isSelected = selectedSku === itemNumber;
+                    shareDenominator > 0 ? (count / shareDenominator) * 100 : 0;
+                  const isSelected = effectiveSkuFilter === itemNumber;
                   const dotColor = getSkuDotColor(itemNumber);
 
                   return (
@@ -583,6 +947,20 @@ export const PickingReserveDetailView: React.FC<ZoneDetailViewProps> = ({
             </table>
           </div>
         )}
+
+        {skuPagination.showControls && (
+          <SkuPaginationFooter
+            rangeStart={skuPagination.rangeStart}
+            rangeEnd={skuPagination.rangeEnd}
+            filteredCount={skuPagination.effectiveFilteredSkus}
+            safePage={skuPagination.safePage}
+            totalPages={skuPagination.totalPages}
+            canPrev={skuPagination.canPrev}
+            canNext={skuPagination.canNext}
+            onPrev={skuPagination.handlePrev}
+            onNext={skuPagination.handleNext}
+          />
+        )}
       </section>
 
       {/* Individual Trays */}
@@ -590,10 +968,17 @@ export const PickingReserveDetailView: React.FC<ZoneDetailViewProps> = ({
         title="Individual Trays"
         lus={detail.stationary_lus}
         mode="TRAY"
-        skuFilter={selectedSku}
-        onClearSkuFilter={() => setSelectedSku(null)}
+        skuFilter={effectiveSkuFilter}
+        onClearSkuFilter={() => {
+          if (onSkuFilterClick) {
+            onSkuFilterClick(null);
+          } else {
+            setSelectedSku(null);
+          }
+        }}
         onSelectEntity={onSelectEntity}
         emptyMessage="No trays currently stored in Picking Reserve."
+        {...buildLUExplorerServerProps(props)}
       />
 
       {/* Corridor Queues */}
@@ -614,10 +999,8 @@ export const PickingReserveDetailView: React.FC<ZoneDetailViewProps> = ({
  * Full Picking Stations view: station fleet KPIs with earliest active staging countdown,
  * individual Robot/Worker picking station cards, docked At-Station LUs, and Corridor C/D queues.
  */
-export const PickingDetailView: React.FC<ZoneDetailViewProps> = ({
-  detail,
-  onSelectEntity,
-}) => {
+export const PickingDetailView: React.FC<ZoneDetailViewProps> = (props) => {
+  const { detail, onSelectEntity } = props;
   const fleet = computeStationFleetStats(detail);
 
   const minCountdown = useMemo(() => {
@@ -698,6 +1081,7 @@ export const PickingDetailView: React.FC<ZoneDetailViewProps> = ({
         mode="MIXED"
         onSelectEntity={onSelectEntity}
         emptyMessage="No loading units currently docked at picking stations."
+        {...buildLUExplorerServerProps(props)}
       />
 
       {/* Corridor Queues */}
@@ -718,10 +1102,8 @@ export const PickingDetailView: React.FC<ZoneDetailViewProps> = ({
  * Full Shipping Buffer view: SLA and shipped volume KPIs (handling 0 completed orders cleanly),
  * uncapped Completed Outbound Pallets Explorer, and inbound Corridor D queue.
  */
-export const ShippingBufferDetailView: React.FC<ZoneDetailViewProps> = ({
-  detail,
-  onSelectEntity,
-}) => {
+export const ShippingBufferDetailView: React.FC<ZoneDetailViewProps> = (props) => {
+  const { detail, onSelectEntity } = props;
   const completedPallets = asMetricNumber(
     detail.metrics.completed_pallets_count,
     detail.stationary_lus.length
@@ -795,6 +1177,7 @@ export const ShippingBufferDetailView: React.FC<ZoneDetailViewProps> = ({
         mode="PALLET"
         onSelectEntity={onSelectEntity}
         emptyMessage="No completed outbound pallets in Shipping Buffer yet."
+        {...buildLUExplorerServerProps(props)}
       />
 
       {/* Inbound Corridor Queue */}
@@ -814,25 +1197,19 @@ export const ShippingBufferDetailView: React.FC<ZoneDetailViewProps> = ({
 /**
  * Routes a ZoneDetailResponse to the specialized view matching detail.zone_id.
  */
-export const ZoneSpecificViewRouter: React.FC<ZoneDetailViewProps> = ({
-  detail,
-  onSelectEntity,
-}) => {
+export const ZoneSpecificViewRouter: React.FC<ZoneDetailViewProps> = (props) => {
+  const { detail } = props;
   switch (detail.zone_id) {
     case 'ZONE_1_HIGH_BAY':
-      return <HighBayDetailView detail={detail} onSelectEntity={onSelectEntity} />;
+      return <HighBayDetailView {...props} />;
     case 'ZONE_2_REPACKING':
-      return <RepackingDetailView detail={detail} onSelectEntity={onSelectEntity} />;
+      return <RepackingDetailView {...props} />;
     case 'ZONE_3_SCP_RESERVE':
-      return (
-        <PickingReserveDetailView detail={detail} onSelectEntity={onSelectEntity} />
-      );
+      return <PickingReserveDetailView {...props} />;
     case 'ZONE_4_PICKING':
-      return <PickingDetailView detail={detail} onSelectEntity={onSelectEntity} />;
+      return <PickingDetailView {...props} />;
     case 'ZONE_5_SHIPPING_BUFFER':
-      return (
-        <ShippingBufferDetailView detail={detail} onSelectEntity={onSelectEntity} />
-      );
+      return <ShippingBufferDetailView {...props} />;
     default:
       return (
         <div

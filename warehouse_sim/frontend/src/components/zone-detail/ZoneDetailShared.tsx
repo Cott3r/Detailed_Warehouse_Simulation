@@ -343,6 +343,13 @@ export const ZoneQueuePanel: React.FC<ZoneQueuePanelProps> = ({
 // ZoneLUExplorer
 // =============================================================================
 
+export interface ZoneLUExplorerServerQueryPatch {
+  offset?: number;
+  search?: string;
+  luType?: string;
+  skuFilter?: string | null;
+}
+
 export interface ZoneLUExplorerProps {
   title: string;
   lus: StationaryLUSummary[];
@@ -351,6 +358,16 @@ export interface ZoneLUExplorerProps {
   onClearSkuFilter?: () => void;
   onSelectEntity: (id: string, type: EntityType) => void;
   emptyMessage?: string;
+  isServerPaginated?: boolean;
+  totalLusCount?: number | null;
+  filteredLusCount?: number | null;
+  hasMoreLus?: boolean;
+  serverOffset?: number;
+  serverLimit?: number;
+  serverSearch?: string;
+  serverLuType?: string;
+  serverSkuFilter?: string | null;
+  onServerQueryChange?: (patch: ZoneLUExplorerServerQueryPatch) => void;
 }
 
 const FILTER_OPTIONS_BY_MODE: Record<
@@ -411,6 +428,16 @@ export const ZoneLUExplorer: React.FC<ZoneLUExplorerProps> = ({
   onClearSkuFilter,
   onSelectEntity,
   emptyMessage = 'No loading units currently in this zone.',
+  isServerPaginated = false,
+  totalLusCount,
+  filteredLusCount,
+  hasMoreLus = false,
+  serverOffset = 0,
+  serverLimit = 100,
+  serverSearch = '',
+  serverLuType = 'ALL',
+  serverSkuFilter,
+  onServerQueryChange,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState<LUTypeFilter>('ALL');
@@ -428,7 +455,17 @@ export const ZoneLUExplorer: React.FC<ZoneLUExplorerProps> = ({
     setPage(1);
   }, [skuFilter, searchQuery, typeFilter]);
 
+  const activeSearch = isServerPaginated ? serverSearch : searchQuery;
+  const activeTypeFilter = isServerPaginated
+    ? ((serverLuType || 'ALL') as LUTypeFilter)
+    : typeFilter;
+  const activeSkuFilter =
+    isServerPaginated && serverSkuFilter !== undefined ? serverSkuFilter : skuFilter;
+
   const filteredLus = useMemo(() => {
+    if (isServerPaginated) {
+      return lus;
+    }
     const normalizedSearch = searchQuery.trim().toLowerCase();
     return lus.filter((lu) => {
       if (skuFilter && lu.item_number !== skuFilter) {
@@ -447,22 +484,94 @@ export const ZoneLUExplorer: React.FC<ZoneLUExplorerProps> = ({
         (lu.allocated_order_number ?? '').toLowerCase().includes(normalizedSearch)
       );
     });
-  }, [lus, skuFilter, typeFilter, searchQuery]);
+  }, [isServerPaginated, lus, skuFilter, typeFilter, searchQuery]);
 
-  const totalPages = Math.max(1, Math.ceil(filteredLus.length / PAGE_SIZE));
-  const safePage = Math.min(page, totalPages);
+  const effectiveTotalCount = isServerPaginated
+    ? (totalLusCount ?? lus.length)
+    : lus.length;
+  const effectiveFilteredCount = isServerPaginated
+    ? (filteredLusCount ?? effectiveTotalCount)
+    : filteredLus.length;
+
+  const effectivePageSize = isServerPaginated ? Math.max(1, serverLimit) : PAGE_SIZE;
+  const totalPages = Math.max(1, Math.ceil(effectiveFilteredCount / effectivePageSize));
+  const safePage = isServerPaginated
+    ? Math.floor(Math.max(0, serverOffset) / effectivePageSize) + 1
+    : Math.min(page, totalPages);
+
   const visibleLus = useMemo(() => {
-    if (showAll) {
+    if (isServerPaginated || showAll) {
       return filteredLus;
     }
     const start = (safePage - 1) * PAGE_SIZE;
     return filteredLus.slice(start, start + PAGE_SIZE);
-  }, [filteredLus, safePage, showAll]);
+  }, [isServerPaginated, filteredLus, safePage, showAll]);
 
-  const rangeStart = filteredLus.length === 0 ? 0 : showAll ? 1 : (safePage - 1) * PAGE_SIZE + 1;
-  const rangeEnd = showAll
-    ? filteredLus.length
-    : Math.min(filteredLus.length, safePage * PAGE_SIZE);
+  const rangeStart = isServerPaginated
+    ? visibleLus.length === 0
+      ? 0
+      : serverOffset + 1
+    : filteredLus.length === 0
+      ? 0
+      : showAll
+        ? 1
+        : (safePage - 1) * PAGE_SIZE + 1;
+  const rangeEnd = isServerPaginated
+    ? serverOffset + visibleLus.length
+    : showAll
+      ? filteredLus.length
+      : Math.min(filteredLus.length, safePage * PAGE_SIZE);
+
+  const canGoPrev = isServerPaginated ? serverOffset > 0 : !showAll && safePage > 1;
+  const canGoNext = isServerPaginated
+    ? hasMoreLus || serverOffset + visibleLus.length < effectiveFilteredCount
+    : !showAll && safePage < totalPages;
+  const showPaginationBar = isServerPaginated
+    ? effectiveFilteredCount > effectivePageSize || serverOffset > 0 || hasMoreLus
+    : filteredLus.length > PAGE_SIZE;
+
+  const handleSearchInputChange = (nextValue: string) => {
+    if (isServerPaginated) {
+      onServerQueryChange?.({ search: nextValue, offset: 0 });
+    } else {
+      setSearchQuery(nextValue);
+    }
+  };
+
+  const handleTypeChipClick = (nextType: LUTypeFilter) => {
+    if (isServerPaginated) {
+      onServerQueryChange?.({ luType: nextType, offset: 0 });
+    } else {
+      setTypeFilter(nextType);
+    }
+  };
+
+  const handleClearSku = () => {
+    if (isServerPaginated) {
+      onServerQueryChange?.({ skuFilter: null, offset: 0 });
+    }
+    onClearSkuFilter?.();
+  };
+
+  const handlePrevPage = () => {
+    if (isServerPaginated) {
+      onServerQueryChange?.({
+        offset: Math.max(0, serverOffset - effectivePageSize),
+      });
+    } else {
+      setPage((p) => Math.max(1, p - 1));
+    }
+  };
+
+  const handleNextPage = () => {
+    if (isServerPaginated) {
+      onServerQueryChange?.({
+        offset: serverOffset + effectivePageSize,
+      });
+    } else {
+      setPage((p) => Math.min(totalPages, p + 1));
+    }
+  };
 
   return (
     <section
@@ -476,9 +585,14 @@ export const ZoneLUExplorer: React.FC<ZoneLUExplorerProps> = ({
           <h2 className="text-xs font-bold uppercase tracking-wider text-slate-200">
             {title}
           </h2>
-          <span className="px-2 py-0.5 rounded bg-slate-800 text-[11px] font-mono text-slate-300">
-            {filteredLus.length}
-            {filteredLus.length !== lus.length ? ` / ${lus.length}` : ''}
+          <span
+            data-testid="lu-explorer-count-badge"
+            className="px-2 py-0.5 rounded bg-slate-800 text-[11px] font-mono text-slate-300"
+          >
+            {effectiveFilteredCount.toLocaleString()}
+            {effectiveFilteredCount !== effectiveTotalCount
+              ? ` / ${effectiveTotalCount.toLocaleString()}`
+              : ''}
           </span>
         </div>
 
@@ -487,17 +601,17 @@ export const ZoneLUExplorer: React.FC<ZoneLUExplorerProps> = ({
           <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            value={activeSearch}
+            onChange={(e) => handleSearchInputChange(e.target.value)}
             placeholder="Search barcode, SKU, PKV, order..."
             aria-label="Search loading units"
             data-testid="lu-explorer-search"
             className="w-full pl-8 pr-7 py-1.5 rounded bg-slate-950 border border-slate-700 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
           />
-          {searchQuery && (
+          {activeSearch && (
             <button
               type="button"
-              onClick={() => setSearchQuery('')}
+              onClick={() => handleSearchInputChange('')}
               aria-label="Clear LU search"
               className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
             >
@@ -512,12 +626,12 @@ export const ZoneLUExplorer: React.FC<ZoneLUExplorerProps> = ({
         <div className="flex flex-wrap items-center gap-1.5">
           <Filter className="w-3.5 h-3.5 text-slate-400 mr-0.5" />
           {filterChips.map((chip) => {
-            const active = typeFilter === chip.id;
+            const active = activeTypeFilter === chip.id;
             return (
               <button
                 key={chip.id}
                 type="button"
-                onClick={() => setTypeFilter(chip.id)}
+                onClick={() => handleTypeChipClick(chip.id)}
                 data-testid={`lu-filter-${chip.id}`}
                 className={`px-2 py-1 rounded text-[11px] font-mono font-semibold border transition cursor-pointer ${
                   active
@@ -530,33 +644,34 @@ export const ZoneLUExplorer: React.FC<ZoneLUExplorerProps> = ({
             );
           })}
 
-          {skuFilter && (
+          {activeSkuFilter && (
             <button
               type="button"
-              onClick={() => onClearSkuFilter?.()}
+              onClick={handleClearSku}
               data-testid="lu-explorer-sku-filter"
-              aria-label={`Clear SKU filter ${skuFilter}`}
+              aria-label={`Clear SKU filter ${activeSkuFilter}`}
               className="inline-flex items-center gap-1.5 px-2 py-1 rounded text-[11px] font-mono font-semibold bg-emerald-950/80 text-emerald-300 border border-emerald-500/70 hover:bg-emerald-900/70 cursor-pointer"
             >
               <span
                 className="w-2 h-2 rounded-full"
-                style={{ backgroundColor: getSkuDotColor(skuFilter) }}
+                style={{ backgroundColor: getSkuDotColor(activeSkuFilter) }}
               />
-              <span>SKU: {skuFilter}</span>
+              <span>SKU: {activeSkuFilter}</span>
               <X className="w-3 h-3" />
             </button>
           )}
         </div>
 
-        <div className="text-[11px] font-mono text-slate-400">
-          Showing {rangeStart}–{rangeEnd} of {filteredLus.length}
+        <div data-testid="lu-explorer-range" className="text-[11px] font-mono text-slate-400">
+          Showing {rangeStart.toLocaleString()}–{rangeEnd.toLocaleString()} of{' '}
+          {effectiveFilteredCount.toLocaleString()}
         </div>
       </div>
 
       {/* LU List */}
       {visibleLus.length === 0 ? (
         <div className="rounded border border-dashed border-slate-800 bg-slate-950/50 p-6 text-center text-xs font-mono text-slate-400">
-          {lus.length === 0
+          {effectiveTotalCount === 0
             ? emptyMessage
             : 'No loading units match the active search or filter.'}
         </div>
@@ -661,13 +776,14 @@ export const ZoneLUExplorer: React.FC<ZoneLUExplorerProps> = ({
       )}
 
       {/* Pagination Bar */}
-      {filteredLus.length > PAGE_SIZE && (
+      {showPaginationBar && (
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              disabled={showAll || safePage <= 1}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              data-testid="lu-page-prev"
+              disabled={!canGoPrev}
+              onClick={handlePrevPage}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-950 border border-slate-700 text-xs font-mono text-slate-200 disabled:opacity-40 hover:bg-slate-800 cursor-pointer disabled:cursor-not-allowed"
             >
               <ChevronLeft className="w-3.5 h-3.5" />
@@ -678,8 +794,9 @@ export const ZoneLUExplorer: React.FC<ZoneLUExplorerProps> = ({
             </span>
             <button
               type="button"
-              disabled={showAll || safePage >= totalPages}
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              data-testid="lu-page-next"
+              disabled={!canGoNext}
+              onClick={handleNextPage}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-950 border border-slate-700 text-xs font-mono text-slate-200 disabled:opacity-40 hover:bg-slate-800 cursor-pointer disabled:cursor-not-allowed"
             >
               Next
@@ -687,13 +804,15 @@ export const ZoneLUExplorer: React.FC<ZoneLUExplorerProps> = ({
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowAll((prev) => !prev)}
-            className="px-2.5 py-1 rounded bg-slate-950 border border-slate-700 text-xs font-mono text-sky-300 hover:bg-slate-800 cursor-pointer"
-          >
-            {showAll ? `Paginate (${PAGE_SIZE})` : `Show All (${filteredLus.length})`}
-          </button>
+          {!isServerPaginated && (
+            <button
+              type="button"
+              onClick={() => setShowAll((prev) => !prev)}
+              className="px-2.5 py-1 rounded bg-slate-950 border border-slate-700 text-xs font-mono text-sky-300 hover:bg-slate-800 cursor-pointer"
+            >
+              {showAll ? `Paginate (${PAGE_SIZE})` : `Show All (${filteredLus.length})`}
+            </button>
+          )}
         </div>
       )}
     </section>
