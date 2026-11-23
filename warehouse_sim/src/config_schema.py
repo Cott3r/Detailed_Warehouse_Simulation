@@ -6,22 +6,32 @@ from itertools import chain
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-import yaml
 from pydantic import (
     BaseModel,
     Field,
     PrivateAttr,
     TypeAdapter,
-    computed_field,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
 
+from warehouse_sim.src.item_catalog import (
+    ConfigValidationError,
+    ItemArchetypeSpec,
+    ItemCatalogEntry,
+    ItemCatalogFileSpec,
+    PKVConfig,
+    ProceduralCatalogConfig,
+    allocate_archetype_counts,
+    generate_procedural_items,
+    load_item_catalog_file,
+    resolve_catalog_path,
+    yaml_safe_dump_fast,
+    yaml_safe_load_fast,
+)
+
 _BOOL_ADAPTER = TypeAdapter(bool)
-
-
-class ConfigValidationError(ValueError):
-    """Raised when warehouse configuration validation fails."""
 
 
 class ClockConfig(BaseModel):
@@ -53,6 +63,10 @@ class StorageConfig(BaseModel):
     high_bay_infinite: bool = Field(default=True, frozen=True)
     shipping_buffer_infinite: bool = Field(default=True, frozen=True)
     target_hours_of_supply: float = Field(default=2.0, gt=0.0)
+    zero_initial_picking_reserve: bool = Field(
+        default=False,
+        description="When true, overrides initial_picking_reserve_cases to 0 for all loaded/generated items.",
+    )
 
 
 class RepackingStationGroupConfig(BaseModel):
@@ -111,33 +125,6 @@ class CubatureConfig(BaseModel):
     max_total_volume_m3: float = Field(..., gt=0.0)
     max_load_volume_m3: float = Field(..., gt=0.0)
     max_weight_kg: float = Field(..., gt=0.0)
-
-
-class PKVConfig(BaseModel):
-    version_code: str
-    layers_per_pallet: int = Field(..., ge=1)
-    cases_per_layer: int = Field(..., ge=1)
-    case_length_m: float = Field(..., gt=0.0)
-    case_width_m: float = Field(..., gt=0.0)
-    case_height_m: float = Field(..., gt=0.0)
-    robot_depalletizable: Optional[bool] = None
-    robot_palletizable: bool = True
-
-    @computed_field
-    @property
-    def case_volume_m3(self) -> float:
-        return round(self.case_length_m * self.case_width_m * self.case_height_m, 6)
-
-
-class ItemCatalogEntry(BaseModel):
-    item_number: str
-    name: str
-    weight_kg_per_case: float = Field(..., gt=0.0)
-    abc_class: Literal["A", "B", "C"] = "B"
-    initial_high_bay_pallets: int = Field(default=20, ge=1)
-    initial_picking_reserve_cases: int = Field(default=0, ge=0)
-    default_pkv_code: str
-    packaging_versions: list[PKVConfig] = Field(..., min_length=1)
 
 
 class ExactOrderLineSpec(BaseModel):
@@ -234,11 +221,74 @@ class WarehouseConfig(BaseModel):
     transport: TransportDurationsConfig
     loading_aids: list[LoadingAidConfig]
     cubatures: list[CubatureConfig]
-    items: list[ItemCatalogEntry]
+    items: list[ItemCatalogEntry] = Field(default_factory=list)
+    item_catalog_file: Optional[str] = Field(default=None, exclude=True)
+    procedural_catalog: Optional[ProceduralCatalogConfig] = Field(default=None, exclude=True)
     pio_generator: PIOGeneratorConfig
+
+    @model_validator(mode="before")
+    @classmethod
+    def resolve_catalog_source(cls, data: Any, info: ValidationInfo) -> Any:
+        if not isinstance(data, dict):
+            return data
+
+        payload = dict(data)
+        has_items = payload.get("items") is not None
+        has_catalog_file = payload.get("item_catalog_file") is not None
+        has_procedural = payload.get("procedural_catalog") is not None
+
+        active_sources = int(has_items) + int(has_catalog_file) + int(has_procedural)
+        if active_sources != 1:
+            raise ConfigValidationError(
+                "WarehouseConfig requires exactly one catalog source: "
+                "'items', 'item_catalog_file', or 'procedural_catalog'"
+            )
+
+        if has_catalog_file:
+            raw_catalog_file = payload["item_catalog_file"]
+            if not isinstance(raw_catalog_file, str) or not raw_catalog_file.strip():
+                raise ConfigValidationError("'item_catalog_file' must be a non-empty string path")
+            base_dir = info.context.get("base_dir") if isinstance(info.context, dict) else None
+            catalog_spec = load_item_catalog_file(raw_catalog_file, base_dir=base_dir)
+            resolved_items, proc_spec = catalog_spec.resolve_items()
+            payload["items"] = resolved_items
+            if proc_spec is not None:
+                payload["procedural_catalog"] = proc_spec
+        elif has_procedural:
+            proc_spec = ProceduralCatalogConfig.model_validate(payload["procedural_catalog"])
+            payload["procedural_catalog"] = proc_spec
+            payload["items"] = generate_procedural_items(proc_spec)
+        else:
+            if isinstance(payload["items"], list) and len(payload["items"]) == 0:
+                raise ConfigValidationError("'items' list must not be empty")
+
+        return payload
 
     @model_validator(mode="after")
     def validate_cross_field_rules(self) -> WarehouseConfig:
+        if len(self.items) < 1:
+            raise ConfigValidationError("At least one item must be defined in 'items'")
+
+        if self.storage.zero_initial_picking_reserve:
+            self.items = [
+                item.model_copy(update={"initial_picking_reserve_cases": 0})
+                for item in self.items
+            ]
+
+        seen_item_numbers: set[str] = set()
+        for item in self.items:
+            if item.item_number in seen_item_numbers:
+                raise ConfigValidationError(f"Duplicate item_number: '{item.item_number}'")
+            seen_item_numbers.add(item.item_number)
+
+            seen_pkv_codes: set[str] = set()
+            for pkv in item.packaging_versions:
+                if pkv.version_code in seen_pkv_codes:
+                    raise ConfigValidationError(
+                        f"Duplicate PKV version_code '{pkv.version_code}' on item '{item.item_number}'"
+                    )
+                seen_pkv_codes.add(pkv.version_code)
+
         # 1. Picking reserve initial capacity guard
         total_initial_cases = sum(item.initial_picking_reserve_cases for item in self.items)
         if total_initial_cases > self.storage.picking_reserve_max_trays:
@@ -386,6 +436,18 @@ class WarehouseConfig(BaseModel):
     def corridor_c_paths(self) -> int:
         return self.transport.corridor_c_paths or self.stations.picking_robot.count
 
+    def to_persisted_dict(self) -> dict[str, Any]:
+        """Return a compact, self-contained dict suitable for SQLite persistence."""
+        if self.procedural_catalog is not None:
+            payload = self.model_dump(mode="json", exclude={"items"})
+            payload["procedural_catalog"] = self.procedural_catalog.model_dump(mode="json")
+            return payload
+        return self.model_dump(mode="json")
+
+    def to_persisted_yaml(self) -> str:
+        """Serialize configuration to compact, self-contained YAML for SQLite storage."""
+        return yaml_safe_dump_fast(self.to_persisted_dict(), sort_keys=False)
+
 
 def load_warehouse_config(yaml_path: str | Path) -> WarehouseConfig:
     """Load, parse, and validate a WarehouseConfig from a YAML file."""
@@ -394,9 +456,12 @@ def load_warehouse_config(yaml_path: str | Path) -> WarehouseConfig:
         raise FileNotFoundError(f"Configuration file not found: {path}")
 
     with path.open("r", encoding="utf-8") as f:
-        data = yaml.safe_load(f)
+        data = yaml_safe_load_fast(f)
 
     if not isinstance(data, dict):
         raise ConfigValidationError(f"Invalid YAML content in {path}: expected a dictionary")
 
-    return WarehouseConfig.model_validate(data)
+    return WarehouseConfig.model_validate(
+        data,
+        context={"base_dir": path.resolve().parent},
+    )
