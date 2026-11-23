@@ -55,7 +55,8 @@ Load these files for context:
 
     Steps:
     1. Import and re-export from `warehouse_sim.src.item_catalog`: `ConfigValidationError`, `PKVConfig`, `ItemCatalogEntry`, `ItemArchetypeSpec`, `ProceduralCatalogConfig`, `ItemCatalogFileSpec`, `allocate_archetype_counts`, `generate_procedural_items`, `load_item_catalog_file`, `resolve_catalog_path`, `yaml_safe_load_fast`, `yaml_safe_dump_fast` (removing duplicate local class definitions of `ConfigValidationError`, `PKVConfig`, `ItemCatalogEntry` so class identity stays identical across modules).
-    2. On `WarehouseConfig`:
+    2. On `WarehouseConfig` and `StorageConfig`:
+       - On `StorageConfig`: add `zero_initial_picking_reserve: bool = Field(default=False, description="When true, overrides initial_picking_reserve_cases to 0 for all loaded/generated items.")`.
        - Change `items: list[ItemCatalogEntry]` default to `Field(default_factory=list)`.
        - Add `item_catalog_file: Optional[str] = Field(default=None, exclude=True)` and `procedural_catalog: Optional[ProceduralCatalogConfig] = Field(default=None, exclude=True)` so `config.model_dump()` continues emitting `items` cleanly (preserving `WarehouseConfig.model_validate(config.model_dump())` round-trips without multi-source collisions) while `to_persisted_dict()` controls compact persistence.
        - Add `@model_validator(mode="before")` `resolve_catalog_source(cls, data: Any, info: ValidationInfo) -> Any`:
@@ -68,6 +69,7 @@ Load these files for context:
          - Else (`items` active): require non-empty list (`if isinstance(payload["items"], list) and len(payload["items"]) == 0: raise ConfigValidationError(...)`).
     3. In `WarehouseConfig.validate_cross_field_rules()`:
        - Require `len(self.items) >= 1`.
+       - Before rule 1 (`total_initial_cases > self.storage.picking_reserve_max_trays`): if `self.storage.zero_initial_picking_reserve` is `True`, override all items via `self.items = [item.model_copy(update={"initial_picking_reserve_cases": 0}) for item in self.items]` so shared catalogs cleanly zero out initial SCP reserve before capacity checks and survive `to_persisted_yaml()` round-trips.
        - Add O(N) uniqueness checks: `seen_item_numbers: set[str] = set()` raising `ConfigValidationError(f"Duplicate item_number: '{item.item_number}'")`, and per-item `seen_pkv_codes: set[str] = set()` raising `ConfigValidationError(f"Duplicate PKV version_code '{pkv.version_code}' on item '{item.item_number}'")`.
     4. Add `WarehouseConfig.to_persisted_dict(self) -> dict[str, Any]` and `WarehouseConfig.to_persisted_yaml(self) -> str`:
        - Since `item_catalog_file` and `procedural_catalog` carry `exclude=True`, `self.model_dump(mode="json")` automatically omits both and includes `items`.
@@ -133,6 +135,7 @@ Load these files for context:
     3. Test rejection of: empty `items: []`, zero catalog sources, conflicting multiple sources (`items` + `item_catalog_file`, `items` + `procedural_catalog`, `item_catalog_file` + `procedural_catalog`), missing `item_catalog_file`, duplicate `item_number`, and duplicate PKV `version_code`.
     4. Test `SimulationManager` diskless SQLite reload round-trip using a temporary 20-SKU procedural profile YAML + external catalog file in `tmp_path`: call `load_config(profile_yaml)`, delete BOTH temporary YAML files from disk, then call `create_state(...)`, step/inspect or `resume_state(...)`, and assert all 20 deterministic SKUs exist in SQLite and `profile.config_yaml` contains `procedural_catalog` without expanded `items`. (Keep DB test at 20 SKUs so Phase 1 stays fast; 10,000-SKU DB bulk seeding is Phase 2.)
     5. Test `RunnerRegistry.list_profiles_with_states()` discovers a YAML profile whose filename differs from its top-level `profile_name:` while ignoring `catalogs/*.yaml`.
+    6. Test `storage.zero_initial_picking_reserve: true` zeroes `initial_picking_reserve_cases` across both external explicit catalogs and procedural catalogs (even when raw catalog reserve cases would exceed `picking_reserve_max_trays`), and preserves zero reserve across `to_persisted_yaml()` round-trips.
 
     AVOID: Running 10,000-SKU SQLite row insertion (`create_state`) in Phase 1 tests because Phase 2 implements bulk SQLite seeding.
     USE: `20`-SKU procedural catalog for SQLite end-to-end `SimulationManager` diskless persistence test, and `10,000`-SKU procedural catalog for `WarehouseConfig` / `to_persisted_yaml()` validation & round-trip tests.
