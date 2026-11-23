@@ -4,6 +4,7 @@ import { OrderGeneratorModal } from '../OrderGeneratorModal';
 import { useSimStore } from '../../store/useSimStore';
 import type {
   PIOConfigResponse,
+  StationCardState,
   WarehouseSnapshotPayload,
 } from '../../types/warehouse';
 
@@ -75,6 +76,7 @@ describe('OrderGeneratorModal Component', () => {
       orderModalTab: 'manual',
       activeProfileId: null,
       ordersConfig: null,
+      snapshot: null,
       isLoadingOrdersConfig: false,
       isUpdatingOrdersConfig: false,
       setOrderModalOpen: vi.fn(),
@@ -659,5 +661,263 @@ describe('OrderGeneratorModal Component', () => {
       'bg-amber-400',
     );
     expect(screen.getByTestId('auto-config-live-status')).toBeInTheDocument();
+  });
+
+  it('test_manual_statistical_staggered_submission_preview_and_reset: previews lanes/slots, submits concurrency fields, and resets cleanly', async () => {
+    const mockGenerateOrders = vi.fn().mockResolvedValue({
+      generated_count: 6,
+      pio_numbers: ['PIO-3001', 'PIO-3002', 'PIO-3003', 'PIO-3004', 'PIO-3005', 'PIO-3006'],
+      snapshot: {} as WarehouseSnapshotPayload,
+    });
+
+    useSimStore.setState({
+      isOrderModalOpen: true,
+      ordersConfig: createMockOrdersConfig({
+        picking_station_count: 2,
+        fastest_picking_case_time_s: 8,
+        picking_reserve_to_station_transit_s: 20,
+      }),
+      generateOrders: mockGenerateOrders,
+    });
+
+    render(<OrderGeneratorModal />);
+
+    fireEvent.change(screen.getByLabelText('Order Count (PIOs)'), {
+      target: { value: '6' },
+    });
+
+    const preview = screen.getByTestId('manual-schedule-preview');
+    expect(preview).toHaveTextContent('Unlimited (parallel)');
+    expect(preview).toHaveTextContent('1 slot');
+    expect(screen.queryByTestId('input-max-concurrent-orders')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('concurrency-station-hint')).not.toBeInTheDocument();
+
+    // Enable concurrency limit & configure 2 lanes with 30s stagger gap
+    const toggle = screen.getByTestId('toggle-concurrency-limit') as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    fireEvent.click(toggle);
+    expect(toggle.checked).toBe(true);
+
+    const maxConcurrentInput = screen.getByTestId(
+      'input-max-concurrent-orders',
+    ) as HTMLInputElement;
+    const staggerGapInput = screen.getByTestId('input-stagger-gap-s') as HTMLInputElement;
+    expect(maxConcurrentInput.value).toBe('2');
+
+    fireEvent.change(maxConcurrentInput, { target: { value: '2' } });
+    fireEvent.change(staggerGapInput, { target: { value: '30' } });
+
+    // sim_time=120, lead=450 => start=570 (00:09:30); estDur=12*8+20=116; 3 slots + 2*30 => finish=978 (00:16:18), span=6m 48s
+    expect(preview).toHaveTextContent('2 lanes');
+    expect(preview).toHaveTextContent('3 slots');
+    expect(preview).toHaveTextContent('00:09:30');
+    expect(preview).toHaveTextContent('00:16:18');
+    expect(preview).toHaveTextContent('6m 48s');
+    expect(screen.queryByTestId('concurrency-station-hint')).not.toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /generate wave/i }));
+    });
+
+    expect(mockGenerateOrders).toHaveBeenCalledWith({
+      count: 6,
+      avg_items_needed: 4,
+      simultaneous_items_picked: 2,
+      avg_cases_per_item: 3,
+      max_concurrent_orders: 2,
+      stagger_gap_s: 30,
+    });
+
+    // Return via Generate More and reset to defaults
+    fireEvent.click(screen.getByRole('button', { name: /generate more/i }));
+    fireEvent.click(screen.getByRole('button', { name: /reset to defaults/i }));
+
+    expect(
+      (screen.getByTestId('toggle-concurrency-limit') as HTMLInputElement).checked,
+    ).toBe(false);
+    expect(screen.queryByTestId('input-max-concurrent-orders')).not.toBeInTheDocument();
+    const resetPreview = screen.getByTestId('manual-schedule-preview');
+    expect(resetPreview).toHaveTextContent('Unlimited (parallel)');
+    expect(resetPreview).toHaveTextContent('1 slot');
+  });
+
+  it('test_manual_exact_staggered_submission_with_pinned_override_and_station_hint: handles pinned lead time, non-blocking station hint, and exact payload', async () => {
+    const mockGenerateOrders = vi.fn().mockResolvedValue({
+      generated_count: 3,
+      pio_numbers: ['PIO-4001', 'PIO-4002', 'PIO-4003'],
+      snapshot: {} as WarehouseSnapshotPayload,
+    });
+
+    const mockStations: StationCardState[] = [
+      {
+        station_id: 'pick-1',
+        station_code: 'PICK-1',
+        station_type: 'PICKING',
+        operator_type: 'ROBOT',
+        status: 'IDLE',
+        progress_completed: 0,
+        progress_total: 0,
+        progress_pct: 0,
+      },
+      {
+        station_id: 'pick-2',
+        station_code: 'PICK-2',
+        station_type: 'PICKING',
+        operator_type: 'ROBOT',
+        status: 'IDLE',
+        progress_completed: 0,
+        progress_total: 0,
+        progress_pct: 0,
+      },
+    ];
+
+    useSimStore.setState({
+      isOrderModalOpen: true,
+      snapshot: {
+        sim_time: 100,
+        picking_stations: mockStations,
+      } as WarehouseSnapshotPayload,
+      ordersConfig: createMockOrdersConfig({
+        fastest_picking_case_time_s: 5,
+        picking_reserve_to_station_transit_s: 10,
+      }),
+      generateOrders: mockGenerateOrders,
+    });
+
+    render(<OrderGeneratorModal />);
+    fireEvent.click(screen.getByTestId('manual-mode-exact'));
+
+    // Order #1 (unpinned): SKU-1001, 4 cases
+    fireEvent.change(screen.getByLabelText('Order 1 Line 1 Cases'), {
+      target: { value: '4' },
+    });
+
+    // Order #2 (pinned lead time 20s): SKU-2002, 2 cases
+    fireEvent.click(screen.getByTestId('manual-exact-add-order'));
+    fireEvent.change(screen.getByLabelText('Order 2 Line 1 SKU'), {
+      target: { value: 'SKU-2002' },
+    });
+    fireEvent.change(screen.getByLabelText('Order 2 Line 1 Cases'), {
+      target: { value: '2' },
+    });
+    fireEvent.click(screen.getByTestId('manual-exact-order-1-overrides-toggle'));
+    fireEvent.change(screen.getByLabelText('Order 2 Lead Time (s)'), {
+      target: { value: '20' },
+    });
+
+    // Order #3 (unpinned): SKU-1001, 6 cases
+    fireEvent.click(screen.getByTestId('manual-exact-add-order'));
+    fireEvent.change(screen.getByLabelText('Order 3 Line 1 Cases'), {
+      target: { value: '6' },
+    });
+
+    // Enable concurrency limit and exceed 2 physical picking stations
+    fireEvent.click(screen.getByTestId('toggle-concurrency-limit'));
+    const maxConcurrentInput = screen.getByTestId(
+      'input-max-concurrent-orders',
+    ) as HTMLInputElement;
+    expect(maxConcurrentInput.value).toBe('2');
+
+    fireEvent.change(maxConcurrentInput, { target: { value: '4' } });
+    fireEvent.change(screen.getByTestId('input-stagger-gap-s'), {
+      target: { value: '10' },
+    });
+
+    const stationHint = screen.getByTestId('concurrency-station-hint');
+    expect(stationHint).toBeInTheDocument();
+    expect(stationHint).toHaveTextContent('4');
+    expect(stationHint).toHaveTextContent('2');
+
+    const submitBtn = screen.getByRole('button', { name: /generate wave/i });
+    expect(submitBtn).not.toBeDisabled();
+
+    const preview = screen.getByTestId('manual-schedule-preview');
+    expect(preview).toHaveTextContent('4 lanes');
+    expect(preview).toHaveTextContent(/1 pinned order keeps explicit lead time outside/i);
+    expect(preview).toHaveTextContent('00:02:00');
+    expect(preview).toHaveTextContent('00:09:50');
+
+    await act(async () => {
+      fireEvent.click(submitBtn);
+    });
+
+    expect(mockGenerateOrders).toHaveBeenCalledWith({
+      mode: 'exact',
+      exact_orders: [
+        { lines: [{ item_number: 'SKU-1001', cases_needed: 4 }] },
+        {
+          lines: [{ item_number: 'SKU-2002', cases_needed: 2 }],
+          planned_start_lead_time_s: 20,
+        },
+        { lines: [{ item_number: 'SKU-1001', cases_needed: 6 }] },
+      ],
+      max_concurrent_orders: 4,
+      stagger_gap_s: 10,
+    });
+  });
+
+  it('test_manual_concurrency_client_side_validation_and_auto_tab_isolation: validates concurrency inputs, handles missing timing fallback, and isolates Automatic Waves tab', async () => {
+    const mockGenerateOrders = vi.fn();
+
+    useSimStore.setState({
+      isOrderModalOpen: true,
+      ordersConfig: createMockOrdersConfig(),
+      generateOrders: mockGenerateOrders,
+    });
+
+    render(<OrderGeneratorModal />);
+
+    // Graceful fallback when timing metadata is absent
+    expect(screen.getByTestId('manual-schedule-preview')).toHaveTextContent(
+      /Starts at 00:09:30 \(span unavailable until config timing loads\)/i,
+    );
+
+    fireEvent.click(screen.getByTestId('toggle-concurrency-limit'));
+
+    // Invalid max_concurrent_orders: 0
+    fireEvent.change(screen.getByTestId('input-max-concurrent-orders'), {
+      target: { value: '0' },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /generate wave/i }));
+    });
+    expect(mockGenerateOrders).not.toHaveBeenCalled();
+    expect(screen.getByTestId('modal-error-banner')).toHaveTextContent(
+      /Max concurrent orders must be an integer >= 1/i,
+    );
+
+    // Invalid max_concurrent_orders: fractional 1.5
+    fireEvent.change(screen.getByTestId('input-max-concurrent-orders'), {
+      target: { value: '1.5' },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /generate wave/i }));
+    });
+    expect(mockGenerateOrders).not.toHaveBeenCalled();
+    expect(screen.getByTestId('modal-error-banner')).toHaveTextContent(
+      /Max concurrent orders must be an integer >= 1/i,
+    );
+
+    // Valid max_concurrent_orders (2), negative stagger_gap_s (-5)
+    fireEvent.change(screen.getByTestId('input-max-concurrent-orders'), {
+      target: { value: '2' },
+    });
+    fireEvent.change(screen.getByTestId('input-stagger-gap-s'), {
+      target: { value: '-5' },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /generate wave/i }));
+    });
+    expect(mockGenerateOrders).not.toHaveBeenCalled();
+    expect(screen.getByTestId('modal-error-banner')).toHaveTextContent(
+      /Stagger gap must be >= 0 seconds/i,
+    );
+
+    // Automatic Waves tab isolation
+    fireEvent.click(screen.getByTestId('tab-automatic-waves'));
+    expect(screen.getByTestId('auto-config-live-status')).toBeInTheDocument();
+    expect(screen.queryByTestId('toggle-concurrency-limit')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('manual-concurrency-section')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('manual-schedule-preview')).not.toBeInTheDocument();
   });
 });
