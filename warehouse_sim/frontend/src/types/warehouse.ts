@@ -486,6 +486,9 @@ export interface PIOConfigResponse {
   next_wave_sim_time: number | null;
   target_cubature: TargetCubatureSummary;
   available_items: AvailableCatalogItem[];
+  picking_station_count?: number | null;
+  fastest_picking_case_time_s?: number | null;
+  picking_reserve_to_station_transit_s?: number | null;
   snapshot?: WarehouseSnapshotPayload | null;
 }
 
@@ -524,6 +527,8 @@ export interface GenerateOrdersRequest {
   planned_start_lead_time_s?: number;
   staging_slack_time_s?: number;
   exact_orders?: ExactOrderSpec[];
+  max_concurrent_orders?: number;
+  stagger_gap_s?: number;
 }
 
 export interface GenerateOrdersResponse {
