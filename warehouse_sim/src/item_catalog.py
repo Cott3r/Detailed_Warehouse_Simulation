@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any, Literal, Optional
 
+import numpy as np
 import yaml
 from pydantic import (
     BaseModel,
@@ -289,6 +291,186 @@ class ItemCatalogFileSpec(BaseModel):
         if self.items is not None and len(self.items) == 0:
             raise ConfigValidationError("Catalog 'items' list must not be empty")
         return self
+
+    def resolve_items(self) -> tuple[list[ItemCatalogEntry], Optional[ProceduralCatalogConfig]]:
+        """Resolve catalog into concrete ItemCatalogEntry objects and optional procedural spec."""
+        if self.procedural is not None:
+            return (generate_procedural_items(self.procedural), self.procedural)
+        return (list(self.items or []), None)
+
+
+def allocate_archetype_counts(spec: ProceduralCatalogConfig) -> list[int]:
+    """Allocate exact integer SKU counts across archetypes using Hamilton largest-remainder apportionment."""
+    counts: list[Optional[int]] = [arch.count for arch in spec.archetypes]
+    fixed_sum = sum(c for c in counts if c is not None)
+    weighted_indices = [idx for idx, c in enumerate(counts) if c is None]
+
+    if not weighted_indices:
+        allocated = [int(c) for c in counts if c is not None]
+        if sum(allocated) != spec.total_skus:
+            raise ConfigValidationError(
+                f"Allocated archetype count {sum(allocated)} does not equal total_skus ({spec.total_skus})"
+            )
+        return allocated
+
+    remaining = spec.total_skus - fixed_sum
+    if remaining < 0:
+        raise ConfigValidationError(
+            f"Fixed archetype counts ({fixed_sum}) exceed total_skus ({spec.total_skus})"
+        )
+
+    result = [0 if c is None else int(c) for c in counts]
+    if remaining == 0:
+        return result
+
+    total_weight = math.fsum(spec.archetypes[idx].share_weight for idx in weighted_indices)
+    floors: list[int] = []
+    remainders: list[tuple[float, int]] = []
+
+    for idx in weighted_indices:
+        exact = remaining * (spec.archetypes[idx].share_weight / total_weight)
+        floor_val = math.floor(exact)
+        floors.append(floor_val)
+        remainders.append((exact - floor_val, idx))
+        result[idx] = floor_val
+
+    leftover = remaining - sum(floors)
+    if leftover > 0:
+        ordered = sorted(remainders, key=lambda pair: (-pair[0], pair[1]))
+        for _, idx in ordered[:leftover]:
+            result[idx] += 1
+    elif leftover < 0:
+        ordered = sorted(remainders, key=lambda pair: (pair[0], -pair[1]))
+        for _, idx in ordered[:-leftover]:
+            if result[idx] > 0:
+                result[idx] -= 1
+
+    if sum(result) != spec.total_skus or any(c < 0 for c in result):
+        raise ConfigValidationError(
+            f"Failed to allocate exactly {spec.total_skus} SKUs across archetypes: {result}"
+        )
+    return result
+
+
+def _sample_float_list(
+    rng: np.random.Generator,
+    spec_range: PositiveFloatRangeSpec,
+    count: int,
+    *,
+    decimals: int,
+    min_floor: float,
+) -> list[float]:
+    if spec_range.min == spec_range.max:
+        val = max(min_floor, round(float(spec_range.min), decimals))
+        return [val] * count
+    raw = rng.uniform(spec_range.min, spec_range.max, size=count)
+    return np.maximum(min_floor, np.round(raw, decimals)).tolist()
+
+
+def _sample_int_list(
+    rng: np.random.Generator,
+    spec_range: IntRangeSpec,
+    count: int,
+) -> list[int]:
+    if spec_range.min == spec_range.max:
+        return [int(spec_range.min)] * count
+    return rng.integers(spec_range.min, spec_range.max + 1, size=count).tolist()
+
+
+def generate_procedural_items(spec: ProceduralCatalogConfig) -> list[ItemCatalogEntry]:
+    """Deterministically generate SKU entries from a procedural archetype catalog spec."""
+    rng = np.random.Generator(np.random.PCG64(spec.seed))
+    effective_pad = max(spec.sku_zero_pad, len(str(spec.start_index + spec.total_skus - 1)))
+    counts = allocate_archetype_counts(spec)
+    remaining_reserve_budget = spec.max_total_initial_reserve_cases
+
+    items: list[ItemCatalogEntry] = []
+    sku_cursor = spec.start_index
+
+    for arch, count in zip(spec.archetypes, counts):
+        if count <= 0:
+            continue
+
+        weights = _sample_float_list(
+            rng, arch.weight_kg_per_case, count, decimals=2, min_floor=0.01
+        )
+        lengths = _sample_float_list(
+            rng, arch.case_length_m, count, decimals=3, min_floor=0.001
+        )
+        widths = _sample_float_list(
+            rng, arch.case_width_m, count, decimals=3, min_floor=0.001
+        )
+        heights = _sample_float_list(
+            rng, arch.case_height_m, count, decimals=3, min_floor=0.001
+        )
+        layers_list = _sample_int_list(rng, arch.layers_per_pallet, count)
+        cpl_list = _sample_int_list(rng, arch.cases_per_layer, count)
+        pallets_list = _sample_int_list(rng, arch.initial_high_bay_pallets, count)
+
+        if arch.initial_picking_reserve_prob <= 0.0 or arch.initial_picking_reserve_cases.max == 0:
+            reserve_list = [0] * count
+        else:
+            reserve_arr = (
+                np.full(count, arch.initial_picking_reserve_cases.min, dtype=np.int64)
+                if arch.initial_picking_reserve_cases.min == arch.initial_picking_reserve_cases.max
+                else rng.integers(
+                    arch.initial_picking_reserve_cases.min,
+                    arch.initial_picking_reserve_cases.max + 1,
+                    size=count,
+                )
+            )
+            if arch.initial_picking_reserve_prob < 1.0:
+                mask = rng.random(count) < arch.initial_picking_reserve_prob
+                reserve_arr = np.where(mask, reserve_arr, 0)
+            reserve_list = reserve_arr.tolist()
+
+        if arch.robot_depalletizable_prob is not None:
+            if arch.robot_depalletizable_prob <= 0.0:
+                depal_list: list[Optional[bool]] = [False] * count
+            elif arch.robot_depalletizable_prob >= 1.0:
+                depal_list = [True] * count
+            else:
+                depal_list = (rng.random(count) < arch.robot_depalletizable_prob).tolist()
+        else:
+            depal_list = [arch.robot_depalletizable] * count
+
+        for i in range(count):
+            reserve_cases = reserve_list[i]
+            if remaining_reserve_budget is not None:
+                if reserve_cases > remaining_reserve_budget:
+                    reserve_cases = remaining_reserve_budget
+                remaining_reserve_budget -= reserve_cases
+
+            sku_suffix = f"{sku_cursor:0{effective_pad}d}"
+            sku_cursor += 1
+            item_number = f"{spec.sku_prefix}{sku_suffix}"
+            name = f"{arch.name_prefix} {sku_suffix}"
+            pkv_code = f"{spec.pkv_prefix}{sku_suffix}-A"
+
+            pkv = PKVConfig(
+                version_code=pkv_code,
+                layers_per_pallet=layers_list[i],
+                cases_per_layer=cpl_list[i],
+                case_length_m=lengths[i],
+                case_width_m=widths[i],
+                case_height_m=heights[i],
+                robot_depalletizable=depal_list[i],
+                robot_palletizable=arch.robot_palletizable,
+            )
+            items.append(
+                ItemCatalogEntry(
+                    item_number=item_number,
+                    name=name,
+                    weight_kg_per_case=weights[i],
+                    abc_class=arch.abc_class,
+                    initial_high_bay_pallets=pallets_list[i],
+                    initial_picking_reserve_cases=reserve_cases,
+                    default_pkv_code=pkv_code,
+                    packaging_versions=[pkv],
+                )
+            )
+
+    return items
 
 
 def resolve_catalog_path(catalog_file: str | Path, base_dir: Optional[Path] = None) -> Path:
