@@ -17,6 +17,7 @@ from warehouse_sim.src.config_schema import (
 from warehouse_sim.src.models import (
     IncompatibleCubatureError,
     Item,
+    OrderStatus,
     PickingOrder,
     PickingOrderLine,
     UnknownPIOStrategyError,
@@ -138,6 +139,9 @@ class TestPIOConfigGetAndUpdate:
         assert snapshot.remaining_exact_waves == 0
         # Bootstrap seeds an initial PIO_WAVE_ARRIVAL at t=0.0; after stepping past t=0.0, next wave is at 180.0
         assert snapshot.next_wave_sim_time == pytest.approx(0.0)
+        assert snapshot.picking_station_count == 2
+        assert snapshot.fastest_picking_case_time_s == pytest.approx(8.0)
+        assert snapshot.picking_reserve_to_station_transit_s == pytest.approx(20.0)
 
         loaded_manager.step(1.0)
         after_first_step = loaded_manager.get_pio_config()
@@ -583,6 +587,177 @@ class TestExtendedTriggerPIOBatch:
         finally:
             if tight_mgr.is_running:
                 tight_mgr.pause()
+
+    def test_trigger_pio_batch_staggered_statistical_and_exact_with_scheduler_progression(
+        self, loaded_manager: SimulationManager
+    ):
+        loaded_manager.update_pio_config(auto_generate_pios=False)
+
+        # Exact batch: 2 unpinned (2 cases SKU-1001 => duration = 2*8 + 20 = 36s) + 1 pinned (lead=5s)
+        exact_orders = loaded_manager.trigger_pio_batch(
+            mode="exact",
+            planned_start_lead_time_s=30.0,
+            staging_slack_time_s=300.0,
+            max_concurrent_orders=1,
+            stagger_gap_s=20.0,
+            exact_orders=[
+                ExactOrderSpec(
+                    lines=[ExactOrderLineSpec(item_number="SKU-1001", cases_needed=2)]
+                ),
+                ExactOrderSpec(
+                    lines=[ExactOrderLineSpec(item_number="SKU-1001", cases_needed=2)],
+                    planned_start_lead_time_s=5.0,
+                ),
+                ExactOrderSpec(
+                    lines=[ExactOrderLineSpec(item_number="SKU-1001", cases_needed=2)]
+                ),
+            ],
+        )
+        assert len(exact_orders) == 3
+
+        unpinned_1, pinned, unpinned_2 = exact_orders
+        assert unpinned_1.planned_start_time == pytest.approx(30.0)
+        assert unpinned_1.estimated_duration == pytest.approx(36.0)
+        assert unpinned_1.planned_finish_time == pytest.approx(66.0)
+        assert unpinned_1.latest_finish_time == pytest.approx(366.0)
+
+        assert pinned.planned_start_time == pytest.approx(5.0)
+        assert pinned.estimated_duration == pytest.approx(36.0)
+        assert pinned.planned_finish_time == pytest.approx(41.0)
+        assert pinned.latest_finish_time == pytest.approx(341.0)
+
+        assert unpinned_2.planned_start_time == pytest.approx(86.0)
+        assert unpinned_2.estimated_duration == pytest.approx(36.0)
+        assert unpinned_2.planned_finish_time == pytest.approx(122.0)
+        assert unpinned_2.latest_finish_time == pytest.approx(422.0)
+
+        # Step cleanly to t=40.0 -> pinned (5.0) and unpinned_1 (30.0) start picking; unpinned_2 (86.0) waits
+        loaded_manager.step(40.0)
+        by_num_40 = {o.pio_number: o for o, _ in _fetch_pios_with_lines(loaded_manager)}
+        assert len(by_num_40) == 3
+
+        assert by_num_40[pinned.pio_number].actual_start_time is not None
+        assert by_num_40[pinned.pio_number].status not in (
+            OrderStatus.PLANNED,
+            OrderStatus.RELEASED,
+        )
+        assert by_num_40[unpinned_1.pio_number].actual_start_time is not None
+        assert by_num_40[unpinned_1.pio_number].status not in (
+            OrderStatus.PLANNED,
+            OrderStatus.RELEASED,
+        )
+        assert by_num_40[unpinned_2.pio_number].actual_start_time is None
+        assert by_num_40[unpinned_2.pio_number].status in (
+            OrderStatus.PLANNED,
+            OrderStatus.RELEASED,
+        )
+
+        # Step past t=90.0 -> unpinned_2 crosses planned_start=86.0 and starts picking
+        loaded_manager.step(50.0)
+        by_num_90 = {o.pio_number: o for o, _ in _fetch_pios_with_lines(loaded_manager)}
+        assert by_num_90[unpinned_2.pio_number].actual_start_time is not None
+        assert by_num_90[unpinned_2.pio_number].actual_start_time >= 86.0
+        assert by_num_90[unpinned_2.pio_number].status not in (
+            OrderStatus.PLANNED,
+            OrderStatus.RELEASED,
+        )
+
+        # Staggered statistical batch on fresh reset state (sim_time=0.0)
+        loaded_manager.restart_state()
+        loaded_manager.update_pio_config(auto_generate_pios=False)
+        stat_orders = loaded_manager.trigger_pio_batch(
+            count=4,
+            mode="statistical",
+            sku_count_distribution="FIXED",
+            avg_items_needed=1.0,
+            cases_per_item_distribution="FIXED",
+            avg_cases_per_item=3.0,
+            planned_start_lead_time_s=50.0,
+            staging_slack_time_s=200.0,
+            max_concurrent_orders=2,
+            stagger_gap_s=15.0,
+        )
+        assert len(stat_orders) == 4
+        # 2 lanes: first 2 start at 50.0, next 2 start at lane_finish + 15.0
+        assert stat_orders[0].planned_start_time == pytest.approx(50.0)
+        assert stat_orders[1].planned_start_time == pytest.approx(50.0)
+        assert stat_orders[2].planned_start_time == pytest.approx(
+            stat_orders[0].planned_finish_time + 15.0
+        )
+        assert stat_orders[3].planned_start_time == pytest.approx(
+            stat_orders[1].planned_finish_time + 15.0
+        )
+        for order in stat_orders:
+            assert order.latest_finish_time - order.planned_finish_time == pytest.approx(
+                200.0
+            )
+
+    def test_trigger_pio_batch_staggered_statistical_prng_invariance_and_validation(
+        self, tmp_path: Path
+    ):
+        mgr_stagger = SimulationManager(db_url=tmp_path / "stagger_prng.db")
+        mgr_plain = SimulationManager(db_url=tmp_path / "plain_prng.db")
+        try:
+            mgr_stagger.load_config(CONFIG_PATH)
+            mgr_plain.load_config(CONFIG_PATH)
+            mgr_stagger.create_state("default_warehouse", "stagger_state", master_seed=42)
+            mgr_plain.create_state("default_warehouse", "plain_state", master_seed=42)
+
+            mgr_stagger.update_pio_config(auto_generate_pios=False)
+            mgr_plain.update_pio_config(auto_generate_pios=False)
+
+            mgr_stagger.step(10.0)
+            mgr_plain.step(10.0)
+
+            staggered_orders = mgr_stagger.trigger_pio_batch(
+                count=4,
+                mode="statistical",
+                max_concurrent_orders=2,
+                stagger_gap_s=15.0,
+            )
+            plain_orders = mgr_plain.trigger_pio_batch(
+                count=4,
+                mode="statistical",
+                max_concurrent_orders=None,
+            )
+
+            assert [o.pio_number for o in staggered_orders] == [
+                o.pio_number for o in plain_orders
+            ]
+            staggered_lines = [lines for _, lines in _fetch_pios_with_lines(mgr_stagger)]
+            plain_lines = [lines for _, lines in _fetch_pios_with_lines(mgr_plain)]
+            assert staggered_lines == plain_lines
+
+            # Un-staggered orders share identical start time; staggered orders distribute across 2 lanes
+            assert len({o.planned_start_time for o in plain_orders}) == 1
+            assert staggered_orders[2].planned_start_time > plain_orders[2].planned_start_time
+
+            with (
+                mgr_stagger.db.unit_of_work() as uow_s,
+                mgr_plain.db.unit_of_work() as uow_p,
+            ):
+                rng_s = uow_s.states.get_by_id(mgr_stagger._active_state_id).rng_state_json
+                rng_p = uow_p.states.get_by_id(mgr_plain._active_state_id).rng_state_json
+                assert rng_s == rng_p
+
+            # Invalid concurrency/stagger inputs raise ValueError immediately
+            for bad_kwargs in (
+                {"max_concurrent_orders": 0},
+                {"max_concurrent_orders": -1},
+                {"stagger_gap_s": -0.5},
+                {"stagger_gap_s": float("nan")},
+                {"stagger_gap_s": float("inf")},
+                {"stagger_gap_s": 10.0},
+            ):
+                with pytest.raises(ValueError):
+                    mgr_stagger.trigger_pio_batch(
+                        count=1, mode="statistical", **bad_kwargs
+                    )
+        finally:
+            if mgr_stagger.is_running:
+                mgr_stagger.pause()
+            if mgr_plain.is_running:
+                mgr_plain.pause()
 
 
 class TestLifecycleConfigSync:

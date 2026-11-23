@@ -879,6 +879,9 @@ class TestPIOConfigSchemas:
         assert resp.exact_orders[0].simultaneous_items_picked == 2
         assert len(resp.exact_wave_queue) == 2
         assert resp.snapshot is not None
+        assert resp.picking_station_count is None
+        assert resp.fastest_picking_case_time_s is None
+        assert resp.picking_reserve_to_station_transit_s is None
 
         json_str = resp.model_dump_json()
         loaded = PIOConfigResponse.model_validate_json(json_str)
@@ -894,6 +897,37 @@ class TestPIOConfigSchemas:
         )
         assert loaded_no_snap == resp_without_snapshot
 
+    def test_pio_config_response_timing_and_station_metadata_round_trip(self):
+        snapshot = _make_dummy_snapshot()
+        dto = PIOConfigSnapshot(
+            state_id=snapshot.state_id,
+            profile_name="default_warehouse",
+            sim_time=0.0,
+            pio_config=PIOGeneratorConfig(avg_items_needed_per_order=4.0),
+            exact_wave_cursor=0,
+            remaining_exact_waves=0,
+            next_wave_sim_time=None,
+            target_cubature=TargetCubatureSummaryDTO(
+                name="CUB-EURO-PALLET-STD",
+                loading_aid_code="PALLET-EURO",
+                max_load_volume_m3=1.75,
+                max_weight_kg=1000.0,
+            ),
+            picking_station_count=2,
+            fastest_picking_case_time_s=8.0,
+            picking_reserve_to_station_transit_s=20.0,
+        )
+        resp = PIOConfigResponse.from_dto(profile_id="default_warehouse", dto=dto)
+        assert resp.picking_station_count == 2
+        assert resp.fastest_picking_case_time_s == pytest.approx(8.0)
+        assert resp.picking_reserve_to_station_transit_s == pytest.approx(20.0)
+
+        loaded = PIOConfigResponse.model_validate_json(resp.model_dump_json())
+        assert loaded == resp
+        assert loaded.picking_station_count == 2
+        assert loaded.fastest_picking_case_time_s == pytest.approx(8.0)
+        assert loaded.picking_reserve_to_station_transit_s == pytest.approx(20.0)
+
 
 class TestExtendedGenerateOrdersRequest:
     def test_empty_dict_and_legacy_payload_backward_compatible(self):
@@ -901,6 +935,8 @@ class TestExtendedGenerateOrdersRequest:
         assert empty_req.count == 5
         assert empty_req.mode is None
         assert empty_req.exact_orders is None
+        assert empty_req.max_concurrent_orders is None
+        assert empty_req.stagger_gap_s is None
 
         legacy_req = GenerateOrdersRequest.model_validate(
             {
@@ -914,6 +950,8 @@ class TestExtendedGenerateOrdersRequest:
         assert legacy_req.avg_items_needed == 2.5
         assert legacy_req.simultaneous_items_picked == 1
         assert legacy_req.avg_cases_per_item == 4.0
+        assert legacy_req.max_concurrent_orders is None
+        assert legacy_req.stagger_gap_s is None
 
     def test_valid_statistical_overrides(self):
         req = GenerateOrdersRequest(
@@ -974,6 +1012,54 @@ class TestExtendedGenerateOrdersRequest:
         ],
     )
     def test_invalid_mode_or_exact_orders_rejected(self, invalid_payload):
+        with pytest.raises(ValidationError):
+            GenerateOrdersRequest.model_validate(invalid_payload)
+
+    def test_valid_concurrency_and_stagger_options(self):
+        stat_req = GenerateOrdersRequest.model_validate(
+            {
+                "count": 4,
+                "mode": "statistical",
+                "max_concurrent_orders": 2,
+                "stagger_gap_s": 15.0,
+            }
+        )
+        assert stat_req.max_concurrent_orders == 2
+        assert stat_req.stagger_gap_s == pytest.approx(15.0)
+
+        exact_req = GenerateOrdersRequest.model_validate(
+            {
+                "mode": "exact",
+                "max_concurrent_orders": 1,
+                "stagger_gap_s": 0.0,
+                "exact_orders": [
+                    {"lines": [{"item_number": "SKU-1001", "cases_needed": 2}]}
+                ],
+            }
+        )
+        assert exact_req.max_concurrent_orders == 1
+        assert exact_req.stagger_gap_s == 0.0
+
+        zero_gap_without_max = GenerateOrdersRequest.model_validate(
+            {"count": 2, "stagger_gap_s": 0.0}
+        )
+        assert zero_gap_without_max.max_concurrent_orders is None
+        assert zero_gap_without_max.stagger_gap_s == 0.0
+
+    @pytest.mark.parametrize(
+        "invalid_payload",
+        [
+            {"max_concurrent_orders": 0},
+            {"max_concurrent_orders": -2},
+            {"stagger_gap_s": -0.1},
+            {"stagger_gap_s": float("nan")},
+            {"stagger_gap_s": float("inf")},
+            {"max_concurrent_orders": 2, "stagger_gap_s": float("nan")},
+            {"max_concurrent_orders": 2, "stagger_gap_s": float("inf")},
+            {"stagger_gap_s": 10.0},
+        ],
+    )
+    def test_invalid_concurrency_and_stagger_rejected(self, invalid_payload):
         with pytest.raises(ValidationError):
             GenerateOrdersRequest.model_validate(invalid_payload)
 
