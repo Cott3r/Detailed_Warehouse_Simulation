@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Optional
-from uuid import UUID
+from typing import Any, Optional
+from uuid import UUID, uuid4, uuid5
 
 from warehouse_sim.src.config_schema import WarehouseConfig
-from warehouse_sim.src.database import UnitOfWork
+from warehouse_sim.src.database import UnitOfWork, _bulk_insert_chunked
 from warehouse_sim.src.models import (
     CheckpointType,
     Item,
@@ -17,6 +17,8 @@ from warehouse_sim.src.models import (
     LoadingUnit,
     LoadingUnitCubature,
     LoadingUnitItem,
+    LUStateType,
+    MovementLog,
     OperatorType,
     PackagingVersion,
     RepackingStation,
@@ -232,25 +234,24 @@ class StateBootstrapper:
             )
             uow.stations.save_station(st)
 
-        # i. Seed Items & PackagingVersions
-        item_models: dict[str, Item] = {}
-        item_pkvs: dict[str, dict[str, PackagingVersion]] = {}
+        # i. Seed Items & PackagingVersions (deterministic IDs + chunked bulk inserts)
+        seq = state.next_entity_seq
 
-        for item_cfg in sorted(config.items, key=lambda it: it.item_number):
-            item_id, _ = uow.states.generate_deterministic_id(state, "ITM")
-            item = Item(
-                id=item_id,
-                state_id=state.id,
-                item_number=item_cfg.item_number,
-                name=item_cfg.name,
-                weight_kg_per_case=item_cfg.weight_kg_per_case,
-                abc_class=item_cfg.abc_class,
-                default_pkv_id=None,
-            )
-            uow.inventory.save_item(item)
+        def _alloc_id(prefix: str) -> tuple[UUID, int]:
+            nonlocal seq
+            cur_seq = seq
+            seq += 1
+            return uuid5(state.id, f"{prefix}:{cur_seq}"), cur_seq
 
-            item_pkvs[item_cfg.item_number] = {}
+        sorted_items = sorted(config.items, key=lambda it: it.item_number)
+        item_rows: list[dict[str, Any]] = []
+        pkv_rows: list[dict[str, Any]] = []
+        item_seed_meta: dict[str, tuple[UUID, Optional[UUID], Any]] = {}
+
+        for item_cfg in sorted_items:
+            item_id, _ = _alloc_id("ITM")
             default_pkv_id: Optional[UUID] = None
+            default_pkv_cfg: Any = None
 
             for version_cfg in sorted(item_cfg.packaging_versions, key=lambda v: v.version_code):
                 # Pallet robot compatibility rule (Phase 3 Decision 2):
@@ -260,44 +261,56 @@ class StateBootstrapper:
                 else:
                     robot_depalletizable = bool(version_cfg.robot_depalletizable)
 
-                pkv_id, _ = uow.states.generate_deterministic_id(state, "PKV")
-                pkv = PackagingVersion(
-                    id=pkv_id,
-                    state_id=state.id,
-                    item_id=item.id,
-                    version_code=version_cfg.version_code,
-                    layers_per_pallet=version_cfg.layers_per_pallet,
-                    cases_per_layer=version_cfg.cases_per_layer,
-                    cases_per_pallet=version_cfg.layers_per_pallet * version_cfg.cases_per_layer,
-                    case_length_m=version_cfg.case_length_m,
-                    case_width_m=version_cfg.case_width_m,
-                    case_height_m=version_cfg.case_height_m,
-                    case_volume_m3=version_cfg.case_volume_m3,
-                    robot_depalletizable=robot_depalletizable,
-                    robot_palletizable=version_cfg.robot_palletizable,
-                )
-                uow.inventory.save_packaging_version(pkv)
-                item_pkvs[item_cfg.item_number][version_cfg.version_code] = pkv
+                pkv_id, _ = _alloc_id("PKV")
+                pkv_rows.append({
+                    "id": pkv_id,
+                    "state_id": state.id,
+                    "item_id": item_id,
+                    "version_code": version_cfg.version_code,
+                    "layers_per_pallet": version_cfg.layers_per_pallet,
+                    "cases_per_layer": version_cfg.cases_per_layer,
+                    "cases_per_pallet": version_cfg.layers_per_pallet * version_cfg.cases_per_layer,
+                    "case_length_m": version_cfg.case_length_m,
+                    "case_width_m": version_cfg.case_width_m,
+                    "case_height_m": version_cfg.case_height_m,
+                    "case_volume_m3": version_cfg.case_volume_m3,
+                    "robot_depalletizable": robot_depalletizable,
+                    "robot_palletizable": version_cfg.robot_palletizable,
+                })
 
                 if version_cfg.version_code == item_cfg.default_pkv_code:
-                    default_pkv_id = pkv.id
+                    default_pkv_id = pkv_id
+                    default_pkv_cfg = version_cfg
 
-            if default_pkv_id is not None:
-                item.default_pkv_id = default_pkv_id
-                uow.inventory.save_item(item)
-            item_models[item_cfg.item_number] = item
+            item_rows.append({
+                "id": item_id,
+                "state_id": state.id,
+                "item_number": item_cfg.item_number,
+                "name": item_cfg.name,
+                "description": None,
+                "weight_kg_per_case": item_cfg.weight_kg_per_case,
+                "abc_class": item_cfg.abc_class,
+                "default_pkv_id": default_pkv_id,
+            })
+            item_seed_meta[item_cfg.item_number] = (item_id, default_pkv_id, default_pkv_cfg)
 
-        # j. Seed Initial Inventory
+        # j. Seed Initial Inventory (deterministic IDs + RNG parity + chunked bulk inserts)
         total_initial_pallets = 0
         total_initial_trays = 0
+        lu_rows: list[dict[str, Any]] = []
+        lui_rows: list[dict[str, Any]] = []
+        ml_rows: list[dict[str, Any]] = []
 
         # HIGH_BAY_RESERVE
-        for item_cfg in sorted(config.items, key=lambda it: it.item_number):
-            item = item_models[item_cfg.item_number]
-            default_pkv = item_pkvs[item_cfg.item_number][item_cfg.default_pkv_code]
-            default_pkv_cfg = next(
-                v for v in item_cfg.packaging_versions if v.version_code == item_cfg.default_pkv_code
-            )
+        hb_area_val = StorageAreaType.HIGH_BAY_RESERVE.value
+        for item_cfg in sorted_items:
+            item_id, default_pkv_id, default_pkv_cfg = item_seed_meta[item_cfg.item_number]
+            if default_pkv_cfg is None or default_pkv_id is None:
+                raise KeyError(item_cfg.default_pkv_code)
+            cases_per_pallet = default_pkv_cfg.layers_per_pallet * default_pkv_cfg.cases_per_layer
+            layers_per_pallet = float(default_pkv_cfg.layers_per_pallet)
+            load_vol = round(cases_per_pallet * default_pkv_cfg.case_volume_m3, 6)
+            total_vol = round(pallet_aid.own_volume_m3 + load_vol, 6)
 
             for _ in range(item_cfg.initial_high_bay_pallets):
                 # Pallet robot compatibility (Phase 3 Decision 2):
@@ -308,76 +321,134 @@ class StateBootstrapper:
                 else:  # None
                     is_robot_compatible = bool(rng.random() < config.stations.global_robot_compatibility_rate)
 
-                pal_id, pal_seq = uow.states.generate_deterministic_id(state, "PAL")
+                pal_id, pal_seq = _alloc_id("PAL")
                 barcode = f"PAL-{pal_seq:06d}"
-                load_vol = round(default_pkv.cases_per_pallet * default_pkv.case_volume_m3, 6)
-                total_vol = round(pallet_aid.own_volume_m3 + load_vol, 6)
-                lu = LoadingUnit(
-                    id=pal_id,
-                    state_id=state.id,
-                    lu_barcode=barcode,
-                    loading_aid_id=pallet_aid.id,
-                    cubature_id=pallet_cubature.id,
-                    current_area_type=StorageAreaType.HIGH_BAY_RESERVE,
-                    is_homogeneous=True,
-                    is_robot_compatible=is_robot_compatible,
-                    current_load_volume_m3=load_vol,
-                    current_total_volume_m3=total_vol,
-                )
-                uow.inventory.save_loading_unit(lu)
+                lu_rows.append({
+                    "id": pal_id,
+                    "state_id": state.id,
+                    "lu_barcode": barcode,
+                    "loading_aid_id": pallet_aid.id,
+                    "cubature_id": pallet_cubature.id,
+                    "current_area_type": StorageAreaType.HIGH_BAY_RESERVE,
+                    "current_station_id": None,
+                    "in_transit_tpo_id": None,
+                    "is_homogeneous": True,
+                    "is_robot_compatible": is_robot_compatible,
+                    "current_load_volume_m3": load_vol,
+                    "current_total_volume_m3": total_vol,
+                    "allocated_to_order_id": None,
+                })
 
-                lui_id, _ = uow.states.generate_deterministic_id(state, "LUI")
-                lui = LoadingUnitItem(
-                    id=lui_id,
-                    state_id=state.id,
-                    lu_id=lu.id,
-                    item_id=item.id,
-                    pkv_id=default_pkv.id,
-                    case_quantity=default_pkv.cases_per_pallet,
-                    layer_quantity=float(default_pkv.layers_per_pallet),
-                )
-                uow.inventory.save_loading_unit_item(lui)
-                recorder.record_lu_storage_enter(uow, lu, StorageAreaType.HIGH_BAY_RESERVE, 0.0)
+                lui_id, _ = _alloc_id("LUI")
+                lui_rows.append({
+                    "id": lui_id,
+                    "state_id": state.id,
+                    "lu_id": pal_id,
+                    "item_id": item_id,
+                    "pkv_id": default_pkv_id,
+                    "case_quantity": cases_per_pallet,
+                    "layer_quantity": layers_per_pallet,
+                })
+                ml_rows.append({
+                    "id": uuid4(),
+                    "profile_id": profile.id,
+                    "state_id": state.id,
+                    "lu_id": pal_id,
+                    "lu_barcode": barcode,
+                    "loading_aid_type": LoadingAidType.PALLET,
+                    "item_id": item_id,
+                    "item_number": item_cfg.item_number,
+                    "pkv_code": default_pkv_cfg.version_code,
+                    "quantity_cases": cases_per_pallet,
+                    "quantity_layers": layers_per_pallet,
+                    "is_full_pallet": True,
+                    "is_homogeneous": True,
+                    "is_robot_compatible": is_robot_compatible,
+                    "state_type": LUStateType.IN_STORAGE,
+                    "location_or_source": hb_area_val,
+                    "target_location": None,
+                    "corridor_id": None,
+                    "enter_sim_time": 0.0,
+                    "exit_sim_time": None,
+                    "order_id": None,
+                    "order_number": None,
+                    "lane_index": None,
+                })
                 total_initial_pallets += 1
 
         # PICKING_RESERVE
-        for item_cfg in sorted(config.items, key=lambda it: it.item_number):
-            item = item_models[item_cfg.item_number]
-            default_pkv = item_pkvs[item_cfg.item_number][item_cfg.default_pkv_code]
+        pr_area_val = StorageAreaType.PICKING_RESERVE.value
+        for item_cfg in sorted_items:
+            item_id, default_pkv_id, default_pkv_cfg = item_seed_meta[item_cfg.item_number]
+            if default_pkv_cfg is None or default_pkv_id is None:
+                raise KeyError(item_cfg.default_pkv_code)
+            load_vol = round(1 * default_pkv_cfg.case_volume_m3, 6)
+            total_vol = round(tray_aid.own_volume_m3 + load_vol, 6)
+            layer_qty = round(1.0 / default_pkv_cfg.cases_per_layer, 6) if default_pkv_cfg.cases_per_layer else 0.0
 
             for _ in range(item_cfg.initial_picking_reserve_cases):
-                try_id, try_seq = uow.states.generate_deterministic_id(state, "TRY")
+                try_id, try_seq = _alloc_id("TRY")
                 barcode = f"TRY-{try_seq:06d}"
-                load_vol = round(1 * default_pkv.case_volume_m3, 6)
-                total_vol = round(tray_aid.own_volume_m3 + load_vol, 6)
-                lu = LoadingUnit(
-                    id=try_id,
-                    state_id=state.id,
-                    lu_barcode=barcode,
-                    loading_aid_id=tray_aid.id,
-                    cubature_id=tray_cubature.id,
-                    current_area_type=StorageAreaType.PICKING_RESERVE,
-                    is_homogeneous=True,
-                    is_robot_compatible=True,
-                    current_load_volume_m3=load_vol,
-                    current_total_volume_m3=total_vol,
-                )
-                uow.inventory.save_loading_unit(lu)
+                lu_rows.append({
+                    "id": try_id,
+                    "state_id": state.id,
+                    "lu_barcode": barcode,
+                    "loading_aid_id": tray_aid.id,
+                    "cubature_id": tray_cubature.id,
+                    "current_area_type": StorageAreaType.PICKING_RESERVE,
+                    "current_station_id": None,
+                    "in_transit_tpo_id": None,
+                    "is_homogeneous": True,
+                    "is_robot_compatible": True,
+                    "current_load_volume_m3": load_vol,
+                    "current_total_volume_m3": total_vol,
+                    "allocated_to_order_id": None,
+                })
 
-                lui_id, _ = uow.states.generate_deterministic_id(state, "LUI")
-                layer_qty = round(1.0 / default_pkv.cases_per_layer, 6) if default_pkv.cases_per_layer else 0.0
-                lui = LoadingUnitItem(
-                    id=lui_id,
-                    state_id=state.id,
-                    lu_id=lu.id,
-                    item_id=item.id,
-                    pkv_id=default_pkv.id,
-                    case_quantity=1,
-                    layer_quantity=layer_qty,
-                )
-                uow.inventory.save_loading_unit_item(lui)
-                recorder.record_lu_storage_enter(uow, lu, StorageAreaType.PICKING_RESERVE, 0.0)
+                lui_id, _ = _alloc_id("LUI")
+                lui_rows.append({
+                    "id": lui_id,
+                    "state_id": state.id,
+                    "lu_id": try_id,
+                    "item_id": item_id,
+                    "pkv_id": default_pkv_id,
+                    "case_quantity": 1,
+                    "layer_quantity": layer_qty,
+                })
+                ml_rows.append({
+                    "id": uuid4(),
+                    "profile_id": profile.id,
+                    "state_id": state.id,
+                    "lu_id": try_id,
+                    "lu_barcode": barcode,
+                    "loading_aid_type": LoadingAidType.TRAY,
+                    "item_id": item_id,
+                    "item_number": item_cfg.item_number,
+                    "pkv_code": default_pkv_cfg.version_code,
+                    "quantity_cases": 1,
+                    "quantity_layers": layer_qty,
+                    "is_full_pallet": False,
+                    "is_homogeneous": True,
+                    "is_robot_compatible": True,
+                    "state_type": LUStateType.IN_STORAGE,
+                    "location_or_source": pr_area_val,
+                    "target_location": None,
+                    "corridor_id": None,
+                    "enter_sim_time": 0.0,
+                    "exit_sim_time": None,
+                    "order_id": None,
+                    "order_number": None,
+                    "lane_index": None,
+                })
                 total_initial_trays += 1
+
+        state.next_entity_seq = seq
+        _bulk_insert_chunked(uow.session, Item, item_rows)
+        _bulk_insert_chunked(uow.session, PackagingVersion, pkv_rows)
+        _bulk_insert_chunked(uow.session, LoadingUnit, lu_rows)
+        _bulk_insert_chunked(uow.session, LoadingUnitItem, lui_rows)
+        _bulk_insert_chunked(uow.session, MovementLog, ml_rows)
+        uow.session.flush()
 
         # k. Update StorageArea.current_units_count
         high_bay_area.current_units_count = total_initial_pallets
