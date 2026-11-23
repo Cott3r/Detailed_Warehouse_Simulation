@@ -440,7 +440,9 @@ class WarehouseConfig(BaseModel):
         """Return a compact, self-contained dict suitable for SQLite persistence."""
         if self.procedural_catalog is not None:
             payload = self.model_dump(mode="json", exclude={"items"})
-            payload["procedural_catalog"] = self.procedural_catalog.model_dump(mode="json")
+            payload["procedural_catalog"] = self.procedural_catalog.model_dump(
+                mode="json", exclude_unset=True
+            )
             return payload
         return self.model_dump(mode="json")
 

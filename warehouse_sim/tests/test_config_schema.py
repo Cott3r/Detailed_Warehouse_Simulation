@@ -6,7 +6,9 @@ from pathlib import Path
 import pytest
 import yaml
 from pydantic import ValidationError
+from sqlmodel import select
 
+from warehouse_sim.backend.runtime import RunnerRegistry
 from warehouse_sim.src.config_schema import (
     ClockConfig,
     ConfigValidationError,
@@ -18,13 +20,19 @@ from warehouse_sim.src.config_schema import (
     PickingStationGroupConfig,
     PIOGeneratorConfig,
     PKVConfig,
+    ProceduralCatalogConfig,
     RepackingStationGroupConfig,
     StationsConfig,
     StorageConfig,
     TransportDurationsConfig,
     WarehouseConfig,
     load_warehouse_config,
+    yaml_safe_dump_fast,
+    yaml_safe_load_fast,
 )
+from warehouse_sim.src.models import Item
+from warehouse_sim.src.services.sim_service import SimulationManager
+from warehouse_sim.src.simulation.bootstrap import StateBootstrapper
 
 
 def make_valid_config_dict() -> dict:
@@ -768,5 +776,428 @@ def test_load_yaml_rejects_invalid_exact_configs(tmp_path: Path):
         )
         with pytest.raises((ValidationError, ConfigValidationError), match=error_pattern):
             load_warehouse_config(bad_yaml)
+
+
+def _make_base_profile_without_items(
+    *,
+    profile_name: str = "proc_warehouse",
+    picking_reserve_max_trays: int = 500,
+    zero_initial_picking_reserve: bool = False,
+) -> dict:
+    base = make_valid_config_dict()
+    base["profile_name"] = profile_name
+    base["storage"]["picking_reserve_max_trays"] = picking_reserve_max_trays
+    if zero_initial_picking_reserve:
+        base["storage"]["zero_initial_picking_reserve"] = True
+    base.pop("items")
+    return base
+
+
+def _make_procedural_spec_dict(
+    *,
+    total_skus: int = 10_000,
+    seed: int = 42,
+    max_total_initial_reserve_cases: int | None = 250,
+    reserve_range: list[int] | None = None,
+) -> dict:
+    res_range = reserve_range if reserve_range is not None else [0, 5]
+    return {
+        "seed": seed,
+        "total_skus": total_skus,
+        "sku_prefix": "SKU-",
+        "pkv_prefix": "PKV-",
+        "max_total_initial_reserve_cases": max_total_initial_reserve_cases,
+        "archetypes": [
+            {
+                "code": "FAST",
+                "name_prefix": "Fast Mover",
+                "abc_class": "A",
+                "share_weight": 0.2,
+                "weight_kg_per_case": [2.0, 8.0],
+                "case_length_m": [0.25, 0.35],
+                "case_width_m": [0.20, 0.30],
+                "case_height_m": [0.15, 0.25],
+                "layers_per_pallet": [4, 6],
+                "cases_per_layer": [6, 10],
+                "initial_high_bay_pallets": [2, 5],
+                "initial_picking_reserve_cases": res_range,
+                "robot_depalletizable": True,
+            },
+            {
+                "code": "SLOW",
+                "name_prefix": "Slow Mover",
+                "abc_class": "C",
+                "share_weight": 0.8,
+                "weight_kg_per_case": [1.0, 6.0],
+                "case_length_m": [0.20, 0.30],
+                "case_width_m": [0.20, 0.28],
+                "case_height_m": [0.12, 0.20],
+                "layers_per_pallet": [3, 5],
+                "cases_per_layer": [6, 12],
+                "initial_high_bay_pallets": [1, 3],
+                "initial_picking_reserve_cases": [0, 0],
+                "robot_depalletizable_prob": 0.75,
+            },
+        ],
+    }
+
+
+def test_external_item_catalog_file_explicit_and_procedural_10k(tmp_path: Path):
+    catalogs_dir = tmp_path / "catalogs"
+    catalogs_dir.mkdir()
+
+    # 1. Explicit external catalog via relative path catalogs/custom.yaml
+    explicit_items = copy.deepcopy(make_valid_config_dict()["items"])
+    explicit_items.append(
+        {
+            "item_number": "SKU-002",
+            "name": "Test Item 2",
+            "weight_kg_per_case": 4.0,
+            "abc_class": "B",
+            "initial_high_bay_pallets": 6,
+            "initial_picking_reserve_cases": 10,
+            "default_pkv_code": "PKV-02",
+            "packaging_versions": [
+                {
+                    "version_code": "PKV-02",
+                    "layers_per_pallet": 4,
+                    "cases_per_layer": 8,
+                    "case_length_m": 0.25,
+                    "case_width_m": 0.20,
+                    "case_height_m": 0.15,
+                    "robot_depalletizable": True,
+                    "robot_palletizable": True,
+                }
+            ],
+        }
+    )
+    (catalogs_dir / "custom.yaml").write_text(
+        yaml_safe_dump_fast({"catalog_name": "custom_explicit", "items": explicit_items}),
+        encoding="utf-8",
+    )
+
+    explicit_profile_path = tmp_path / "explicit_profile.yaml"
+    explicit_payload = _make_base_profile_without_items(profile_name="explicit_ext")
+    explicit_payload["item_catalog_file"] = "catalogs/custom.yaml"
+    explicit_profile_path.write_text(yaml_safe_dump_fast(explicit_payload), encoding="utf-8")
+
+    explicit_cfg = load_warehouse_config(explicit_profile_path)
+    assert explicit_cfg.item_catalog_file == "catalogs/custom.yaml"
+    assert explicit_cfg.procedural_catalog is None
+    assert [it.item_number for it in explicit_cfg.items] == ["SKU-001", "SKU-002"]
+
+    dumped_explicit = explicit_cfg.model_dump()
+    assert "items" in dumped_explicit
+    assert "item_catalog_file" not in dumped_explicit
+    assert "procedural_catalog" not in dumped_explicit
+    assert WarehouseConfig.model_validate(dumped_explicit).items == explicit_cfg.items
+
+    persisted_explicit = yaml_safe_load_fast(explicit_cfg.to_persisted_yaml())
+    assert "items" in persisted_explicit
+    assert "item_catalog_file" not in persisted_explicit
+    assert WarehouseConfig.model_validate(persisted_explicit).items == explicit_cfg.items
+
+    # 2. Procedural external catalog generating 10,000 SKUs
+    proc_spec = _make_procedural_spec_dict(total_skus=10_000, seed=77, max_total_initial_reserve_cases=250)
+    (catalogs_dir / "proc_10k.yaml").write_text(
+        yaml_safe_dump_fast({"catalog_name": "proc_10k", "procedural": proc_spec}),
+        encoding="utf-8",
+    )
+
+    proc_profile_path = tmp_path / "proc_profile.yaml"
+    proc_payload = _make_base_profile_without_items(profile_name="proc_ext_10k")
+    proc_payload["item_catalog_file"] = "catalogs/proc_10k.yaml"
+    proc_profile_path.write_text(yaml_safe_dump_fast(proc_payload), encoding="utf-8")
+
+    proc_cfg = load_warehouse_config(proc_profile_path)
+    assert len(proc_cfg.items) == 10_000
+    assert isinstance(proc_cfg.procedural_catalog, ProceduralCatalogConfig)
+    assert proc_cfg.procedural_catalog.total_skus == 10_000
+
+    persisted_yaml = proc_cfg.to_persisted_yaml()
+    assert len(persisted_yaml.encode("utf-8")) < 10_000
+    parsed_persisted = yaml_safe_load_fast(persisted_yaml)
+    assert "procedural_catalog" in parsed_persisted
+    assert "items" not in parsed_persisted
+    assert "item_catalog_file" not in parsed_persisted
+
+    # Reload offline without disk files or context
+    reloaded = WarehouseConfig.model_validate(parsed_persisted)
+    assert reloaded.items == proc_cfg.items
+
+
+def test_inline_procedural_catalog_10k_compact_round_trip():
+    cfg_dict = _make_base_profile_without_items(profile_name="inline_proc_10k")
+    proc_spec = _make_procedural_spec_dict(
+        total_skus=10_000,
+        seed=123,
+        max_total_initial_reserve_cases=200,
+    )
+    proc_spec["archetypes"].append(
+        {
+            "code": "FIXED_BULK",
+            "name_prefix": "Fixed Bulk",
+            "abc_class": "B",
+            "count": 1000,
+            "weight_kg_per_case": [3.0, 7.0],
+            "case_length_m": [0.25, 0.35],
+            "case_width_m": [0.20, 0.28],
+            "case_height_m": [0.15, 0.22],
+            "layers_per_pallet": [4, 5],
+            "cases_per_layer": [8, 10],
+            "initial_high_bay_pallets": [2, 4],
+            "initial_picking_reserve_cases": [0, 0],
+            "robot_depalletizable": None,
+        }
+    )
+    cfg_dict["procedural_catalog"] = proc_spec
+    cfg_snapshot = copy.deepcopy(cfg_dict)
+
+    cfg = WarehouseConfig.model_validate(cfg_dict)
+    # Input dictionary must not be mutated
+    assert cfg_dict == cfg_snapshot
+    assert len(cfg.items) == 10_000
+    assert cfg.procedural_catalog is not None
+
+    # model_dump() retains items for backward compatibility
+    dumped = cfg.model_dump()
+    assert len(dumped["items"]) == 10_000
+    assert "procedural_catalog" not in dumped
+    assert WarehouseConfig.model_validate(dumped).items == cfg.items
+
+    # to_persisted_yaml() emits compact procedural_catalog without expanded items
+    persisted_yaml = cfg.to_persisted_yaml()
+    assert len(persisted_yaml.encode("utf-8")) < 10_000
+    parsed = yaml_safe_load_fast(persisted_yaml)
+    assert "procedural_catalog" in parsed
+    assert "items" not in parsed
+
+    reloaded = WarehouseConfig.model_validate(parsed)
+    assert reloaded.items == cfg.items
+
+
+def test_catalog_source_exclusivity_missing_and_duplicate_rejections(tmp_path: Path):
+    # 1. Empty items: []
+    empty_items_dict = make_valid_config_dict()
+    empty_items_dict["items"] = []
+    with pytest.raises(ValidationError, match="must not be empty"):
+        WarehouseConfig.model_validate(empty_items_dict)
+
+    # 2. Zero catalog sources
+    no_source_dict = _make_base_profile_without_items()
+    with pytest.raises(ValidationError, match="exactly one catalog source"):
+        WarehouseConfig.model_validate(no_source_dict)
+
+    no_source_none_dict = make_valid_config_dict()
+    no_source_none_dict["items"] = None
+    with pytest.raises(ValidationError, match="exactly one catalog source"):
+        WarehouseConfig.model_validate(no_source_none_dict)
+
+    # 3. Conflicting multiple catalog sources
+    proc_spec = _make_procedural_spec_dict(total_skus=5, max_total_initial_reserve_cases=10)
+    catalog_file = tmp_path / "small_cat.yaml"
+    catalog_file.write_text(
+        yaml_safe_dump_fast({"items": copy.deepcopy(make_valid_config_dict()["items"])}),
+        encoding="utf-8",
+    )
+
+    conflict_items_file = make_valid_config_dict()
+    conflict_items_file["item_catalog_file"] = str(catalog_file)
+    with pytest.raises(ValidationError, match="exactly one catalog source"):
+        WarehouseConfig.model_validate(conflict_items_file)
+
+    conflict_items_proc = make_valid_config_dict()
+    conflict_items_proc["procedural_catalog"] = proc_spec
+    with pytest.raises(ValidationError, match="exactly one catalog source"):
+        WarehouseConfig.model_validate(conflict_items_proc)
+
+    conflict_file_proc = _make_base_profile_without_items()
+    conflict_file_proc["item_catalog_file"] = str(catalog_file)
+    conflict_file_proc["procedural_catalog"] = proc_spec
+    with pytest.raises(ValidationError, match="exactly one catalog source"):
+        WarehouseConfig.model_validate(conflict_file_proc)
+
+    # 4. Missing item_catalog_file
+    missing_file_profile = tmp_path / "missing_cat_profile.yaml"
+    missing_payload = _make_base_profile_without_items()
+    missing_payload["item_catalog_file"] = "catalogs/non_existent_catalog.yaml"
+    missing_file_profile.write_text(yaml_safe_dump_fast(missing_payload), encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        load_warehouse_config(missing_file_profile)
+
+    # 5. Duplicate item_number
+    dup_sku_dict = make_valid_config_dict()
+    dup_sku_dict["items"].append(copy.deepcopy(dup_sku_dict["items"][0]))
+    with pytest.raises(ValidationError, match="Duplicate item_number: 'SKU-001'"):
+        WarehouseConfig.model_validate(dup_sku_dict)
+
+    # 6. Duplicate PKV version_code on same item
+    dup_pkv_dict = make_valid_config_dict()
+    dup_pkv_dict["items"][0]["packaging_versions"].append(
+        copy.deepcopy(dup_pkv_dict["items"][0]["packaging_versions"][0])
+    )
+    with pytest.raises(ValidationError, match="Duplicate PKV version_code 'PKV-01' on item 'SKU-001'"):
+        WarehouseConfig.model_validate(dup_pkv_dict)
+
+
+def test_simulation_manager_diskless_sqlite_reload_round_trip(tmp_path: Path):
+    catalogs_dir = tmp_path / "catalogs"
+    catalogs_dir.mkdir()
+
+    proc_spec = _make_procedural_spec_dict(total_skus=20, seed=99, max_total_initial_reserve_cases=30)
+    catalog_path = catalogs_dir / "proc_20.yaml"
+    catalog_path.write_text(
+        yaml_safe_dump_fast({"catalog_name": "proc_20", "procedural": proc_spec}),
+        encoding="utf-8",
+    )
+
+    profile_path = tmp_path / "proc_20_profile.yaml"
+    profile_payload = _make_base_profile_without_items(profile_name="proc_20_profile")
+    profile_payload["item_catalog_file"] = "catalogs/proc_20.yaml"
+    profile_path.write_text(yaml_safe_dump_fast(profile_payload), encoding="utf-8")
+
+    db_url = f"sqlite:///{tmp_path / 'diskless_roundtrip.db'}"
+    mgr = SimulationManager(db_url=db_url)
+    loaded_cfg = mgr.load_config(profile_path)
+    expected_item_numbers = [it.item_number for it in loaded_cfg.items]
+    assert len(expected_item_numbers) == 20
+
+    # Delete BOTH temporary YAML files from disk before creating/resuming state
+    profile_path.unlink()
+    catalog_path.unlink()
+    assert not profile_path.exists()
+    assert not catalog_path.exists()
+
+    with mgr.db.unit_of_work() as uow:
+        persisted_profile = uow.profiles.get_by_name("proc_20_profile")
+        assert persisted_profile is not None
+        parsed_prof_yaml = yaml_safe_load_fast(persisted_profile.config_yaml)
+        assert "procedural_catalog" in parsed_prof_yaml
+        assert "items" not in parsed_prof_yaml
+
+    state_summary = mgr.create_state("proc_20_profile", "diskless_state")
+    metrics = mgr.step(60.0)
+    assert metrics.sim_time_s == 60.0
+
+    # Resume from a fresh SimulationManager instance with zero disk files
+    mgr_reloaded = SimulationManager(db_url=db_url)
+    resumed = mgr_reloaded.resume_state(state_summary.state_id)
+    assert resumed.state_id == state_summary.state_id
+
+    with mgr_reloaded.db.unit_of_work() as uow:
+        db_items = uow.session.exec(
+            select(Item)
+            .where(Item.state_id == state_summary.state_id)
+            .order_by(Item.item_number)
+        ).all()
+        assert [it.item_number for it in db_items] == sorted(expected_item_numbers)
+
+    # Also verify StateBootstrapper.initialize_state_from_config persists compact procedural YAML directly
+    with mgr_reloaded.db.unit_of_work() as uow:
+        boot_state = StateBootstrapper.initialize_state_from_config(
+            uow=uow,
+            profile_name="direct_bootstrap_proc",
+            state_name="s_boot",
+            config=loaded_cfg,
+        )
+        boot_profile = uow.profiles.get_by_id(boot_state.profile_id)
+        assert boot_profile is not None
+        parsed_boot = yaml_safe_load_fast(boot_profile.config_yaml)
+        assert "procedural_catalog" in parsed_boot
+        assert "items" not in parsed_boot
+
+
+def test_runner_registry_discovers_profile_name_and_ignores_catalog_subdir(tmp_path: Path):
+    cfg_dir = tmp_path / "cfg_dir"
+    catalogs_dir = cfg_dir / "catalogs"
+    catalogs_dir.mkdir(parents=True)
+
+    proc_spec = _make_procedural_spec_dict(total_skus=10, seed=11, max_total_initial_reserve_cases=10)
+    (catalogs_dir / "alpha_catalog.yaml").write_text(
+        yaml_safe_dump_fast({"catalog_name": "alpha_catalog", "procedural": proc_spec}),
+        encoding="utf-8",
+    )
+
+    profile_payload = _make_base_profile_without_items(profile_name="canonical_alpha_profile")
+    profile_payload["item_catalog_file"] = "catalogs/alpha_catalog.yaml"
+    # Filename deliberately differs from top-level profile_name
+    (cfg_dir / "different_filename.yaml").write_text(
+        yaml_safe_dump_fast(profile_payload),
+        encoding="utf-8",
+    )
+
+    registry = RunnerRegistry(db_url=tmp_path / "registry.db", config_dir=cfg_dir)
+    discovered = registry.list_profiles_with_states()
+    assert [p.profile_name for p in discovered] == ["canonical_alpha_profile"]
+
+    runner = registry.get_or_create_runner("canonical_alpha_profile")
+    assert runner.profile_name == "canonical_alpha_profile"
+    assert runner.manager._config is not None
+    assert len(runner.manager._config.items) == 10
+
+
+def test_zero_initial_picking_reserve_override_and_round_trip(tmp_path: Path):
+    catalogs_dir = tmp_path / "catalogs"
+    catalogs_dir.mkdir()
+
+    # 1. Explicit external catalog whose raw items exceed picking_reserve_max_trays (200 > 50)
+    raw_items = copy.deepcopy(make_valid_config_dict()["items"])
+    raw_items[0]["initial_picking_reserve_cases"] = 100
+    second_item = copy.deepcopy(raw_items[0])
+    second_item["item_number"] = "SKU-002"
+    second_item["packaging_versions"][0]["version_code"] = "PKV-02"
+    second_item["default_pkv_code"] = "PKV-02"
+    raw_items.append(second_item)
+
+    (catalogs_dir / "explicit_heavy_reserve.yaml").write_text(
+        yaml_safe_dump_fast({"items": raw_items}),
+        encoding="utf-8",
+    )
+    exp_profile = tmp_path / "zero_exp.yaml"
+    exp_payload = _make_base_profile_without_items(
+        profile_name="zero_exp",
+        picking_reserve_max_trays=50,
+        zero_initial_picking_reserve=True,
+    )
+    exp_payload["item_catalog_file"] = "catalogs/explicit_heavy_reserve.yaml"
+    exp_profile.write_text(yaml_safe_dump_fast(exp_payload), encoding="utf-8")
+
+    exp_cfg = load_warehouse_config(exp_profile)
+    assert all(it.initial_picking_reserve_cases == 0 for it in exp_cfg.items)
+    exp_reloaded = WarehouseConfig.model_validate(yaml_safe_load_fast(exp_cfg.to_persisted_yaml()))
+    assert all(it.initial_picking_reserve_cases == 0 for it in exp_reloaded.items)
+
+    # 2. Procedural catalog whose raw reserve would exceed picking_reserve_max_trays
+    proc_spec = _make_procedural_spec_dict(
+        total_skus=50,
+        seed=55,
+        max_total_initial_reserve_cases=None,
+        reserve_range=[5, 10],
+    )
+    (catalogs_dir / "proc_heavy_reserve.yaml").write_text(
+        yaml_safe_dump_fast({"procedural": proc_spec}),
+        encoding="utf-8",
+    )
+    proc_profile = tmp_path / "zero_proc.yaml"
+    proc_payload = _make_base_profile_without_items(
+        profile_name="zero_proc",
+        picking_reserve_max_trays=20,
+        zero_initial_picking_reserve=True,
+    )
+    proc_payload["item_catalog_file"] = "catalogs/proc_heavy_reserve.yaml"
+    proc_profile.write_text(yaml_safe_dump_fast(proc_payload), encoding="utf-8")
+
+    proc_cfg = load_warehouse_config(proc_profile)
+    assert len(proc_cfg.items) == 50
+    assert all(it.initial_picking_reserve_cases == 0 for it in proc_cfg.items)
+
+    persisted_proc = yaml_safe_load_fast(proc_cfg.to_persisted_yaml())
+    assert persisted_proc["storage"]["zero_initial_picking_reserve"] is True
+    assert "procedural_catalog" in persisted_proc
+    assert "items" not in persisted_proc
+
+    proc_reloaded = WarehouseConfig.model_validate(persisted_proc)
+    assert all(it.initial_picking_reserve_cases == 0 for it in proc_reloaded.items)
+
 
 
