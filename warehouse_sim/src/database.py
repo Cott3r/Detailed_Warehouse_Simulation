@@ -44,6 +44,21 @@ from warehouse_sim.src.models import (
 )
 
 
+def _bulk_insert_chunked(
+    session: Session,
+    model_cls: type[Any],
+    rows: list[dict[str, Any]],
+    chunk_size: int = 5000,
+) -> None:
+    """Inserts mapping dicts in bounded chunks via SQLAlchemy bulk_insert_mappings."""
+    if not rows:
+        return
+    for idx in range(0, len(rows), chunk_size):
+        chunk = rows[idx : idx + chunk_size]
+        if chunk:
+            session.bulk_insert_mappings(model_cls, chunk)
+
+
 class DatabaseManager:
     """Manages the SQLite database engine, schema creation, and session generation."""
 
@@ -411,262 +426,461 @@ class StateRepository:
         is_checkpoint_snapshot: bool,
     ) -> dict[UUID, UUID]:
         """Clones all child entities belonging to source_state_id into target_state_id."""
-        storage_areas = list(self.session.exec(select(StorageArea).where(StorageArea.state_id == source_state_id)).all())
-        stations = list(self.session.exec(select(RepackingStation).where(RepackingStation.state_id == source_state_id)).all())
-        loading_aids = list(self.session.exec(select(LoadingAid).where(LoadingAid.state_id == source_state_id)).all())
-        cubatures = list(self.session.exec(select(LoadingUnitCubature).where(LoadingUnitCubature.state_id == source_state_id)).all())
-        items = list(self.session.exec(select(Item).where(Item.state_id == source_state_id)).all())
-        pkvs = list(self.session.exec(select(PackagingVersion).where(PackagingVersion.state_id == source_state_id)).all())
-        lus = list(self.session.exec(select(LoadingUnit).where(LoadingUnit.state_id == source_state_id)).all())
-        lu_items = list(self.session.exec(select(LoadingUnitItem).where(LoadingUnitItem.state_id == source_state_id)).all())
-        rpos = list(self.session.exec(select(RepackingOrder).where(RepackingOrder.state_id == source_state_id)).all())
-        pios = list(self.session.exec(select(PickingOrder).where(PickingOrder.state_id == source_state_id)).all())
-        pio_lines = list(self.session.exec(select(PickingOrderLine).where(PickingOrderLine.state_id == source_state_id)).all())
-        tpos = list(self.session.exec(select(TransportOrder).where(TransportOrder.state_id == source_state_id)).all())
-        events = list(self.session.exec(select(SimulationEventRecord).where(SimulationEventRecord.state_id == source_state_id)).all())
+        storage_areas = self.session.exec(
+            select(
+                StorageArea.id,
+                StorageArea.area_type,
+                StorageArea.name,
+                StorageArea.max_capacity_units,
+                StorageArea.current_units_count,
+                StorageArea.reserved_inbound_count,
+            ).where(StorageArea.state_id == source_state_id)
+        ).all()
+        stations = self.session.exec(
+            select(
+                RepackingStation.id,
+                RepackingStation.station_code,
+                RepackingStation.station_type,
+                RepackingStation.operator_type,
+                RepackingStation.processing_time_per_unit_s,
+                RepackingStation.is_busy,
+                RepackingStation.active_order_id,
+                RepackingStation.available_at_sim_time,
+            ).where(RepackingStation.state_id == source_state_id)
+        ).all()
+        loading_aids = self.session.exec(
+            select(
+                LoadingAid.id,
+                LoadingAid.code,
+                LoadingAid.aid_type,
+                LoadingAid.tare_weight_kg,
+                LoadingAid.own_volume_m3,
+            ).where(LoadingAid.state_id == source_state_id)
+        ).all()
+        cubatures = self.session.exec(
+            select(
+                LoadingUnitCubature.id,
+                LoadingUnitCubature.loading_aid_id,
+                LoadingUnitCubature.name,
+                LoadingUnitCubature.max_base_area_m2,
+                LoadingUnitCubature.max_height_m,
+                LoadingUnitCubature.max_total_volume_m3,
+                LoadingUnitCubature.max_load_volume_m3,
+                LoadingUnitCubature.max_weight_kg,
+            ).where(LoadingUnitCubature.state_id == source_state_id)
+        ).all()
+        items = self.session.exec(
+            select(
+                Item.id,
+                Item.item_number,
+                Item.name,
+                Item.description,
+                Item.weight_kg_per_case,
+                Item.abc_class,
+                Item.default_pkv_id,
+            ).where(Item.state_id == source_state_id)
+        ).all()
+        pkvs = self.session.exec(
+            select(
+                PackagingVersion.id,
+                PackagingVersion.item_id,
+                PackagingVersion.version_code,
+                PackagingVersion.layers_per_pallet,
+                PackagingVersion.cases_per_layer,
+                PackagingVersion.cases_per_pallet,
+                PackagingVersion.case_length_m,
+                PackagingVersion.case_width_m,
+                PackagingVersion.case_height_m,
+                PackagingVersion.case_volume_m3,
+                PackagingVersion.robot_depalletizable,
+                PackagingVersion.robot_palletizable,
+            ).where(PackagingVersion.state_id == source_state_id)
+        ).all()
+        lus = self.session.exec(
+            select(
+                LoadingUnit.id,
+                LoadingUnit.lu_barcode,
+                LoadingUnit.loading_aid_id,
+                LoadingUnit.cubature_id,
+                LoadingUnit.current_area_type,
+                LoadingUnit.current_station_id,
+                LoadingUnit.in_transit_tpo_id,
+                LoadingUnit.is_homogeneous,
+                LoadingUnit.is_robot_compatible,
+                LoadingUnit.current_load_volume_m3,
+                LoadingUnit.current_total_volume_m3,
+                LoadingUnit.allocated_to_order_id,
+            ).where(LoadingUnit.state_id == source_state_id)
+        ).all()
+        lu_items = self.session.exec(
+            select(
+                LoadingUnitItem.id,
+                LoadingUnitItem.lu_id,
+                LoadingUnitItem.item_id,
+                LoadingUnitItem.pkv_id,
+                LoadingUnitItem.case_quantity,
+                LoadingUnitItem.layer_quantity,
+            ).where(LoadingUnitItem.state_id == source_state_id)
+        ).all()
+        rpos = self.session.exec(
+            select(
+                RepackingOrder.id,
+                RepackingOrder.rpo_number,
+                RepackingOrder.item_id,
+                RepackingOrder.pkv_id,
+                RepackingOrder.source_lu_id,
+                RepackingOrder.target_station_id,
+                RepackingOrder.target_loading_aid_id,
+                RepackingOrder.target_cubature_id,
+                RepackingOrder.layers_to_repack,
+                RepackingOrder.cases_to_yield,
+                RepackingOrder.layers_completed,
+                RepackingOrder.status,
+                RepackingOrder.planned_start_time,
+                RepackingOrder.estimated_duration,
+                RepackingOrder.planned_finish_time,
+                RepackingOrder.latest_finish_time,
+                RepackingOrder.actual_start_time,
+                RepackingOrder.actual_finish_time,
+            ).where(RepackingOrder.state_id == source_state_id)
+        ).all()
+        pios = self.session.exec(
+            select(
+                PickingOrder.id,
+                PickingOrder.pio_number,
+                PickingOrder.target_station_id,
+                PickingOrder.outbound_lu_id,
+                PickingOrder.target_cubature_id,
+                PickingOrder.status,
+                PickingOrder.total_cases_required,
+                PickingOrder.total_cases_picked,
+                PickingOrder.planned_start_time,
+                PickingOrder.estimated_duration,
+                PickingOrder.planned_finish_time,
+                PickingOrder.latest_finish_time,
+                PickingOrder.actual_start_time,
+                PickingOrder.actual_finish_time,
+            ).where(PickingOrder.state_id == source_state_id)
+        ).all()
+        pio_lines = self.session.exec(
+            select(
+                PickingOrderLine.id,
+                PickingOrderLine.pio_id,
+                PickingOrderLine.item_id,
+                PickingOrderLine.pkv_id,
+                PickingOrderLine.cases_required,
+                PickingOrderLine.cases_allocated_in_reserve,
+                PickingOrderLine.cases_picked,
+                PickingOrderLine.sequence_index,
+            ).where(PickingOrderLine.state_id == source_state_id)
+        ).all()
+        tpos = self.session.exec(
+            select(
+                TransportOrder.id,
+                TransportOrder.tpo_number,
+                TransportOrder.lu_id,
+                TransportOrder.related_rpo_id,
+                TransportOrder.related_pio_id,
+                TransportOrder.source_zone,
+                TransportOrder.target_zone,
+                TransportOrder.priority,
+                TransportOrder.transit_duration_s,
+                TransportOrder.status,
+                TransportOrder.release_time,
+                TransportOrder.start_time,
+                TransportOrder.arrival_time,
+                TransportOrder.lane_index,
+            ).where(TransportOrder.state_id == source_state_id)
+        ).all()
+        events = self.session.exec(
+            select(
+                SimulationEventRecord.id,
+                SimulationEventRecord.sequence_id,
+                SimulationEventRecord.sim_time,
+                SimulationEventRecord.priority,
+                SimulationEventRecord.event_type,
+                SimulationEventRecord.entity_id,
+                SimulationEventRecord.payload_json,
+            ).where(SimulationEventRecord.state_id == source_state_id)
+        ).all()
 
         id_map: dict[UUID, UUID] = {}
         reverse_id_map: dict[str, str] = {}
 
-        all_entities = (
-            storage_areas + stations + loading_aids + cubatures +
-            items + pkvs + lus + lu_items + rpos + pios + pio_lines + tpos + events
-        )
-
-        for entity in all_entities:
-            old_id = entity.id
-            if str(old_id) in target_id_override_map:
-                new_id = UUID(target_id_override_map[str(old_id)])
-            else:
-                new_id = uuid5(target_state_id, str(old_id))
-            id_map[old_id] = new_id
-            reverse_id_map[str(new_id)] = str(old_id)
+        for table_rows in (
+            storage_areas,
+            stations,
+            loading_aids,
+            cubatures,
+            items,
+            pkvs,
+            lus,
+            lu_items,
+            rpos,
+            pios,
+            pio_lines,
+            tpos,
+            events,
+        ):
+            for entity in table_rows:
+                old_id = entity.id
+                old_id_str = str(old_id)
+                if old_id_str in target_id_override_map:
+                    new_id = UUID(target_id_override_map[old_id_str])
+                else:
+                    new_id = uuid5(target_state_id, old_id_str)
+                id_map[old_id] = new_id
+                reverse_id_map[str(new_id)] = old_id_str
 
         def remap(val: Optional[UUID]) -> Optional[UUID]:
             if val is None:
                 return None
-            if val in id_map:
-                return id_map[val]
+            mapped = id_map.get(val)
+            if mapped is not None:
+                return mapped
             return uuid5(target_state_id, str(val))
 
-        # Stage 1: StorageArea, RepackingStation, LoadingAid, Item
-        for sa in storage_areas:
-            self.session.add(StorageArea(
-                id=remap(sa.id),
-                state_id=target_state_id,
-                area_type=sa.area_type,
-                name=sa.name,
-                max_capacity_units=sa.max_capacity_units,
-                current_units_count=sa.current_units_count,
-                reserved_inbound_count=sa.reserved_inbound_count,
-            ))
-
-        for st in stations:
-            self.session.add(RepackingStation(
-                id=remap(st.id),
-                state_id=target_state_id,
-                station_code=st.station_code,
-                station_type=st.station_type,
-                operator_type=st.operator_type,
-                processing_time_per_unit_s=st.processing_time_per_unit_s,
-                is_busy=st.is_busy,
-                active_order_id=remap(st.active_order_id),
-                available_at_sim_time=st.available_at_sim_time,
-            ))
-
-        for la in loading_aids:
-            self.session.add(LoadingAid(
-                id=remap(la.id),
-                state_id=target_state_id,
-                code=la.code,
-                aid_type=la.aid_type,
-                tare_weight_kg=la.tare_weight_kg,
-                own_volume_m3=la.own_volume_m3,
-            ))
-
-        for it in items:
-            self.session.add(Item(
-                id=remap(it.id),
-                state_id=target_state_id,
-                item_number=it.item_number,
-                name=it.name,
-                description=it.description,
-                weight_kg_per_case=it.weight_kg_per_case,
-                abc_class=it.abc_class,
-                default_pkv_id=None,
-            ))
+        # Stage 1: StorageArea, RepackingStation, LoadingAid, Item (default_pkv_id has no SQLite FK constraint)
+        sa_rows = [
+            {
+                "id": remap(sa.id),
+                "state_id": target_state_id,
+                "area_type": sa.area_type,
+                "name": sa.name,
+                "max_capacity_units": sa.max_capacity_units,
+                "current_units_count": sa.current_units_count,
+                "reserved_inbound_count": sa.reserved_inbound_count,
+            }
+            for sa in storage_areas
+        ]
+        st_rows = [
+            {
+                "id": remap(st.id),
+                "state_id": target_state_id,
+                "station_code": st.station_code,
+                "station_type": st.station_type,
+                "operator_type": st.operator_type,
+                "processing_time_per_unit_s": st.processing_time_per_unit_s,
+                "is_busy": st.is_busy,
+                "active_order_id": remap(st.active_order_id),
+                "available_at_sim_time": st.available_at_sim_time,
+            }
+            for st in stations
+        ]
+        la_rows = [
+            {
+                "id": remap(la.id),
+                "state_id": target_state_id,
+                "code": la.code,
+                "aid_type": la.aid_type,
+                "tare_weight_kg": la.tare_weight_kg,
+                "own_volume_m3": la.own_volume_m3,
+            }
+            for la in loading_aids
+        ]
+        item_rows = [
+            {
+                "id": remap(it.id),
+                "state_id": target_state_id,
+                "item_number": it.item_number,
+                "name": it.name,
+                "description": it.description,
+                "weight_kg_per_case": it.weight_kg_per_case,
+                "abc_class": it.abc_class,
+                "default_pkv_id": remap(it.default_pkv_id),
+            }
+            for it in items
+        ]
+        _bulk_insert_chunked(self.session, StorageArea, sa_rows)
+        _bulk_insert_chunked(self.session, RepackingStation, st_rows)
+        _bulk_insert_chunked(self.session, LoadingAid, la_rows)
+        _bulk_insert_chunked(self.session, Item, item_rows)
         self.session.flush()
 
         # Stage 2: LoadingUnitCubature (FK loadingaid), PackagingVersion (FK item)
-        for cub in cubatures:
-            self.session.add(LoadingUnitCubature(
-                id=remap(cub.id),
-                state_id=target_state_id,
-                loading_aid_id=remap(cub.loading_aid_id),
-                name=cub.name,
-                max_base_area_m2=cub.max_base_area_m2,
-                max_height_m=cub.max_height_m,
-                max_total_volume_m3=cub.max_total_volume_m3,
-                max_load_volume_m3=cub.max_load_volume_m3,
-                max_weight_kg=cub.max_weight_kg,
-            ))
-
-        for pkv in pkvs:
-            self.session.add(PackagingVersion(
-                id=remap(pkv.id),
-                state_id=target_state_id,
-                item_id=remap(pkv.item_id),
-                version_code=pkv.version_code,
-                layers_per_pallet=pkv.layers_per_pallet,
-                cases_per_layer=pkv.cases_per_layer,
-                cases_per_pallet=pkv.cases_per_pallet,
-                case_length_m=pkv.case_length_m,
-                case_width_m=pkv.case_width_m,
-                case_height_m=pkv.case_height_m,
-                case_volume_m3=pkv.case_volume_m3,
-                robot_depalletizable=pkv.robot_depalletizable,
-                robot_palletizable=pkv.robot_palletizable,
-            ))
-        self.session.flush()
-
-        # Remap default_pkv_id on cloned items now that PKVs exist
-        for it in items:
-            if it.default_pkv_id:
-                cloned_it = self.session.get(Item, remap(it.id))
-                if cloned_it:
-                    cloned_it.default_pkv_id = remap(it.default_pkv_id)
+        cub_rows = [
+            {
+                "id": remap(cub.id),
+                "state_id": target_state_id,
+                "loading_aid_id": remap(cub.loading_aid_id),
+                "name": cub.name,
+                "max_base_area_m2": cub.max_base_area_m2,
+                "max_height_m": cub.max_height_m,
+                "max_total_volume_m3": cub.max_total_volume_m3,
+                "max_load_volume_m3": cub.max_load_volume_m3,
+                "max_weight_kg": cub.max_weight_kg,
+            }
+            for cub in cubatures
+        ]
+        pkv_rows = [
+            {
+                "id": remap(pkv.id),
+                "state_id": target_state_id,
+                "item_id": remap(pkv.item_id),
+                "version_code": pkv.version_code,
+                "layers_per_pallet": pkv.layers_per_pallet,
+                "cases_per_layer": pkv.cases_per_layer,
+                "cases_per_pallet": pkv.cases_per_pallet,
+                "case_length_m": pkv.case_length_m,
+                "case_width_m": pkv.case_width_m,
+                "case_height_m": pkv.case_height_m,
+                "case_volume_m3": pkv.case_volume_m3,
+                "robot_depalletizable": pkv.robot_depalletizable,
+                "robot_palletizable": pkv.robot_palletizable,
+            }
+            for pkv in pkvs
+        ]
+        _bulk_insert_chunked(self.session, LoadingUnitCubature, cub_rows)
+        _bulk_insert_chunked(self.session, PackagingVersion, pkv_rows)
         self.session.flush()
 
         # Stage 3: LoadingUnit (FK loadingaid, cubature), RepackingOrder, PickingOrder
-        for lu in lus:
-            self.session.add(LoadingUnit(
-                id=remap(lu.id),
-                state_id=target_state_id,
-                lu_barcode=lu.lu_barcode,
-                loading_aid_id=remap(lu.loading_aid_id),
-                cubature_id=remap(lu.cubature_id),
-                current_area_type=lu.current_area_type,
-                current_station_id=remap(lu.current_station_id),
-                in_transit_tpo_id=remap(lu.in_transit_tpo_id),
-                is_homogeneous=lu.is_homogeneous,
-                is_robot_compatible=lu.is_robot_compatible,
-                current_load_volume_m3=lu.current_load_volume_m3,
-                current_total_volume_m3=lu.current_total_volume_m3,
-                allocated_to_order_id=remap(lu.allocated_to_order_id),
-            ))
-
-        for rpo in rpos:
-            self.session.add(RepackingOrder(
-                id=remap(rpo.id),
-                state_id=target_state_id,
-                rpo_number=rpo.rpo_number,
-                item_id=remap(rpo.item_id),
-                pkv_id=remap(rpo.pkv_id),
-                source_lu_id=remap(rpo.source_lu_id),
-                target_station_id=remap(rpo.target_station_id),
-                target_loading_aid_id=remap(rpo.target_loading_aid_id),
-                target_cubature_id=remap(rpo.target_cubature_id),
-                layers_to_repack=rpo.layers_to_repack,
-                cases_to_yield=rpo.cases_to_yield,
-                layers_completed=rpo.layers_completed,
-                status=rpo.status,
-                planned_start_time=rpo.planned_start_time,
-                estimated_duration=rpo.estimated_duration,
-                planned_finish_time=rpo.planned_finish_time,
-                latest_finish_time=rpo.latest_finish_time,
-                actual_start_time=rpo.actual_start_time,
-                actual_finish_time=rpo.actual_finish_time,
-            ))
-
-        for pio in pios:
-            self.session.add(PickingOrder(
-                id=remap(pio.id),
-                state_id=target_state_id,
-                pio_number=pio.pio_number,
-                target_station_id=remap(pio.target_station_id),
-                outbound_lu_id=remap(pio.outbound_lu_id),
-                target_cubature_id=remap(pio.target_cubature_id),
-                status=pio.status,
-                total_cases_required=pio.total_cases_required,
-                total_cases_picked=pio.total_cases_picked,
-                planned_start_time=pio.planned_start_time,
-                estimated_duration=pio.estimated_duration,
-                planned_finish_time=pio.planned_finish_time,
-                latest_finish_time=pio.latest_finish_time,
-                actual_start_time=pio.actual_start_time,
-                actual_finish_time=pio.actual_finish_time,
-            ))
+        lu_rows = [
+            {
+                "id": remap(lu.id),
+                "state_id": target_state_id,
+                "lu_barcode": lu.lu_barcode,
+                "loading_aid_id": remap(lu.loading_aid_id),
+                "cubature_id": remap(lu.cubature_id),
+                "current_area_type": lu.current_area_type,
+                "current_station_id": remap(lu.current_station_id),
+                "in_transit_tpo_id": remap(lu.in_transit_tpo_id),
+                "is_homogeneous": lu.is_homogeneous,
+                "is_robot_compatible": lu.is_robot_compatible,
+                "current_load_volume_m3": lu.current_load_volume_m3,
+                "current_total_volume_m3": lu.current_total_volume_m3,
+                "allocated_to_order_id": remap(lu.allocated_to_order_id),
+            }
+            for lu in lus
+        ]
+        rpo_rows = [
+            {
+                "id": remap(rpo.id),
+                "state_id": target_state_id,
+                "rpo_number": rpo.rpo_number,
+                "item_id": remap(rpo.item_id),
+                "pkv_id": remap(rpo.pkv_id),
+                "source_lu_id": remap(rpo.source_lu_id),
+                "target_station_id": remap(rpo.target_station_id),
+                "target_loading_aid_id": remap(rpo.target_loading_aid_id),
+                "target_cubature_id": remap(rpo.target_cubature_id),
+                "layers_to_repack": rpo.layers_to_repack,
+                "cases_to_yield": rpo.cases_to_yield,
+                "layers_completed": rpo.layers_completed,
+                "status": rpo.status,
+                "planned_start_time": rpo.planned_start_time,
+                "estimated_duration": rpo.estimated_duration,
+                "planned_finish_time": rpo.planned_finish_time,
+                "latest_finish_time": rpo.latest_finish_time,
+                "actual_start_time": rpo.actual_start_time,
+                "actual_finish_time": rpo.actual_finish_time,
+            }
+            for rpo in rpos
+        ]
+        pio_rows = [
+            {
+                "id": remap(pio.id),
+                "state_id": target_state_id,
+                "pio_number": pio.pio_number,
+                "target_station_id": remap(pio.target_station_id),
+                "outbound_lu_id": remap(pio.outbound_lu_id),
+                "target_cubature_id": remap(pio.target_cubature_id),
+                "status": pio.status,
+                "total_cases_required": pio.total_cases_required,
+                "total_cases_picked": pio.total_cases_picked,
+                "planned_start_time": pio.planned_start_time,
+                "estimated_duration": pio.estimated_duration,
+                "planned_finish_time": pio.planned_finish_time,
+                "latest_finish_time": pio.latest_finish_time,
+                "actual_start_time": pio.actual_start_time,
+                "actual_finish_time": pio.actual_finish_time,
+            }
+            for pio in pios
+        ]
+        _bulk_insert_chunked(self.session, LoadingUnit, lu_rows)
+        _bulk_insert_chunked(self.session, RepackingOrder, rpo_rows)
+        _bulk_insert_chunked(self.session, PickingOrder, pio_rows)
         self.session.flush()
 
         # Stage 4: LoadingUnitItem, PickingOrderLine, TransportOrder, SimulationEventRecord
-        for lui in lu_items:
-            self.session.add(LoadingUnitItem(
-                id=remap(lui.id),
-                state_id=target_state_id,
-                lu_id=remap(lui.lu_id),
-                item_id=remap(lui.item_id),
-                pkv_id=remap(lui.pkv_id),
-                case_quantity=lui.case_quantity,
-                layer_quantity=lui.layer_quantity,
-            ))
-
-        for pol in pio_lines:
-            self.session.add(PickingOrderLine(
-                id=remap(pol.id),
-                state_id=target_state_id,
-                pio_id=remap(pol.pio_id),
-                item_id=remap(pol.item_id),
-                pkv_id=remap(pol.pkv_id),
-                cases_required=pol.cases_required,
-                cases_allocated_in_reserve=pol.cases_allocated_in_reserve,
-                cases_picked=pol.cases_picked,
-                sequence_index=pol.sequence_index,
-            ))
-
-        for tpo in tpos:
-            self.session.add(TransportOrder(
-                id=remap(tpo.id),
-                state_id=target_state_id,
-                tpo_number=tpo.tpo_number,
-                lu_id=remap(tpo.lu_id),
-                related_rpo_id=remap(tpo.related_rpo_id),
-                related_pio_id=remap(tpo.related_pio_id),
-                source_zone=tpo.source_zone,
-                target_zone=tpo.target_zone,
-                priority=tpo.priority,
-                transit_duration_s=tpo.transit_duration_s,
-                status=tpo.status,
-                release_time=tpo.release_time,
-                start_time=tpo.start_time,
-                arrival_time=tpo.arrival_time,
-                lane_index=tpo.lane_index,
-            ))
-
-        for ev in events:
-            if ev.event_type == "_CHECKPOINT_ID_MAP":
-                continue
-            self.session.add(SimulationEventRecord(
-                id=remap(ev.id),
-                state_id=target_state_id,
-                sequence_id=ev.sequence_id,
-                sim_time=ev.sim_time,
-                priority=ev.priority,
-                event_type=ev.event_type,
-                entity_id=remap(ev.entity_id),
-                payload_json=self._remap_payload_json(ev.payload_json, id_map, stringify=True),
-            ))
-
+        lui_rows = [
+            {
+                "id": remap(lui.id),
+                "state_id": target_state_id,
+                "lu_id": remap(lui.lu_id),
+                "item_id": remap(lui.item_id),
+                "pkv_id": remap(lui.pkv_id),
+                "case_quantity": lui.case_quantity,
+                "layer_quantity": lui.layer_quantity,
+            }
+            for lui in lu_items
+        ]
+        pol_rows = [
+            {
+                "id": remap(pol.id),
+                "state_id": target_state_id,
+                "pio_id": remap(pol.pio_id),
+                "item_id": remap(pol.item_id),
+                "pkv_id": remap(pol.pkv_id),
+                "cases_required": pol.cases_required,
+                "cases_allocated_in_reserve": pol.cases_allocated_in_reserve,
+                "cases_picked": pol.cases_picked,
+                "sequence_index": pol.sequence_index,
+            }
+            for pol in pio_lines
+        ]
+        tpo_rows = [
+            {
+                "id": remap(tpo.id),
+                "state_id": target_state_id,
+                "tpo_number": tpo.tpo_number,
+                "lu_id": remap(tpo.lu_id),
+                "related_rpo_id": remap(tpo.related_rpo_id),
+                "related_pio_id": remap(tpo.related_pio_id),
+                "source_zone": tpo.source_zone,
+                "target_zone": tpo.target_zone,
+                "priority": tpo.priority,
+                "transit_duration_s": tpo.transit_duration_s,
+                "status": tpo.status,
+                "release_time": tpo.release_time,
+                "start_time": tpo.start_time,
+                "arrival_time": tpo.arrival_time,
+                "lane_index": tpo.lane_index,
+            }
+            for tpo in tpos
+        ]
+        ev_rows = [
+            {
+                "id": remap(ev.id),
+                "state_id": target_state_id,
+                "sequence_id": ev.sequence_id,
+                "sim_time": ev.sim_time,
+                "priority": ev.priority,
+                "event_type": ev.event_type,
+                "entity_id": remap(ev.entity_id),
+                "payload_json": self._remap_payload_json(ev.payload_json, id_map, stringify=True),
+            }
+            for ev in events
+            if ev.event_type != "_CHECKPOINT_ID_MAP"
+        ]
         if is_checkpoint_snapshot:
-            self.session.add(SimulationEventRecord(
-                id=uuid4(),
-                state_id=target_state_id,
-                sequence_id=0,
-                sim_time=0.0,
-                priority=0,
-                event_type="_CHECKPOINT_ID_MAP",
-                payload_json=json.dumps(reverse_id_map),
-            ))
+            ev_rows.append(
+                {
+                    "id": uuid4(),
+                    "state_id": target_state_id,
+                    "sequence_id": 0,
+                    "sim_time": 0.0,
+                    "priority": 0,
+                    "event_type": "_CHECKPOINT_ID_MAP",
+                    "entity_id": None,
+                    "payload_json": json.dumps(reverse_id_map, separators=(",", ":")),
+                }
+            )
 
+        _bulk_insert_chunked(self.session, LoadingUnitItem, lui_rows)
+        _bulk_insert_chunked(self.session, PickingOrderLine, pol_rows)
+        _bulk_insert_chunked(self.session, TransportOrder, tpo_rows)
+        _bulk_insert_chunked(self.session, SimulationEventRecord, ev_rows)
         self.session.flush()
         return id_map
 
@@ -741,7 +955,7 @@ class StateRepository:
             sim_time=0.0,
             priority=0,
             event_type="_CHECKPOINT_ID_MAP",
-            payload_json=json.dumps(remapped_reverse),
+            payload_json=json.dumps(remapped_reverse, separators=(",", ":")),
         ))
         self.session.flush()
         return new_snap
@@ -1172,88 +1386,126 @@ class StateRepository:
                 return entity_id_remap[uid]
             return uuid5(target_state_id, str(uid))
 
-        ml_stmt = (
-            select(MovementLog)
-            .where(
-                MovementLog.state_id == source_state_id,
-                MovementLog.enter_sim_time <= cutoff_t,
-            )
-            .order_by(MovementLog.enter_sim_time.asc())
+        ml_stmt = select(
+            MovementLog.lu_id,
+            MovementLog.lu_barcode,
+            MovementLog.loading_aid_type,
+            MovementLog.item_id,
+            MovementLog.item_number,
+            MovementLog.pkv_code,
+            MovementLog.quantity_cases,
+            MovementLog.quantity_layers,
+            MovementLog.is_full_pallet,
+            MovementLog.is_homogeneous,
+            MovementLog.is_robot_compatible,
+            MovementLog.state_type,
+            MovementLog.location_or_source,
+            MovementLog.target_location,
+            MovementLog.corridor_id,
+            MovementLog.enter_sim_time,
+            MovementLog.exit_sim_time,
+            MovementLog.order_id,
+            MovementLog.order_number,
+            MovementLog.lane_index,
+        ).where(
+            MovementLog.state_id == source_state_id,
+            MovementLog.enter_sim_time <= cutoff_t,
         )
-        movements = list(self.session.exec(ml_stmt).all())
         if cutoff_t == 0.0:
-            movements = [ml for ml in movements if ml.state_type == LUStateType.IN_STORAGE]
+            ml_stmt = ml_stmt.where(MovementLog.state_type == LUStateType.IN_STORAGE)
+        ml_stmt = ml_stmt.order_by(MovementLog.enter_sim_time.asc())
+        movements = self.session.exec(ml_stmt).all()
 
-        for ml in movements:
-            reopened_exit = (
-                None
-                if (ml.exit_sim_time is not None and ml.exit_sim_time > cutoff_t)
-                else ml.exit_sim_time
-            )
-            self.session.add(
-                MovementLog(
-                    id=uuid4(),
-                    profile_id=target_profile_id,
-                    state_id=target_state_id,
-                    lu_id=remap_entity(ml.lu_id),
-                    lu_barcode=ml.lu_barcode,
-                    loading_aid_type=ml.loading_aid_type,
-                    item_id=remap_entity(ml.item_id),
-                    item_number=ml.item_number,
-                    pkv_code=ml.pkv_code,
-                    quantity_cases=ml.quantity_cases,
-                    quantity_layers=ml.quantity_layers,
-                    is_full_pallet=ml.is_full_pallet,
-                    is_homogeneous=ml.is_homogeneous,
-                    is_robot_compatible=ml.is_robot_compatible,
-                    state_type=ml.state_type,
-                    location_or_source=ml.location_or_source,
-                    target_location=ml.target_location,
-                    corridor_id=ml.corridor_id,
-                    enter_sim_time=ml.enter_sim_time,
-                    exit_sim_time=reopened_exit,
-                    order_id=remap_entity(ml.order_id),
-                    order_number=ml.order_number,
-                    lane_index=ml.lane_index,
-                )
-            )
+        ml_rows = [
+            {
+                "id": uuid4(),
+                "profile_id": target_profile_id,
+                "state_id": target_state_id,
+                "lu_id": remap_entity(ml.lu_id),
+                "lu_barcode": ml.lu_barcode,
+                "loading_aid_type": ml.loading_aid_type,
+                "item_id": remap_entity(ml.item_id),
+                "item_number": ml.item_number,
+                "pkv_code": ml.pkv_code,
+                "quantity_cases": ml.quantity_cases,
+                "quantity_layers": ml.quantity_layers,
+                "is_full_pallet": ml.is_full_pallet,
+                "is_homogeneous": ml.is_homogeneous,
+                "is_robot_compatible": ml.is_robot_compatible,
+                "state_type": ml.state_type,
+                "location_or_source": ml.location_or_source,
+                "target_location": ml.target_location,
+                "corridor_id": ml.corridor_id,
+                "enter_sim_time": ml.enter_sim_time,
+                "exit_sim_time": (
+                    None
+                    if (ml.exit_sim_time is not None and ml.exit_sim_time > cutoff_t)
+                    else ml.exit_sim_time
+                ),
+                "order_id": remap_entity(ml.order_id),
+                "order_number": ml.order_number,
+                "lane_index": ml.lane_index,
+            }
+            for ml in movements
+        ]
 
         ts_stmt = (
-            select(TelemetrySample)
+            select(
+                TelemetrySample.sim_time,
+                TelemetrySample.high_bay_pallets,
+                TelemetrySample.scp_reserve_trays,
+                TelemetrySample.scp_reserve_max_trays,
+                TelemetrySample.scp_reserve_utilization_pct,
+                TelemetrySample.hours_of_supply,
+                TelemetrySample.shipping_buffer_pallets,
+                TelemetrySample.corridor_a_fwd_lus_per_min,
+                TelemetrySample.corridor_a_ret_lus_per_min,
+                TelemetrySample.corridor_b_lus_per_min,
+                TelemetrySample.corridor_c_lus_per_min,
+                TelemetrySample.corridor_d_lus_per_min,
+                TelemetrySample.high_bay_pallets_by_item_json,
+                TelemetrySample.scp_reserve_cases,
+                TelemetrySample.scp_reserve_cases_by_item_json,
+                TelemetrySample.active_repacking_stations,
+                TelemetrySample.active_tpos,
+                TelemetrySample.active_picking_stations,
+            )
             .where(
                 TelemetrySample.state_id == source_state_id,
                 TelemetrySample.sim_time <= cutoff_t,
             )
             .order_by(TelemetrySample.sim_time.asc())
         )
-        samples = list(self.session.exec(ts_stmt).all())
-        for ts in samples:
-            self.session.add(
-                TelemetrySample(
-                    id=uuid4(),
-                    profile_id=target_profile_id,
-                    state_id=target_state_id,
-                    sim_time=ts.sim_time,
-                    high_bay_pallets=ts.high_bay_pallets,
-                    scp_reserve_trays=ts.scp_reserve_trays,
-                    scp_reserve_max_trays=ts.scp_reserve_max_trays,
-                    scp_reserve_utilization_pct=ts.scp_reserve_utilization_pct,
-                    hours_of_supply=ts.hours_of_supply,
-                    shipping_buffer_pallets=ts.shipping_buffer_pallets,
-                    corridor_a_fwd_lus_per_min=ts.corridor_a_fwd_lus_per_min,
-                    corridor_a_ret_lus_per_min=ts.corridor_a_ret_lus_per_min,
-                    corridor_b_lus_per_min=ts.corridor_b_lus_per_min,
-                    corridor_c_lus_per_min=ts.corridor_c_lus_per_min,
-                    corridor_d_lus_per_min=ts.corridor_d_lus_per_min,
-                    high_bay_pallets_by_item_json=ts.high_bay_pallets_by_item_json,
-                    scp_reserve_cases=ts.scp_reserve_cases,
-                    scp_reserve_cases_by_item_json=ts.scp_reserve_cases_by_item_json,
-                    active_repacking_stations=ts.active_repacking_stations,
-                    active_tpos=ts.active_tpos,
-                    active_picking_stations=ts.active_picking_stations,
-                )
-            )
+        samples = self.session.exec(ts_stmt).all()
+        ts_rows = [
+            {
+                "id": uuid4(),
+                "profile_id": target_profile_id,
+                "state_id": target_state_id,
+                "sim_time": ts.sim_time,
+                "high_bay_pallets": ts.high_bay_pallets,
+                "scp_reserve_trays": ts.scp_reserve_trays,
+                "scp_reserve_max_trays": ts.scp_reserve_max_trays,
+                "scp_reserve_utilization_pct": ts.scp_reserve_utilization_pct,
+                "hours_of_supply": ts.hours_of_supply,
+                "shipping_buffer_pallets": ts.shipping_buffer_pallets,
+                "corridor_a_fwd_lus_per_min": ts.corridor_a_fwd_lus_per_min,
+                "corridor_a_ret_lus_per_min": ts.corridor_a_ret_lus_per_min,
+                "corridor_b_lus_per_min": ts.corridor_b_lus_per_min,
+                "corridor_c_lus_per_min": ts.corridor_c_lus_per_min,
+                "corridor_d_lus_per_min": ts.corridor_d_lus_per_min,
+                "high_bay_pallets_by_item_json": ts.high_bay_pallets_by_item_json,
+                "scp_reserve_cases": ts.scp_reserve_cases,
+                "scp_reserve_cases_by_item_json": ts.scp_reserve_cases_by_item_json,
+                "active_repacking_stations": ts.active_repacking_stations,
+                "active_tpos": ts.active_tpos,
+                "active_picking_stations": ts.active_picking_stations,
+            }
+            for ts in samples
+        ]
 
+        _bulk_insert_chunked(self.session, MovementLog, ml_rows)
+        _bulk_insert_chunked(self.session, TelemetrySample, ts_rows)
         self.session.flush()
 
     def branch_from_checkpoint(
