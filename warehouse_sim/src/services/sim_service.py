@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import threading
 import time
 from datetime import datetime, timezone
@@ -13,14 +14,18 @@ from typing import TYPE_CHECKING, Any, Literal, Optional, Sequence
 from uuid import UUID
 
 from pydantic import BaseModel, Field
+from sqlalchemy import case
 from sqlmodel import distinct, func, select
 
 from warehouse_sim.src.config_schema import (
     ConfigValidationError,
     ExactOrderSpec,
+    ItemCatalogEntry,
     PIOGeneratorConfig,
+    PKVConfig,
     WarehouseConfig,
     load_warehouse_config,
+    yaml_safe_dump_fast,
     yaml_safe_load_fast,
 )
 from warehouse_sim.src.database import DatabaseManager, UnitOfWork
@@ -4217,6 +4222,332 @@ class SimulationManager:
                     counts_by_stage=counts_by_stage,
                     orders=paginated_items,
                 )
+
+    # -------------------------------------------------------------------------
+    # Section 5.1 Discrete Time-Bucket Repacking Optimization Export Helpers
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _resolve_default_pkv_config(item_cfg: ItemCatalogEntry) -> PKVConfig:
+        """Resolves the default PKVConfig for an ItemCatalogEntry."""
+        for pkv in item_cfg.packaging_versions:
+            if pkv.version_code == item_cfg.default_pkv_code:
+                return pkv
+        return item_cfg.packaging_versions[0]
+
+    def _collect_repacking_export_inventory_in_uow(
+        self,
+        uow: UnitOfWork,
+        state_id: UUID,
+        target_sim_time: float,
+        mode: Literal["LIVE", "REPLAY"],
+    ) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+        """Collects per-SKU High Bay pallet counts, High Bay robot-compatible pallet counts, and SCP reserve cases."""
+        hb_pallets_by_item: dict[str, int] = {}
+        hb_robot_pallets_by_item: dict[str, int] = {}
+        scp_cases_by_item: dict[str, int] = {}
+
+        if mode == "LIVE":
+            hb_rows = list(
+                uow.session.exec(
+                    select(
+                        Item.item_number,
+                        func.count(func.distinct(LoadingUnit.id)),
+                        func.coalesce(
+                            func.sum(
+                                case((LoadingUnit.is_robot_compatible == True, 1), else_=0)  # noqa: E712
+                            ),
+                            0,
+                        ),
+                    )
+                    .select_from(LoadingUnit)
+                    .join(LoadingUnitItem, LoadingUnitItem.lu_id == LoadingUnit.id)
+                    .join(Item, Item.id == LoadingUnitItem.item_id)
+                    .where(
+                        LoadingUnit.state_id == state_id,
+                        LoadingUnit.current_area_type == StorageAreaType.HIGH_BAY_RESERVE,
+                    )
+                    .group_by(Item.item_number)
+                ).all()
+            )
+            for item_num, pallet_cnt, robot_cnt in hb_rows:
+                key = str(item_num)
+                hb_pallets_by_item[key] = int(pallet_cnt or 0)
+                hb_robot_pallets_by_item[key] = int(robot_cnt or 0)
+
+            pr_rows = list(
+                uow.session.exec(
+                    select(
+                        Item.item_number,
+                        func.coalesce(func.sum(LoadingUnitItem.case_quantity), 0),
+                    )
+                    .select_from(LoadingUnit)
+                    .join(LoadingUnitItem, LoadingUnitItem.lu_id == LoadingUnit.id)
+                    .join(Item, Item.id == LoadingUnitItem.item_id)
+                    .where(
+                        LoadingUnit.state_id == state_id,
+                        LoadingUnit.current_area_type == StorageAreaType.PICKING_RESERVE,
+                    )
+                    .group_by(Item.item_number)
+                ).all()
+            )
+            for item_num, case_sum in pr_rows:
+                scp_cases_by_item[str(item_num)] = int(case_sum or 0)
+
+            if not hb_rows and not pr_rows:
+                total_stations = int(
+                    uow.session.scalar(
+                        select(func.count(RepackingStation.id)).where(
+                            RepackingStation.state_id == state_id
+                        )
+                    )
+                    or 0
+                )
+                if total_stations == 0:
+                    active_rows = self._load_active_movement_rows(uow, state_id, target_sim_time)
+                    hb_loc = StorageAreaType.HIGH_BAY_RESERVE.value
+                    pr_loc = StorageAreaType.PICKING_RESERVE.value
+                    for row in active_rows:
+                        if row[13] != LUStateType.IN_STORAGE:
+                            continue
+                        item_key = str(row[7])
+                        if row[14] == hb_loc:
+                            hb_pallets_by_item[item_key] = hb_pallets_by_item.get(item_key, 0) + 1
+                            if bool(row[5]):
+                                hb_robot_pallets_by_item[item_key] = (
+                                    hb_robot_pallets_by_item.get(item_key, 0) + 1
+                                )
+                        elif row[14] == pr_loc:
+                            scp_cases_by_item[item_key] = scp_cases_by_item.get(item_key, 0) + int(
+                                row[9] or 0
+                            )
+
+            return hb_pallets_by_item, hb_robot_pallets_by_item, scp_cases_by_item
+
+        # REPLAY mode: reconstruct from MovementLog at target_sim_time
+        active_rows = self._load_active_movement_rows(uow, state_id, target_sim_time)
+        hb_loc = StorageAreaType.HIGH_BAY_RESERVE.value
+        pr_loc = StorageAreaType.PICKING_RESERVE.value
+        for row in active_rows:
+            if row[13] != LUStateType.IN_STORAGE:
+                continue
+            item_key = str(row[7])
+            if row[14] == hb_loc:
+                hb_pallets_by_item[item_key] = hb_pallets_by_item.get(item_key, 0) + 1
+                if bool(row[5]):
+                    hb_robot_pallets_by_item[item_key] = (
+                        hb_robot_pallets_by_item.get(item_key, 0) + 1
+                    )
+            elif row[14] == pr_loc:
+                scp_cases_by_item[item_key] = scp_cases_by_item.get(item_key, 0) + int(
+                    row[9] or 0
+                )
+
+        return hb_pallets_by_item, hb_robot_pallets_by_item, scp_cases_by_item
+
+    @staticmethod
+    def _compute_item_layer_proc_time_minutes(
+        config: WarehouseConfig,
+        default_pkv_cfg: PKVConfig,
+        hb_pallets: int,
+        hb_robot_pallets: int,
+    ) -> float:
+        """Computes combined station repacking time + amortized travel time per layer in minutes (L_i > 0)."""
+        n_robot = int(config.stations.repacking_robot.count)
+        t_robot = float(config.stations.repacking_robot.time_per_layer_s)
+        n_worker = int(config.stations.repacking_worker.count)
+        t_worker = float(config.stations.repacking_worker.time_per_layer_s)
+
+        if n_robot == 0 or default_pkv_cfg.robot_depalletizable is False:
+            r_i = 0.0
+        elif n_worker == 0:
+            r_i = 1.0
+        elif hb_pallets > 0:
+            r_i = max(0.0, min(1.0, float(hb_robot_pallets) / float(hb_pallets)))
+        else:
+            r_i = (
+                1.0
+                if default_pkv_cfg.robot_depalletizable is True
+                else float(config.stations.global_robot_compatibility_rate)
+            )
+
+        t_station_s = r_i * t_robot + (1.0 - r_i) * t_worker
+        lpp = max(1, int(default_pkv_cfg.layers_per_pallet))
+        t_travel_s = (
+            float(config.transport.high_bay_to_repacking_s)
+            + float(config.transport.repacking_to_picking_reserve_s)
+        ) / float(lpp)
+        return max(1e-4, round((t_station_s + t_travel_s) / 60.0, 4))
+
+    def _collect_bucketed_pio_demand_in_uow(
+        self,
+        uow: UnitOfWork,
+        state_id: UUID,
+        config: WarehouseConfig,
+        target_sim_time: float,
+        mode: Literal["LIVE", "REPLAY"],
+        t_bucket_duration: float,
+        t_max: int,
+        demand_time_basis: Literal[
+            "planned_start_time", "latest_finish_time", "planned_finish_time"
+        ] = "planned_start_time",
+    ) -> dict[str, dict[str, int]]:
+        """Buckets remaining unfulfilled PickingOrder case demand across contiguous buckets '1'..str(t_max)."""
+        bucket_duration_s = float(t_bucket_duration) * 60.0
+        item_id_to_number: dict[UUID, str] = {
+            item_id: str(item_num)
+            for item_id, item_num in uow.session.exec(
+                select(Item.id, Item.item_number).where(Item.state_id == state_id)
+            ).all()
+        }
+
+        pios = [
+            pio
+            for pio in uow.orders.get_picking_orders(state_id)
+            if pio.status != OrderStatus.CANCELLED
+        ]
+        if not pios:
+            return {}
+
+        if mode == "LIVE":
+            candidate_pios = [pio for pio in pios if pio.status != OrderStatus.COMPLETED]
+        else:
+            events = list(
+                uow.session.exec(
+                    select(
+                        SimulationEventRecord.sim_time,
+                        SimulationEventRecord.payload_json,
+                    ).where(
+                        SimulationEventRecord.state_id == state_id,
+                        SimulationEventRecord.event_type == "PIO_BATCH_GENERATED",
+                    )
+                ).all()
+            )
+            creation_time_map: dict[str, float] = {}
+            for evt_sim_time, payload_raw in events:
+                try:
+                    payload = (
+                        json.loads(payload_raw)
+                        if isinstance(payload_raw, str)
+                        else (payload_raw or {})
+                    )
+                    for num in payload.get("order_numbers", []):
+                        creation_time_map[str(num)] = float(evt_sim_time)
+                except Exception:
+                    pass
+
+            lead_time_s = float(config.pio_generator.planned_start_lead_time_s)
+            candidate_pios = []
+            for pio in pios:
+                if pio.pio_number in creation_time_map:
+                    created_at = creation_time_map[pio.pio_number]
+                elif (
+                    float(pio.planned_start_time) - lead_time_s <= target_sim_time + 1e-9
+                    or (
+                        pio.actual_start_time is not None
+                        and float(pio.actual_start_time) <= target_sim_time + 1e-9
+                    )
+                ):
+                    created_at = 0.0
+                else:
+                    created_at = max(0.0, float(pio.planned_start_time) - lead_time_s)
+
+                if created_at > target_sim_time + 1e-9:
+                    continue
+                if (
+                    pio.actual_finish_time is not None
+                    and float(pio.actual_finish_time) <= target_sim_time + 1e-9
+                ):
+                    continue
+                if pio.status == OrderStatus.COMPLETED and pio.actual_finish_time is None:
+                    continue
+                candidate_pios.append(pio)
+
+        if not candidate_pios:
+            return {}
+
+        # Filter to PIOs falling inside the discrete horizon 1..t_max
+        pio_bucket_map: dict[UUID, tuple[PickingOrder, str]] = {}
+        in_progress_pio_ids: list[UUID] = []
+        for pio in candidate_pios:
+            due_time_s = float(getattr(pio, demand_time_basis))
+            delta_s = due_time_s - target_sim_time
+            bucket_idx = (
+                1
+                if delta_s <= bucket_duration_s
+                else int(math.ceil(delta_s / bucket_duration_s))
+            )
+            if 1 <= bucket_idx <= t_max:
+                pio_bucket_map[pio.id] = (pio, str(bucket_idx))
+                if mode == "LIVE":
+                    if pio.actual_start_time is not None or pio.status == OrderStatus.IN_PROGRESS:
+                        in_progress_pio_ids.append(pio.id)
+                else:
+                    if (
+                        pio.actual_start_time is not None
+                        and float(pio.actual_start_time) <= target_sim_time + 1e-9
+                    ):
+                        in_progress_pio_ids.append(pio.id)
+
+        if not pio_bucket_map:
+            return {}
+
+        lines = list(
+            uow.session.exec(
+                select(PickingOrderLine).where(PickingOrderLine.state_id == state_id)
+            ).all()
+        )
+
+        # For IN_PROGRESS orders at target_sim_time, count cases that have already departed PICKING_RESERVE
+        departed_cases_by_pio_item: dict[tuple[UUID, UUID], int] = {}
+        if in_progress_pio_ids:
+            in_progress_set = set(in_progress_pio_ids)
+            tpo_stmt = (
+                select(
+                    TransportOrder.related_pio_id,
+                    LoadingUnitItem.item_id,
+                    func.coalesce(func.sum(LoadingUnitItem.case_quantity), 0),
+                )
+                .select_from(TransportOrder)
+                .join(LoadingUnitItem, LoadingUnitItem.lu_id == TransportOrder.lu_id)
+                .where(
+                    TransportOrder.state_id == state_id,
+                    TransportOrder.related_pio_id.is_not(None),
+                    TransportOrder.source_zone == StorageAreaType.PICKING_RESERVE.value,
+                    TransportOrder.start_time.is_not(None),
+                )
+            )
+            if mode == "REPLAY":
+                tpo_stmt = tpo_stmt.where(TransportOrder.start_time <= target_sim_time + 1e-9)
+            tpo_stmt = tpo_stmt.group_by(TransportOrder.related_pio_id, LoadingUnitItem.item_id)
+            for rel_pio_id, item_id, departed_cnt in uow.session.exec(tpo_stmt).all():
+                if rel_pio_id in in_progress_set:
+                    departed_cases_by_pio_item[(rel_pio_id, item_id)] = int(departed_cnt or 0)
+
+        demand_by_item: dict[str, dict[str, int]] = {}
+        in_progress_lookup = set(in_progress_pio_ids)
+        for line in lines:
+            entry = pio_bucket_map.get(line.pio_id)
+            if entry is None:
+                continue
+            _, bucket_key = entry
+            item_num = item_id_to_number.get(line.item_id)
+            if item_num is None:
+                continue
+
+            if line.pio_id not in in_progress_lookup:
+                remaining_cases = max(0, int(line.cases_required))
+            else:
+                departed = departed_cases_by_pio_item.get((line.pio_id, line.item_id), 0)
+                if departed == 0 and mode == "LIVE":
+                    departed = int(line.cases_picked or 0)
+                remaining_cases = max(0, int(line.cases_required) - departed)
+
+            if remaining_cases > 0:
+                item_buckets = demand_by_item.setdefault(item_num, {})
+                item_buckets[bucket_key] = item_buckets.get(bucket_key, 0) + remaining_cases
+
+        return demand_by_item
 
     # -------------------------------------------------------------------------
     # Background Execution Thread
