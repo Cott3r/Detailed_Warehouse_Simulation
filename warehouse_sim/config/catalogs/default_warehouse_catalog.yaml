@@ -1,0 +1,139 @@
+catalog_name: default_warehouse_catalog
+description: Baseline 8-SKU item catalog for default warehouse profiles
+
+items:
+  - item_number: SKU-1001
+    name: Premium Olive Oil 1L (12pk)
+    weight_kg_per_case: 12.5
+    abc_class: A
+    initial_high_bay_pallets: 25
+    initial_picking_reserve_cases: 20
+    default_pkv_code: PKV-1001-A
+    packaging_versions:
+      - version_code: PKV-1001-A
+        layers_per_pallet: 5
+        cases_per_layer: 8
+        case_length_m: 0.38
+        case_width_m: 0.28
+        case_height_m: 0.26
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-1002
+    name: Organic Pasta Sauce 500ml (6pk)
+    weight_kg_per_case: 4.8
+    abc_class: A
+    initial_high_bay_pallets: 30
+    initial_picking_reserve_cases: 30
+    default_pkv_code: PKV-1002-A
+    packaging_versions:
+      - version_code: PKV-1002-A
+        layers_per_pallet: 6
+        cases_per_layer: 8
+        case_length_m: 0.30
+        case_width_m: 0.20
+        case_height_m: 0.18
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-1003
+    name: Basmati Rice 5kg (4pk)
+    weight_kg_per_case: 20.5
+    abc_class: A
+    initial_high_bay_pallets: 20
+    initial_picking_reserve_cases: 15
+    default_pkv_code: PKV-1003-A
+    packaging_versions:
+      - version_code: PKV-1003-A
+        layers_per_pallet: 4
+        cases_per_layer: 6
+        case_length_m: 0.40
+        case_width_m: 0.30
+        case_height_m: 0.25
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-2001
+    name: Mineral Water Sparkling 0.5L (24pk)
+    weight_kg_per_case: 13.2
+    abc_class: B
+    initial_high_bay_pallets: 18
+    initial_picking_reserve_cases: 25
+    default_pkv_code: PKV-2001-A
+    packaging_versions:
+      - version_code: PKV-2001-A
+        layers_per_pallet: 5
+        cases_per_layer: 6
+        case_length_m: 0.39
+        case_width_m: 0.26
+        case_height_m: 0.24
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-2002
+    name: Whole Grain Cereal 375g (14pk)
+    weight_kg_per_case: 6.2
+    abc_class: B
+    initial_high_bay_pallets: 15
+    initial_picking_reserve_cases: 20
+    default_pkv_code: PKV-2002-A
+    packaging_versions:
+      - version_code: PKV-2002-A
+        layers_per_pallet: 4
+        cases_per_layer: 6
+        case_length_m: 0.42
+        case_width_m: 0.29
+        case_height_m: 0.32
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-2003
+    name: Artisan Coffee Beans 1kg (6pk)
+    weight_kg_per_case: 6.8
+    abc_class: B
+    initial_high_bay_pallets: 12
+    initial_picking_reserve_cases: 15
+    default_pkv_code: PKV-2003-A
+    packaging_versions:
+      - version_code: PKV-2003-A
+        layers_per_pallet: 5
+        cases_per_layer: 8
+        case_length_m: 0.32
+        case_width_m: 0.22
+        case_height_m: 0.22
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-3001
+    name: Specialty Balsamic Glaze 250ml (12pk)
+    weight_kg_per_case: 4.2
+    abc_class: C
+    initial_high_bay_pallets: 10
+    initial_picking_reserve_cases: 10
+    default_pkv_code: PKV-3001-A
+    packaging_versions:
+      - version_code: PKV-3001-A
+        layers_per_pallet: 6
+        cases_per_layer: 8
+        case_length_m: 0.28
+        case_width_m: 0.20
+        case_height_m: 0.16
+        robot_depalletizable: null
+        robot_palletizable: true
+
+  - item_number: SKU-3002
+    name: Herbal Infusion Tea Boxes (24pk)
+    weight_kg_per_case: 2.4
+    abc_class: C
+    initial_high_bay_pallets: 10
+    initial_picking_reserve_cases: 10
+    default_pkv_code: PKV-3002-A
+    packaging_versions:
+      - version_code: PKV-3002-A
+        layers_per_pallet: 5
+        cases_per_layer: 8
+        case_length_m: 0.30
+        case_width_m: 0.25
+        case_height_m: 0.20
+        robot_depalletizable: false
+        robot_palletizable: true

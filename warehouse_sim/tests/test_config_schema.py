@@ -238,7 +238,12 @@ def test_reference_profiles_default_warehouse_zero_reserve():
     zero_cfg = load_warehouse_config("warehouse_sim/config/default_warehouse_zero_reserve.yaml")
     assert zero_cfg.profile_name == "default_warehouse_zero_reserve"
     assert zero_cfg.clock == base_cfg.clock
-    assert zero_cfg.storage == base_cfg.storage
+    assert zero_cfg.storage.zero_initial_picking_reserve is True
+    assert base_cfg.storage.zero_initial_picking_reserve is False
+    assert (
+        zero_cfg.storage.model_copy(update={"zero_initial_picking_reserve": False})
+        == base_cfg.storage
+    )
     assert zero_cfg.stations == base_cfg.stations
     assert zero_cfg.transport == base_cfg.transport
     assert zero_cfg.corridor_b_paths == 10

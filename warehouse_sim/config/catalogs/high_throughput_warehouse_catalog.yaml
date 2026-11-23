@@ -1,0 +1,309 @@
+catalog_name: high_throughput_warehouse_catalog
+description: High-throughput 18-SKU item catalog for stress-testing warehouse profile
+
+items:
+  - item_number: SKU-HT-101
+    name: Sparkling Water 1L (12pk)
+    weight_kg_per_case: 13.0
+    abc_class: A
+    initial_high_bay_pallets: 80
+    initial_picking_reserve_cases: 80
+    default_pkv_code: PKV-HT-101-A
+    packaging_versions:
+      - version_code: PKV-HT-101-A
+        layers_per_pallet: 5
+        cases_per_layer: 8
+        case_length_m: 0.38
+        case_width_m: 0.28
+        case_height_m: 0.26
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-HT-102
+    name: Cola Classic 0.33L (24pk)
+    weight_kg_per_case: 8.8
+    abc_class: A
+    initial_high_bay_pallets: 75
+    initial_picking_reserve_cases: 75
+    default_pkv_code: PKV-HT-102-A
+    packaging_versions:
+      - version_code: PKV-HT-102-A
+        layers_per_pallet: 6
+        cases_per_layer: 8
+        case_length_m: 0.32
+        case_width_m: 0.22
+        case_height_m: 0.16
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-HT-103
+    name: Orange Juice 1L (8pk)
+    weight_kg_per_case: 8.6
+    abc_class: A
+    initial_high_bay_pallets: 70
+    initial_picking_reserve_cases: 70
+    default_pkv_code: PKV-HT-103-A
+    packaging_versions:
+      - version_code: PKV-HT-103-A
+        layers_per_pallet: 5
+        cases_per_layer: 8
+        case_length_m: 0.34
+        case_width_m: 0.24
+        case_height_m: 0.24
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-HT-104
+    name: Whole Milk 1L (12pk)
+    weight_kg_per_case: 12.8
+    abc_class: A
+    initial_high_bay_pallets: 70
+    initial_picking_reserve_cases: 65
+    default_pkv_code: PKV-HT-104-A
+    packaging_versions:
+      - version_code: PKV-HT-104-A
+        layers_per_pallet: 5
+        cases_per_layer: 8
+        case_length_m: 0.36
+        case_width_m: 0.26
+        case_height_m: 0.25
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-HT-105
+    name: Pasta Penne 500g (16pk)
+    weight_kg_per_case: 8.5
+    abc_class: A
+    initial_high_bay_pallets: 65
+    initial_picking_reserve_cases: 60
+    default_pkv_code: PKV-HT-105-A
+    packaging_versions:
+      - version_code: PKV-HT-105-A
+        layers_per_pallet: 5
+        cases_per_layer: 6
+        case_length_m: 0.40
+        case_width_m: 0.28
+        case_height_m: 0.22
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-HT-106
+    name: Canned Peeled Tomatoes 400g (12pk)
+    weight_kg_per_case: 5.5
+    abc_class: A
+    initial_high_bay_pallets: 60
+    initial_picking_reserve_cases: 60
+    default_pkv_code: PKV-HT-106-A
+    packaging_versions:
+      - version_code: PKV-HT-106-A
+        layers_per_pallet: 6
+        cases_per_layer: 8
+        case_length_m: 0.30
+        case_width_m: 0.22
+        case_height_m: 0.15
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-HT-201
+    name: Extra Virgin Olive Oil 0.75L (6pk)
+    weight_kg_per_case: 5.8
+    abc_class: B
+    initial_high_bay_pallets: 50
+    initial_picking_reserve_cases: 50
+    default_pkv_code: PKV-HT-201-A
+    packaging_versions:
+      - version_code: PKV-HT-201-A
+        layers_per_pallet: 5
+        cases_per_layer: 8
+        case_length_m: 0.32
+        case_width_m: 0.22
+        case_height_m: 0.28
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-HT-202
+    name: Ground Coffee Espresso 250g (12pk)
+    weight_kg_per_case: 3.5
+    abc_class: B
+    initial_high_bay_pallets: 45
+    initial_picking_reserve_cases: 45
+    default_pkv_code: PKV-HT-202-A
+    packaging_versions:
+      - version_code: PKV-HT-202-A
+        layers_per_pallet: 6
+        cases_per_layer: 8
+        case_length_m: 0.28
+        case_width_m: 0.20
+        case_height_m: 0.18
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-HT-203
+    name: Basmati Rice 1kg (10pk)
+    weight_kg_per_case: 10.5
+    abc_class: B
+    initial_high_bay_pallets: 50
+    initial_picking_reserve_cases: 45
+    default_pkv_code: PKV-HT-203-A
+    packaging_versions:
+      - version_code: PKV-HT-203-A
+        layers_per_pallet: 5
+        cases_per_layer: 6
+        case_length_m: 0.38
+        case_width_m: 0.26
+        case_height_m: 0.20
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-HT-204
+    name: Chocolate Chip Cookies 200g (18pk)
+    weight_kg_per_case: 4.2
+    abc_class: B
+    initial_high_bay_pallets: 40
+    initial_picking_reserve_cases: 40
+    default_pkv_code: PKV-HT-204-A
+    packaging_versions:
+      - version_code: PKV-HT-204-A
+        layers_per_pallet: 5
+        cases_per_layer: 8
+        case_length_m: 0.35
+        case_width_m: 0.24
+        case_height_m: 0.22
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-HT-205
+    name: Flour All-Purpose 1kg (10pk)
+    weight_kg_per_case: 10.4
+    abc_class: B
+    initial_high_bay_pallets: 45
+    initial_picking_reserve_cases: 40
+    default_pkv_code: PKV-HT-205-A
+    packaging_versions:
+      - version_code: PKV-HT-205-A
+        layers_per_pallet: 5
+        cases_per_layer: 6
+        case_length_m: 0.38
+        case_width_m: 0.25
+        case_height_m: 0.22
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-HT-206
+    name: Sugar White 1kg (10pk)
+    weight_kg_per_case: 10.3
+    abc_class: B
+    initial_high_bay_pallets: 40
+    initial_picking_reserve_cases: 35
+    default_pkv_code: PKV-HT-206-A
+    packaging_versions:
+      - version_code: PKV-HT-206-A
+        layers_per_pallet: 5
+        cases_per_layer: 6
+        case_length_m: 0.38
+        case_width_m: 0.25
+        case_height_m: 0.20
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-HT-301
+    name: Organic Quinoa 500g (10pk)
+    weight_kg_per_case: 5.4
+    abc_class: C
+    initial_high_bay_pallets: 35
+    initial_picking_reserve_cases: 30
+    default_pkv_code: PKV-HT-301-A
+    packaging_versions:
+      - version_code: PKV-HT-301-A
+        layers_per_pallet: 5
+        cases_per_layer: 8
+        case_length_m: 0.30
+        case_width_m: 0.22
+        case_height_m: 0.18
+        robot_depalletizable: null
+        robot_palletizable: true
+
+  - item_number: SKU-HT-302
+    name: Balsamic Vinegar Modena 250ml (6pk)
+    weight_kg_per_case: 2.8
+    abc_class: C
+    initial_high_bay_pallets: 30
+    initial_picking_reserve_cases: 25
+    default_pkv_code: PKV-HT-302-A
+    packaging_versions:
+      - version_code: PKV-HT-302-A
+        layers_per_pallet: 6
+        cases_per_layer: 8
+        case_length_m: 0.26
+        case_width_m: 0.18
+        case_height_m: 0.22
+        robot_depalletizable: false
+        robot_palletizable: true
+
+  - item_number: SKU-HT-303
+    name: Artisanal Honey 500g (8pk)
+    weight_kg_per_case: 4.8
+    abc_class: C
+    initial_high_bay_pallets: 30
+    initial_picking_reserve_cases: 25
+    default_pkv_code: PKV-HT-303-A
+    packaging_versions:
+      - version_code: PKV-HT-303-A
+        layers_per_pallet: 5
+        cases_per_layer: 8
+        case_length_m: 0.30
+        case_width_m: 0.20
+        case_height_m: 0.16
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-HT-304
+    name: Green Tea Matcha 100g (12pk)
+    weight_kg_per_case: 2.1
+    abc_class: C
+    initial_high_bay_pallets: 30
+    initial_picking_reserve_cases: 20
+    default_pkv_code: PKV-HT-304-A
+    packaging_versions:
+      - version_code: PKV-HT-304-A
+        layers_per_pallet: 6
+        cases_per_layer: 8
+        case_length_m: 0.25
+        case_width_m: 0.18
+        case_height_m: 0.14
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-HT-305
+    name: Sea Salt Flakes 250g (12pk)
+    weight_kg_per_case: 3.6
+    abc_class: C
+    initial_high_bay_pallets: 30
+    initial_picking_reserve_cases: 20
+    default_pkv_code: PKV-HT-305-A
+    packaging_versions:
+      - version_code: PKV-HT-305-A
+        layers_per_pallet: 6
+        cases_per_layer: 8
+        case_length_m: 0.28
+        case_width_m: 0.20
+        case_height_m: 0.15
+        robot_depalletizable: true
+        robot_palletizable: true
+
+  - item_number: SKU-HT-306
+    name: Dijon Mustard 200g (12pk)
+    weight_kg_per_case: 3.2
+    abc_class: C
+    initial_high_bay_pallets: 30
+    initial_picking_reserve_cases: 20
+    default_pkv_code: PKV-HT-306-A
+    packaging_versions:
+      - version_code: PKV-HT-306-A
+        layers_per_pallet: 6
+        cases_per_layer: 8
+        case_length_m: 0.28
+        case_width_m: 0.20
+        case_height_m: 0.16
+        robot_depalletizable: true
+        robot_palletizable: true
