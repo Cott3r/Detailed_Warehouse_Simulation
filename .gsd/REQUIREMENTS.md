@@ -23,7 +23,7 @@
 ## v3.0 Requirements
 | ID | Requirement | Source | Status |
 |----|-------------|--------|--------|
-| REQ-V3-01 | Corridor B enforces `n` (`repacking_robot.count + repacking_worker.count`) parallel movement lanes with 1 LU/lane and deterministic FIFO queuing + rewind parity | `ROADMAP.md` (`v3.0`) | Complete (`v3.0 Phase 1 & Phase 5`) |
+| REQ-V3-01 | Corridor B enforces configurable `n` (`TransportConfig.corridor_b_paths`, defaulting to `repacking_robot.count + repacking_worker.count`) parallel movement lanes with 1 LU/lane and deterministic FIFO queuing + rewind parity | `ROADMAP.md` (`v3.0`, updated `v7.0`) | Complete (`v3.0 Phase 1 & Phase 5`, `corridor_b_paths` YAML override added `2026-11-23`) |
 | REQ-V3-02 | Corridor C enforces configurable `m` (`TransportConfig.corridor_c_paths`, defaulting to `picking_robot.count`) parallel movement lanes with 1 LU/lane and deterministic FIFO queuing + rewind parity | `ROADMAP.md` (`v3.0`) | Complete (`v3.0 Phase 1 & Phase 5`) |
 | REQ-V3-03 | Backend telemetry & REST APIs (`lane_count`, `lane_index`, `queued_count`, `/zones/{zone_id}`, `/orders/timeline`, `EntityInspector` lineage/lane parity) | `ROADMAP.md` (`v3.0`) | Complete (`v3.0 Phase 2 & Phase 5`) |
 | REQ-V3-04 | Simplified Warehouse Overview (`WarehouseMap`, `ZoneCard` summaries, multi-lane `TransitCorridor` with queue indicators) and `react-router-dom` navigation | `ROADMAP.md` (`v3.0`) | Complete (`v3.0 Phase 3 & Phase 5`) |
@@ -51,3 +51,19 @@
 | REQ-V5-04 | Expose `SimulationManager`, `ProfileRunner`, Pydantic v2 schemas, and FastAPI endpoints (`GET`/`PUT /simulation/{profile_id}/orders/config` and extended `POST /simulation/{profile_id}/orders/generate`) | `ROADMAP.md` (`v5.0`) | Complete (`Phase 2 1-PLAN.md`..`4-PLAN.md`) |
 | REQ-V5-05 | Update `warehouse_sim/frontend` (`OrderGeneratorModal`, store, API client, and types) to configure both manual and automatic order generation (Statistical and Exact SKU/case builders) plus automatic wave frequency (`order_arrival_interval_s`) | `ROADMAP.md` (`v5.0`) | Complete (`Phase 3 1-PLAN.md`..`5-PLAN.md`) |
 | REQ-V5-06 | Automated unit, integration, API, and frontend (`pytest`, Vitest, `tsc`, `vite build`) test coverage with zero regressions | `ROADMAP.md` (`v5.0`) | Complete (Verified full `pytest` suite: 344 passed across 23 files, `npm run verify`: `tsc --noEmit` + 20 Vitest files / 247 tests + `vite build`, CLI `--demo-multi-state`, and live Uvicorn+Vite proxy smoke check in `Phase 4 5-PLAN.md`) |
+
+
+## v6.0 Requirements (`warehouse_sim` Multi-Lane & Multi-Instance Order Timeline)
+| ID | Requirement | Source | Status |
+|----|-------------|--------|--------|
+| REQ-V6-01 | Multi-lane vertical sub-tracks and per-instance RPO/TPO stage breakdowns on `/orders` timeline and `EntityInspector` | `ROADMAP.md` (`v6.0`) | Complete (`v6.0 Phase 1`, `12/12` must-haves verified) |
+
+## v7.0 Requirements (`warehouse_sim` Branching Checkpoints, Unified Selector, Statistics & Staggered Concurrency)
+| ID | Requirement | Source | Status |
+|----|-------------|--------|--------|
+| REQ-V7-01 | Branching checkpoints & non-destructive history cloning (`parent_state_id`, `parent_checkpoint_id`, `clone_replay_history`, `branch_from_checkpoint`, `MovementLog`/`TelemetrySample` cloning up to `t`, SQLite auto-migrations) | `ROADMAP.md` (`v7.0`) | Complete (`Phase 1`, `10/10` must-haves verified) |
+| REQ-V7-02 | Extended time-series statistics persistence & reconstruction (per-item & total High Bay pallets, per-item & total SCP Reserve cases, active repacking stations, active TPOs, active picking stations) | `ROADMAP.md` (`v7.0`) | Complete (`Phase 1` & `Phase 2`) |
+| REQ-V7-03 | Unified Profile, Savestate & Checkpoint API (`GET /api/profiles`, `POST /api/profiles/load`, live & historical checkpoints, branching routes, `/statistics`, `/timeline`, WS `state_changed` & `extended_statistics`) | `ROADMAP.md` (`v7.0`) | Complete (`Phase 2`, `13/13` must-haves verified) |
+| REQ-V7-04 | Frontend unified `ProfileStateSelector`, Save/Branch controls (`ControlHeader`, `ReplayTimeline`, `useSimStore`), and `/statistics` visualization (`StatisticsPage`, `StatisticsLineChart`, `SkuFilterBar`, Overview KPI HUD) | `ROADMAP.md` (`v7.0`) | Complete (`Phase 3` `15/15` & `Phase 4` `12/12` must-haves verified) |
+| REQ-V7-05 | Staggered batch picking order scheduling & concurrency control (`max_concurrent_orders`, `stagger_gap_s`, duration-packed virtual lane scheduling in `pio_generator.py`, API schemas/routes, and `OrderGeneratorModal` live preview) | `ROADMAP.md` (`v7.0`) | Complete (`Phase 5`, `16/16` must-haves verified) |
+| REQ-V7-06 | Comprehensive backend `pytest` (`406` tests across `27` files) and frontend verification (`tsc --noEmit`, `25` Vitest files / `342` tests, `vite build`), plus configurable `corridor_b_paths` & default profile lane tuning (`10`/`4`) | `ROADMAP.md` (`v7.0`) | Complete (`Phase 4`, `Phase 5` & post-Phase-5 verification) |
