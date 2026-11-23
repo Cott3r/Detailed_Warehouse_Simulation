@@ -4,7 +4,10 @@ import type {
   ManualOrderGenerationMode,
   TargetCubatureSummary,
 } from '../types/warehouse';
-import { estimateExactOrderCubature } from './orderBuilder';
+import {
+  estimateExactOrderCubature,
+  type ExactOrderCatalogOptions,
+} from './orderBuilder';
 
 export interface ManualStatisticalPreviewInput {
   count: number;
@@ -16,6 +19,8 @@ export interface ManualExactPreviewInput {
   orders: ExactOrderSpec[];
   availableItems: AvailableCatalogItem[];
   targetCubature: TargetCubatureSummary | null;
+  knownCatalogItems?: Record<string, AvailableCatalogItem>;
+  catalogIsTruncated?: boolean;
 }
 
 export interface ManualSchedulePreviewInput {
@@ -295,10 +300,15 @@ export function computeManualBatchSchedulePreview(
         );
       }
 
+      const catalogOpts: ExactOrderCatalogOptions = {
+        knownCatalogItems: exact.knownCatalogItems,
+        catalogIsTruncated: exact.catalogIsTruncated,
+      };
       const cubEst = estimateExactOrderCubature(
         order,
         exact.availableItems,
         exact.targetCubature,
+        catalogOpts,
       );
       const pallets = Math.max(1, cubEst.estimatedPallets);
       const explicitLead =

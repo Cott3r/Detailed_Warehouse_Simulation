@@ -20,6 +20,12 @@ export interface ExactOrderCubatureEstimate {
   hasCatalogMatch: boolean;
 }
 
+export interface ExactOrderCatalogOptions {
+  knownCatalogItems?: Record<string, AvailableCatalogItem>;
+  catalogIsTruncated?: boolean;
+  labelPrefix?: string;
+}
+
 export interface AutoWaveDraftLike {
   auto_generate_pios: boolean;
   auto_mode: AutoGenerationMode;
@@ -116,27 +122,60 @@ export function sanitizeExactOrders(orders: ExactOrderSpec[]): ExactOrderSpec[] 
   return orders.map(sanitizeExactOrder);
 }
 
+function isTargetCubatureSummary(
+  value: unknown,
+): value is TargetCubatureSummary {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'max_load_volume_m3' in value &&
+    'max_weight_kg' in value
+  );
+}
+
 export function estimateExactOrderCubature(
-  order: ExactOrderSpec,
+  orderOrOrders: ExactOrderSpec | ExactOrderSpec[],
   availableItems: AvailableCatalogItem[],
-  targetCubature: TargetCubatureSummary | null,
+  targetCubatureOrOptions?: TargetCubatureSummary | ExactOrderCatalogOptions | null,
+  options?: ExactOrderCatalogOptions,
 ): ExactOrderCubatureEstimate {
+  const orders = Array.isArray(orderOrOrders) ? orderOrOrders : [orderOrOrders];
+  const targetCubature: TargetCubatureSummary | null = isTargetCubatureSummary(
+    targetCubatureOrOptions,
+  )
+    ? targetCubatureOrOptions
+    : null;
+  const resolvedOptions: ExactOrderCatalogOptions | undefined =
+    options ??
+    (targetCubatureOrOptions && !isTargetCubatureSummary(targetCubatureOrOptions)
+      ? targetCubatureOrOptions
+      : undefined);
+
   const catalogBySku = new Map<string, AvailableCatalogItem>();
   for (const item of availableItems) {
     catalogBySku.set(item.item_number, item);
+  }
+  if (resolvedOptions?.knownCatalogItems) {
+    for (const item of Object.values(resolvedOptions.knownCatalogItems)) {
+      if (item && typeof item.item_number === 'string') {
+        catalogBySku.set(item.item_number, item);
+      }
+    }
   }
 
   const aggregatedCases = new Map<string, number>();
   let totalCases = 0;
 
-  for (const line of order.lines) {
-    const sku = line.item_number.trim();
-    const cases =
-      Number.isFinite(line.cases_needed) && line.cases_needed > 0
-        ? Math.trunc(line.cases_needed)
-        : 0;
-    totalCases += cases;
-    aggregatedCases.set(sku, (aggregatedCases.get(sku) ?? 0) + cases);
+  for (const order of orders) {
+    for (const line of order.lines ?? []) {
+      const sku = line.item_number.trim();
+      const cases =
+        Number.isFinite(line.cases_needed) && line.cases_needed > 0
+          ? Math.trunc(line.cases_needed)
+          : 0;
+      totalCases += cases;
+      aggregatedCases.set(sku, (aggregatedCases.get(sku) ?? 0) + cases);
+    }
   }
 
   let totalVolumeM3 = 0;
@@ -150,7 +189,9 @@ export function estimateExactOrderCubature(
     }
     const item = catalogBySku.get(sku);
     if (!item) {
-      unknownSkus.push(sku);
+      if (!resolvedOptions?.catalogIsTruncated) {
+        unknownSkus.push(sku);
+      }
       continue;
     }
     hasCatalogMatch = true;
@@ -195,18 +236,34 @@ export function estimateExactOrderCubature(
 export function validateExactOrders(
   orders: ExactOrderSpec[],
   availableItems?: AvailableCatalogItem[],
-  labelPrefix?: string,
+  labelPrefixOrOptions?: string | ExactOrderCatalogOptions,
+  options?: ExactOrderCatalogOptions,
 ): string | null {
+  const labelPrefix =
+    typeof labelPrefixOrOptions === 'string'
+      ? labelPrefixOrOptions
+      : (labelPrefixOrOptions?.labelPrefix ?? options?.labelPrefix);
+  const resolvedOptions: ExactOrderCatalogOptions | undefined =
+    typeof labelPrefixOrOptions === 'object' && labelPrefixOrOptions !== null
+      ? labelPrefixOrOptions
+      : options;
+
   if (orders.length === 0) {
     return labelPrefix
       ? `${labelPrefix} must contain at least one picking order.`
       : 'At least one exact picking order is required.';
   }
 
-  const catalogSkus =
-    availableItems && availableItems.length > 0
-      ? new Set(availableItems.map((item) => item.item_number))
-      : null;
+  const knownItemsList = Object.values(resolvedOptions?.knownCatalogItems ?? {});
+  const hasCatalogPopulation =
+    (availableItems && availableItems.length > 0) || knownItemsList.length > 0;
+  const catalogSkus = hasCatalogPopulation
+    ? new Set<string>([
+        ...(availableItems?.map((item) => item.item_number) ?? []),
+        ...knownItemsList.map((item) => item.item_number),
+      ])
+    : null;
+  const isTruncated = Boolean(resolvedOptions?.catalogIsTruncated);
 
   for (let orderIdx = 0; orderIdx < orders.length; orderIdx += 1) {
     const order = orders[orderIdx];
@@ -227,7 +284,7 @@ export function validateExactOrders(
         return `${lineLabel}: SKU item number is required.`;
       }
 
-      if (catalogSkus && !catalogSkus.has(sku)) {
+      if (catalogSkus && !isTruncated && !catalogSkus.has(sku)) {
         return `${lineLabel}: Unknown SKU "${sku}" is not in the active catalog.`;
       }
 
@@ -284,6 +341,7 @@ export function validateExactOrders(
 export function validateAutoWaveConfigDraft(
   draft: AutoWaveDraftLike,
   availableItems?: AvailableCatalogItem[],
+  options?: ExactOrderCatalogOptions,
 ): string | null {
   if (
     !Number.isFinite(draft.order_arrival_interval_s) ||
@@ -343,12 +401,20 @@ export function validateAutoWaveConfigDraft(
   }
 
   if (draft.auto_generate_pios && draft.auto_mode === 'exact_repeat') {
-    const exactOrdersError = validateExactOrders(draft.exact_orders, availableItems);
+    const exactOrdersError = validateExactOrders(
+      draft.exact_orders,
+      availableItems,
+      options,
+    );
     if (exactOrdersError) {
       return exactOrdersError;
     }
   } else if (draft.exact_orders.length > 0) {
-    const exactOrdersError = validateExactOrders(draft.exact_orders, availableItems);
+    const exactOrdersError = validateExactOrders(
+      draft.exact_orders,
+      availableItems,
+      options,
+    );
     if (exactOrdersError) {
       return exactOrdersError;
     }
@@ -365,6 +431,7 @@ export function validateAutoWaveConfigDraft(
       draft.exact_wave_queue[waveIdx],
       availableItems,
       `Wave #${waveIdx + 1}`,
+      options,
     );
     if (waveError) {
       return waveError;

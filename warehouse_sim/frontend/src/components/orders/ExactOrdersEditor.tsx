@@ -1,11 +1,13 @@
-import React, { useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
   Copy,
+  Loader2,
   Package,
   Plus,
+  Search,
   Trash2,
 } from 'lucide-react';
 import type {
@@ -19,7 +21,11 @@ import {
   createEmptyExactOrder,
   createEmptyOrderLine,
   estimateExactOrderCubature,
+  validateExactOrders,
 } from '../../utils/orderBuilder';
+
+const COMBOBOX_MAX_OPTIONS = 50;
+const COMBOBOX_THRESHOLD = 100;
 
 export interface ExactOrdersEditorProps {
   orders: ExactOrderSpec[];
@@ -29,6 +35,10 @@ export interface ExactOrdersEditorProps {
   minOrders?: number;
   testIdPrefix?: string;
   addOrderLabel?: string;
+  catalogTotalCount?: number;
+  catalogIsTruncated?: boolean;
+  knownCatalogItems?: Record<string, AvailableCatalogItem>;
+  onSearchCatalog?: (query: string) => Promise<AvailableCatalogItem[]>;
 }
 
 type OptionalOverrideField =
@@ -40,6 +50,241 @@ function formatCatalogOptionLabel(item: AvailableCatalogItem): string {
   return `${item.item_number} — ${item.name} (${item.abc_class} · ${item.cases_per_layer}/lyr · ${item.weight_kg_per_case}kg)`;
 }
 
+interface SearchableSkuComboboxProps {
+  ariaLabel: string;
+  value: string;
+  onChange: (nextSku: string, resolvedItem?: AvailableCatalogItem) => void;
+  availableItems: AvailableCatalogItem[];
+  knownCatalogMap: Record<string, AvailableCatalogItem>;
+  catalogIsTruncated: boolean;
+  onSearchCatalog?: (query: string) => Promise<AvailableCatalogItem[]>;
+}
+
+const SearchableSkuCombobox: React.FC<SearchableSkuComboboxProps> = ({
+  ariaLabel,
+  value,
+  onChange,
+  availableItems,
+  knownCatalogMap,
+  catalogIsTruncated,
+  onSearchCatalog,
+}) => {
+  const listboxId = useId();
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [isOpen, setIsOpen] = useState(false);
+  const [queryText, setQueryText] = useState(value);
+  const [isTyping, setIsTyping] = useState(false);
+  const [serverHits, setServerHits] = useState<AvailableCatalogItem[]>([]);
+  const [isSearching, setIsSearching] = useState(false);
+  const searchSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (!isTyping) {
+      setQueryText(value);
+    }
+  }, [value, isTyping]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handlePointerDownOutside = (event: MouseEvent) => {
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(event.target as Node)
+      ) {
+        setIsOpen(false);
+        setIsTyping(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDownOutside);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDownOutside);
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !isTyping || !catalogIsTruncated || !onSearchCatalog) {
+      return;
+    }
+    const trimmed = queryText.trim();
+    const seq = ++searchSeqRef.current;
+    setIsSearching(true);
+    const timer = window.setTimeout(() => {
+      void Promise.resolve(onSearchCatalog(trimmed))
+        .then((items) => {
+          if (seq === searchSeqRef.current && Array.isArray(items)) {
+            setServerHits(items);
+          }
+        })
+        .catch(() => {
+          // Ignore transient lookup errors
+        })
+        .finally(() => {
+          if (seq === searchSeqRef.current) {
+            setIsSearching(false);
+          }
+        });
+    }, 200);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [isOpen, isTyping, queryText, catalogIsTruncated, onSearchCatalog]);
+
+  const combinedPool = useMemo(() => {
+    const bySku = new Map<string, AvailableCatalogItem>();
+    for (const item of availableItems) {
+      bySku.set(item.item_number, item);
+    }
+    for (const item of Object.values(knownCatalogMap)) {
+      if (item && typeof item.item_number === 'string') {
+        bySku.set(item.item_number, item);
+      }
+    }
+    for (const item of serverHits) {
+      if (item && typeof item.item_number === 'string') {
+        bySku.set(item.item_number, item);
+      }
+    }
+    return Array.from(bySku.values());
+  }, [availableItems, knownCatalogMap, serverHits]);
+
+  const visibleOptions = useMemo(() => {
+    const q = isTyping ? queryText.trim().toLowerCase() : '';
+    if (!q) {
+      return combinedPool.slice(0, COMBOBOX_MAX_OPTIONS);
+    }
+
+    const filtered: AvailableCatalogItem[] = [];
+    for (const item of serverHits) {
+      if (
+        item.item_number.toLowerCase().includes(q) ||
+        item.name.toLowerCase().includes(q)
+      ) {
+        filtered.push(item);
+        if (filtered.length >= COMBOBOX_MAX_OPTIONS) {
+          return filtered;
+        }
+      }
+    }
+    const seen = new Set(filtered.map((item) => item.item_number));
+    for (const item of combinedPool) {
+      if (seen.has(item.item_number)) continue;
+      if (
+        item.item_number.toLowerCase().includes(q) ||
+        item.name.toLowerCase().includes(q)
+      ) {
+        filtered.push(item);
+        if (filtered.length >= COMBOBOX_MAX_OPTIONS) {
+          break;
+        }
+      }
+    }
+    return filtered;
+  }, [isTyping, queryText, combinedPool, serverHits]);
+
+  const resolvedSelected = knownCatalogMap[value] ??
+    availableItems.find((item) => item.item_number === value);
+
+  const handleSelectOption = (item: AvailableCatalogItem) => {
+    setQueryText(item.item_number);
+    setIsTyping(false);
+    setIsOpen(false);
+    onChange(item.item_number, item);
+  };
+
+  return (
+    <div ref={containerRef} className="relative w-full">
+      <div className="relative">
+        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <input
+          type="text"
+          role="combobox"
+          aria-label={ariaLabel}
+          aria-expanded={isOpen}
+          aria-controls={listboxId}
+          aria-autocomplete="list"
+          value={queryText}
+          placeholder="Search SKU or item name..."
+          onFocus={() => setIsOpen(true)}
+          onChange={(e) => {
+            const nextVal = e.target.value;
+            setQueryText(nextVal);
+            setIsTyping(true);
+            setIsOpen(true);
+            const exactMatch = combinedPool.find(
+              (item) => item.item_number === nextVal.trim(),
+            );
+            onChange(nextVal, exactMatch);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              setIsOpen(false);
+              setIsTyping(false);
+            } else if (e.key === 'Enter' && isOpen && visibleOptions.length > 0) {
+              e.preventDefault();
+              handleSelectOption(visibleOptions[0]);
+            }
+          }}
+          className="w-full pl-8 pr-7 py-1.5 bg-slate-800 border border-slate-700 rounded text-slate-100 text-xs font-mono focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500"
+        />
+        {isSearching ? (
+          <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+        ) : (
+          <ChevronDown className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+        )}
+      </div>
+
+      {!isOpen && resolvedSelected && (
+        <div className="mt-0.5 text-[10px] font-mono text-slate-400 truncate">
+          {resolvedSelected.name} ({resolvedSelected.abc_class} ·{' '}
+          {resolvedSelected.cases_per_layer}/lyr ·{' '}
+          {resolvedSelected.weight_kg_per_case}kg)
+        </div>
+      )}
+
+      {isOpen && (
+        <ul
+          id={listboxId}
+          role="listbox"
+          aria-label={`${ariaLabel} options`}
+          className="absolute z-40 mt-1 w-full max-h-52 overflow-y-auto rounded-md border border-slate-700 bg-slate-900 shadow-xl divide-y divide-slate-800/80"
+        >
+          {visibleOptions.length === 0 ? (
+            <li className="px-3 py-2 text-[11px] font-mono text-slate-400">
+              {isSearching
+                ? 'Searching catalog...'
+                : 'No matching SKUs found'}
+            </li>
+          ) : (
+            visibleOptions.map((item) => {
+              const isSelected = item.item_number === value;
+              return (
+                <li
+                  key={item.item_number}
+                  role="option"
+                  aria-selected={isSelected}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    handleSelectOption(item);
+                  }}
+                  onClick={() => handleSelectOption(item)}
+                  className={`px-2.5 py-1.5 text-xs font-mono cursor-pointer transition-colors ${
+                    isSelected
+                      ? 'bg-sky-950/80 text-sky-200 font-semibold'
+                      : 'text-slate-200 hover:bg-slate-800'
+                  }`}
+                >
+                  {formatCatalogOptionLabel(item)}
+                </li>
+              );
+            })
+          )}
+        </ul>
+      )}
+    </div>
+  );
+};
+
 export const ExactOrdersEditor: React.FC<ExactOrdersEditorProps> = ({
   orders,
   onChange,
@@ -48,12 +293,70 @@ export const ExactOrdersEditor: React.FC<ExactOrdersEditorProps> = ({
   minOrders = 1,
   testIdPrefix = 'exact-editor',
   addOrderLabel = 'Add Order',
+  catalogTotalCount,
+  catalogIsTruncated = false,
+  knownCatalogItems,
+  onSearchCatalog,
 }) => {
   const [expandedOverrides, setExpandedOverrides] = useState<Record<number, boolean>>(
     {},
   );
+  const [localKnownItems, setLocalKnownItems] = useState<
+    Record<string, AvailableCatalogItem>
+  >({});
 
-  const catalogSet = new Set(availableItems.map((item) => item.item_number));
+  const mergedKnownCatalogItems = useMemo(() => {
+    const merged: Record<string, AvailableCatalogItem> = {
+      ...localKnownItems,
+      ...(knownCatalogItems ?? {}),
+    };
+    for (const item of availableItems) {
+      merged[item.item_number] = item;
+    }
+    return merged;
+  }, [availableItems, knownCatalogItems, localKnownItems]);
+
+  const catalogOptions = useMemo(
+    () => ({
+      knownCatalogItems: mergedKnownCatalogItems,
+      catalogIsTruncated,
+    }),
+    [mergedKnownCatalogItems, catalogIsTruncated],
+  );
+
+  const useSearchableCombobox =
+    Boolean(catalogIsTruncated) ||
+    availableItems.length > COMBOBOX_THRESHOLD ||
+    (typeof catalogTotalCount === 'number' &&
+      catalogTotalCount > COMBOBOX_THRESHOLD);
+
+  const catalogSet = useMemo(
+    () =>
+      new Set([
+        ...availableItems.map((item) => item.item_number),
+        ...Object.keys(mergedKnownCatalogItems),
+      ]),
+    [availableItems, mergedKnownCatalogItems],
+  );
+
+  const handleSearchCatalogWithCache = useMemo(() => {
+    if (!onSearchCatalog) return undefined;
+    return async (query: string): Promise<AvailableCatalogItem[]> => {
+      const results = await onSearchCatalog(query);
+      if (Array.isArray(results) && results.length > 0) {
+        setLocalKnownItems((prev) => {
+          const next = { ...prev };
+          for (const item of results) {
+            if (item && typeof item.item_number === 'string') {
+              next[item.item_number] = item;
+            }
+          }
+          return next;
+        });
+      }
+      return results;
+    };
+  }, [onSearchCatalog]);
 
   const isOverridesExpanded = (orderIndex: number, order: ExactOrderSpec): boolean => {
     if (expandedOverrides[orderIndex] !== undefined) {
@@ -228,6 +531,12 @@ export const ExactOrdersEditor: React.FC<ExactOrdersEditorProps> = ({
               order,
               availableItems,
               targetCubature,
+              catalogOptions,
+            );
+            const orderValidationError = validateExactOrders(
+              [order],
+              availableItems,
+              catalogOptions,
             );
             const hasOverflow = cubature.exceedsVolume || cubature.exceedsWeight;
             const overridesOpen = isOverridesExpanded(orderIndex, order);
@@ -307,25 +616,37 @@ export const ExactOrdersEditor: React.FC<ExactOrdersEditorProps> = ({
                 )}
 
                 {/* Unknown SKU Warning when catalog exists */}
-                {availableItems.length > 0 && cubature.unknownSkus.length > 0 && (
-                  <div className="flex items-center gap-2 px-2.5 py-1.5 rounded bg-rose-950/50 border border-rose-500/40 text-rose-200 text-[11px]">
-                    <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                    <span>
-                      Unlisted SKU(s) not in profile catalog: {cubature.unknownSkus.join(', ')}
-                    </span>
-                  </div>
-                )}
+                {(availableItems.length > 0 ||
+                  Object.keys(mergedKnownCatalogItems).length > 0) &&
+                  (cubature.unknownSkus.length > 0 ||
+                    (orderValidationError !== null &&
+                      orderValidationError.includes('Unknown SKU'))) && (
+                    <div className="flex items-center gap-2 px-2.5 py-1.5 rounded bg-rose-950/50 border border-rose-500/40 text-rose-200 text-[11px]">
+                      <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                      <span>
+                        Unlisted SKU(s) not in profile catalog:{' '}
+                        {cubature.unknownSkus.join(', ')}
+                      </span>
+                    </div>
+                  )}
 
                 {/* SKU Lines */}
                 <div className="space-y-2">
                   <div className="grid grid-cols-[minmax(0,1fr)_5.5rem_2rem] gap-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400 px-0.5">
-                    <span>SKU Item</span>
+                    <span>
+                      SKU Item
+                      {typeof catalogTotalCount === 'number' &&
+                      catalogTotalCount > COMBOBOX_THRESHOLD
+                        ? ` (${catalogTotalCount.toLocaleString()} catalog SKUs)`
+                        : ''}
+                    </span>
                     <span className="text-right">Cases</span>
                     <span className="sr-only">Actions</span>
                   </div>
 
                   {order.lines.map((line, lineIndex) => {
                     const hasUnlistedSelection =
+                      !catalogIsTruncated &&
                       availableItems.length > 0 &&
                       line.item_number.trim() !== '' &&
                       !catalogSet.has(line.item_number);
@@ -335,7 +656,27 @@ export const ExactOrdersEditor: React.FC<ExactOrdersEditorProps> = ({
                         key={lineIndex}
                         className="grid grid-cols-[minmax(0,1fr)_5.5rem_2rem] gap-2 items-center"
                       >
-                        {availableItems.length > 0 ? (
+                        {useSearchableCombobox ? (
+                          <SearchableSkuCombobox
+                            ariaLabel={`Order ${orderIndex + 1} Line ${lineIndex + 1} SKU`}
+                            value={line.item_number}
+                            onChange={(nextSku, resolvedItem) => {
+                              if (resolvedItem) {
+                                setLocalKnownItems((prev) => ({
+                                  ...prev,
+                                  [resolvedItem.item_number]: resolvedItem,
+                                }));
+                              }
+                              handleUpdateLine(orderIndex, lineIndex, {
+                                item_number: nextSku,
+                              });
+                            }}
+                            availableItems={availableItems}
+                            knownCatalogMap={mergedKnownCatalogItems}
+                            catalogIsTruncated={Boolean(catalogIsTruncated)}
+                            onSearchCatalog={handleSearchCatalogWithCache}
+                          />
+                        ) : availableItems.length > 0 ? (
                           <select
                             aria-label={`Order ${orderIndex + 1} Line ${lineIndex + 1} SKU`}
                             value={line.item_number}

@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type {
   AutoGenerationMode,
+  AvailableCatalogItem,
   CasesPerItemDistribution,
   ExactOrderSpec,
   PIOConfigResponse,
@@ -39,6 +40,10 @@ export interface AutoWaveConfigPanelProps {
   onSave: (req: UpdatePIOConfigRequest) => Promise<PIOConfigResponse>;
   onRefresh?: () => void;
   onCancel?: () => void;
+  catalogTotalCount?: number;
+  catalogIsTruncated?: boolean;
+  knownCatalogItems?: Record<string, AvailableCatalogItem>;
+  onSearchCatalog?: (query: string) => Promise<AvailableCatalogItem[]>;
 }
 
 interface AutoWavePanelDraft {
@@ -167,6 +172,10 @@ export const AutoWaveConfigPanel: React.FC<AutoWaveConfigPanelProps> = ({
   onSave,
   onRefresh,
   onCancel,
+  catalogTotalCount,
+  catalogIsTruncated,
+  knownCatalogItems,
+  onSearchCatalog,
 }) => {
   const [draft, setDraft] = useState<AutoWavePanelDraft | null>(() =>
     ordersConfig ? createDraftFromConfig(ordersConfig) : null,
@@ -311,6 +320,10 @@ export const AutoWaveConfigPanel: React.FC<AutoWaveConfigPanelProps> = ({
     setErrorMessage(null);
     setSaveSuccess(false);
 
+    const resolvedCatalogIsTruncated = Boolean(
+      catalogIsTruncated ?? ordersConfig.catalog_is_truncated,
+    );
+
     const validationError = validateAutoWaveConfigDraft(
       {
         auto_generate_pios: draft.autoGeneratePios,
@@ -338,6 +351,10 @@ export const AutoWaveConfigPanel: React.FC<AutoWaveConfigPanelProps> = ({
         queue_exhausted_behavior: draft.queueExhaustedBehavior,
       },
       ordersConfig.available_items,
+      {
+        knownCatalogItems,
+        catalogIsTruncated: resolvedCatalogIsTruncated,
+      },
     );
 
     if (validationError) {
@@ -391,6 +408,13 @@ export const AutoWaveConfigPanel: React.FC<AutoWaveConfigPanelProps> = ({
   const hasCustomStrategy = !STRATEGY_OPTIONS.some(
     (opt) => opt.value === draft.strategyName,
   );
+  const effectiveCatalogTotalCount =
+    catalogTotalCount ??
+    ordersConfig.catalog_total_count ??
+    ordersConfig.available_items.length;
+  const effectiveCatalogIsTruncated = Boolean(
+    catalogIsTruncated ?? ordersConfig.catalog_is_truncated,
+  );
 
   return (
     <form onSubmit={handleSubmit} noValidate className="space-y-4">
@@ -414,6 +438,12 @@ export const AutoWaveConfigPanel: React.FC<AutoWaveConfigPanelProps> = ({
           </span>
           <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700/80 text-slate-300">
             Interval: {ordersConfig.order_arrival_interval_s}s
+          </span>
+          <span
+            data-testid="auto-config-catalog-skus"
+            className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700/80 text-slate-300"
+          >
+            Catalog: {effectiveCatalogTotalCount.toLocaleString()} SKUs
           </span>
           <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700/80 text-sky-300">
             Next Wave:{' '}
@@ -907,6 +937,10 @@ export const AutoWaveConfigPanel: React.FC<AutoWaveConfigPanelProps> = ({
             targetCubature={ordersConfig.target_cubature}
             minOrders={0}
             testIdPrefix="repeat-exact"
+            catalogTotalCount={effectiveCatalogTotalCount}
+            catalogIsTruncated={effectiveCatalogIsTruncated}
+            knownCatalogItems={knownCatalogItems}
+            onSearchCatalog={onSearchCatalog}
           />
         </div>
       )}
@@ -1055,6 +1089,10 @@ export const AutoWaveConfigPanel: React.FC<AutoWaveConfigPanelProps> = ({
                       targetCubature={ordersConfig.target_cubature}
                       minOrders={1}
                       testIdPrefix={`queue-wave-${waveIdx}`}
+                      catalogTotalCount={effectiveCatalogTotalCount}
+                      catalogIsTruncated={effectiveCatalogIsTruncated}
+                      knownCatalogItems={knownCatalogItems}
+                      onSearchCatalog={onSearchCatalog}
                     />
                   </div>
                 );

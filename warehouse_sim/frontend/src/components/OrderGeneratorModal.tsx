@@ -77,11 +77,15 @@ export const OrderGeneratorModal: React.FC = () => {
     generateOrders,
     activeProfileId,
     ordersConfig,
+    catalogTotalCount,
+    catalogIsTruncated,
+    knownCatalogItems,
     snapshot,
     isLoadingOrdersConfig,
     isUpdatingOrdersConfig,
     orderModalTab,
     fetchOrdersConfig,
+    searchCatalog,
     updateOrdersConfig,
   } = useSimStore();
 
@@ -283,6 +287,27 @@ export const OrderGeneratorModal: React.FC = () => {
     };
   }, [isOrderModalOpen, handleClose]);
 
+  const effectiveCatalogTotalCount =
+    catalogTotalCount > 0
+      ? catalogTotalCount
+      : (ordersConfig?.catalog_total_count ??
+        ordersConfig?.available_items.length ??
+        0);
+  const effectiveCatalogIsTruncated = Boolean(
+    catalogIsTruncated || ordersConfig?.catalog_is_truncated,
+  );
+
+  const handleSearchCatalog = useCallback(
+    async (query: string) => {
+      if (!searchCatalog) {
+        return [];
+      }
+      const res = await searchCatalog({ q: query, limit: 50 });
+      return res?.items ?? [];
+    },
+    [searchCatalog],
+  );
+
   const preview = useMemo(() => {
     const simTime = snapshot?.sim_time ?? ordersConfig?.sim_time ?? 0;
     const parsedOverrideLead =
@@ -329,6 +354,8 @@ export const OrderGeneratorModal: React.FC = () => {
         orders: exactOrders,
         availableItems: ordersConfig?.available_items ?? [],
         targetCubature: ordersConfig?.target_cubature ?? null,
+        knownCatalogItems,
+        catalogIsTruncated: effectiveCatalogIsTruncated,
       },
     });
   }, [
@@ -339,6 +366,8 @@ export const OrderGeneratorModal: React.FC = () => {
     ordersConfig?.picking_reserve_to_station_transit_s,
     ordersConfig?.available_items,
     ordersConfig?.target_cubature,
+    knownCatalogItems,
+    effectiveCatalogIsTruncated,
     manualMode,
     hasAdvancedOverrides,
     plannedStartLeadTimeS,
@@ -367,6 +396,10 @@ export const OrderGeneratorModal: React.FC = () => {
       const validationError = validateExactOrders(
         exactOrders,
         ordersConfig?.available_items,
+        {
+          knownCatalogItems,
+          catalogIsTruncated: effectiveCatalogIsTruncated,
+        },
       );
       if (validationError) {
         setErrorMessage(validationError);
@@ -633,6 +666,10 @@ export const OrderGeneratorModal: React.FC = () => {
                   }
                 }}
                 onCancel={handleClose}
+                catalogTotalCount={effectiveCatalogTotalCount}
+                catalogIsTruncated={effectiveCatalogIsTruncated}
+                knownCatalogItems={knownCatalogItems}
+                onSearchCatalog={handleSearchCatalog}
               />
             </div>
           ) : successResult ? (
@@ -1111,6 +1148,10 @@ export const OrderGeneratorModal: React.FC = () => {
                     targetCubature={ordersConfig?.target_cubature ?? null}
                     minOrders={1}
                     testIdPrefix="manual-exact"
+                    catalogTotalCount={effectiveCatalogTotalCount}
+                    catalogIsTruncated={effectiveCatalogIsTruncated}
+                    knownCatalogItems={knownCatalogItems}
+                    onSearchCatalog={handleSearchCatalog}
                   />
                 </div>
               )}
