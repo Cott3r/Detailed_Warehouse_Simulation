@@ -8,6 +8,7 @@ validation, and pack-pattern sequencing.
 from __future__ import annotations
 
 import json
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Callable, ClassVar, Iterable, Optional, Sequence, TypeVar
@@ -42,6 +43,7 @@ __all__ = [
     "ExactOrderStrategy",
     "PickingOrderGenerator",
     "sample_distribution",
+    "validate_concurrency_schedule_args",
     "UnknownPIOStrategyError",
     "IncompatibleCubatureError",
 ]
@@ -347,6 +349,67 @@ def _build_picking_order_from_pallet(
     return order, order_lines
 
 
+def validate_concurrency_schedule_args(
+    max_concurrent_orders: Optional[int],
+    stagger_gap_s: Optional[float],
+) -> tuple[Optional[int], float]:
+    """Validate and normalize optional concurrency lane scheduling arguments."""
+    if max_concurrent_orders is not None:
+        if (
+            isinstance(max_concurrent_orders, bool)
+            or not isinstance(max_concurrent_orders, int)
+            or max_concurrent_orders < 1
+        ):
+            raise ValueError("max_concurrent_orders must be an integer >= 1.")
+
+    if stagger_gap_s is None:
+        gap = 0.0
+    elif isinstance(stagger_gap_s, bool):
+        raise ValueError("stagger_gap_s must be a finite float >= 0.0.")
+    else:
+        try:
+            gap = float(stagger_gap_s)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("stagger_gap_s must be a finite float >= 0.0.") from exc
+
+    if not math.isfinite(gap) or gap < 0.0:
+        raise ValueError("stagger_gap_s must be a finite float >= 0.0.")
+    if gap == 0.0:
+        gap = 0.0
+
+    if max_concurrent_orders is None and gap > 0.0:
+        raise ValueError("stagger_gap_s > 0 requires max_concurrent_orders to be set.")
+
+    return max_concurrent_orders, gap
+
+
+def _apply_concurrency_lane_schedule(
+    generated_entries: Sequence[tuple[PickingOrder, list[PickingOrderLine], bool]],
+    base_start_time: float,
+    max_concurrent_orders: int,
+    stagger_gap_s: float,
+) -> None:
+    """Assign unpinned generated PIO pallets across virtual concurrency lanes in deterministic order."""
+    rounded_base_start = round(base_start_time, 6)
+    lanes: list[tuple[float, bool]] = [(rounded_base_start, False) for _ in range(max_concurrent_orders)]
+
+    for order, _lines, is_pinned in generated_entries:
+        if is_pinned:
+            continue
+
+        lane_idx = min(range(max_concurrent_orders), key=lambda idx: (lanes[idx][0], idx))
+        avail_t, has_assigned = lanes[lane_idx]
+        start_t = rounded_base_start if not has_assigned else round(avail_t + stagger_gap_s, 6)
+        slack_s = round(order.latest_finish_time - order.planned_finish_time, 6)
+        finish_t = round(start_t + order.estimated_duration, 6)
+        latest_t = round(finish_t + slack_s, 6)
+
+        order.planned_start_time = start_t
+        order.planned_finish_time = finish_t
+        order.latest_finish_time = latest_t
+        lanes[lane_idx] = (finish_t, True)
+
+
 @PIOStrategyRegistry.register("statistical_multi_sku")
 class StatisticalMultiSKUStrategy(BasePIOGenerationStrategy):
     """Default statistical multi-SKU PIO generation strategy.
@@ -554,13 +617,13 @@ class ExactOrderStrategy(BasePIOGenerationStrategy):
     consuming or modifying the PCG64 PRNG stream.
     """
 
-    def generate_from_specs(
+    def _generate_from_specs_with_metadata(
         self,
         context: PIOGenerationContext,
         specs: Sequence[ExactOrderSpec],
         order_offset: int = 0,
-    ) -> list[tuple[PickingOrder, list[PickingOrderLine]]]:
-        """Generate PickingOrders and PickingOrderLines from explicit ExactOrderSpec definitions."""
+    ) -> list[tuple[PickingOrder, list[PickingOrderLine], bool]]:
+        """Generate PickingOrders/Lines from ExactOrderSpecs along with explicit lead-time flag."""
         if not specs:
             return []
 
@@ -574,7 +637,7 @@ class ExactOrderStrategy(BasePIOGenerationStrategy):
         max_vol = context.target_cubature.max_load_volume_m3
         max_wt = context.target_cubature.max_weight_kg
 
-        results: list[tuple[PickingOrder, list[PickingOrderLine]]] = []
+        results: list[tuple[PickingOrder, list[PickingOrderLine], bool]] = []
         order_counter = order_offset
 
         for spec in specs:
@@ -607,6 +670,7 @@ class ExactOrderStrategy(BasePIOGenerationStrategy):
                 overflow_mode=overflow_mode,
             )
 
+            has_explicit_lead_time = spec.planned_start_lead_time_s is not None
             lead_time_s = (
                 spec.planned_start_lead_time_s
                 if spec.planned_start_lead_time_s is not None
@@ -627,9 +691,23 @@ class ExactOrderStrategy(BasePIOGenerationStrategy):
                     planned_start_lead_time_s=lead_time_s,
                     staging_slack_time_s=slack_time_s,
                 )
-                results.append((order, order_lines))
+                results.append((order, order_lines, has_explicit_lead_time))
 
         return results
+
+    def generate_from_specs(
+        self,
+        context: PIOGenerationContext,
+        specs: Sequence[ExactOrderSpec],
+        order_offset: int = 0,
+    ) -> list[tuple[PickingOrder, list[PickingOrderLine]]]:
+        """Generate PickingOrders and PickingOrderLines from explicit ExactOrderSpec definitions."""
+        return [
+            (order, order_lines)
+            for order, order_lines, _ in self._generate_from_specs_with_metadata(
+                context, specs, order_offset=order_offset
+            )
+        ]
 
     def generate_orders(
         self,
@@ -778,8 +856,12 @@ class PickingOrderGenerator:
         state_id: UUID,
         config: WarehouseConfig,
         batch_size: Optional[int] = None,
+        max_concurrent_orders: Optional[int] = None,
+        stagger_gap_s: Optional[float] = None,
     ) -> list[PickingOrder]:
         """Generates a wave of PickingOrders and persists them along with lines and event logs."""
+        max_conc, gap = validate_concurrency_schedule_args(max_concurrent_orders, stagger_gap_s)
+
         state = uow.states.get_by_id(state_id)
         if state is None:
             raise ValueError(f"SimulationState with id '{state_id}' not found.")
@@ -788,13 +870,39 @@ class PickingOrderGenerator:
             self.restore_rng_state(state.rng_state_json)
 
         context = self.build_context(uow.session, state, config)
-        generated = self.strategy.generate_orders(context, batch_size=batch_size)
+        event_extra: Optional[dict[str, Any]] = None
+
+        if max_conc is not None:
+            if isinstance(self.strategy, ExactOrderStrategy):
+                specs = self.strategy.config.exact_orders
+                if batch_size is not None:
+                    specs = specs[: max(0, int(batch_size))]
+                entries = self.strategy._generate_from_specs_with_metadata(context, specs)
+            else:
+                raw_generated = self.strategy.generate_orders(context, batch_size=batch_size)
+                entries = [(order, lines, False) for order, lines in raw_generated]
+
+            base_start_time = round(
+                context.current_sim_time + context.config.planned_start_lead_time_s, 6
+            )
+            _apply_concurrency_lane_schedule(
+                entries,
+                base_start_time=base_start_time,
+                max_concurrent_orders=max_conc,
+                stagger_gap_s=gap,
+            )
+            generated = [(order, lines) for order, lines, _ in entries]
+            event_extra = {"max_concurrent_orders": max_conc, "stagger_gap_s": gap}
+        else:
+            generated = self.strategy.generate_orders(context, batch_size=batch_size)
+
         advance_rng = not isinstance(self.strategy, ExactOrderStrategy)
         return self._persist_generated_orders(
             uow=uow,
             state=state,
             generated=generated,
             advance_rng=advance_rng,
+            event_extra=event_extra,
         )
 
     def generate_exact_orders(
@@ -803,10 +911,13 @@ class PickingOrderGenerator:
         state_id: UUID,
         config: WarehouseConfig,
         exact_orders: Sequence[ExactOrderSpec],
+        max_concurrent_orders: Optional[int] = None,
+        stagger_gap_s: Optional[float] = None,
     ) -> list[PickingOrder]:
         """Generates and persists explicit PickingOrders without perturbing statistical PRNG state."""
         if not exact_orders:
             raise ValueError("exact_orders must contain at least one ExactOrderSpec.")
+        max_conc, gap = validate_concurrency_schedule_args(max_concurrent_orders, stagger_gap_s)
 
         state = uow.states.get_by_id(state_id)
         if state is None:
@@ -814,13 +925,33 @@ class PickingOrderGenerator:
 
         context = self.build_context(uow.session, state, config)
         exact_strategy = ExactOrderStrategy(config.pio_generator, self.rng)
-        generated = exact_strategy.generate_from_specs(context, exact_orders)
+        entries = exact_strategy._generate_from_specs_with_metadata(context, exact_orders)
+
+        if max_conc is not None:
+            base_start_time = round(
+                context.current_sim_time + context.config.planned_start_lead_time_s, 6
+            )
+            _apply_concurrency_lane_schedule(
+                entries,
+                base_start_time=base_start_time,
+                max_concurrent_orders=max_conc,
+                stagger_gap_s=gap,
+            )
+            event_extra: dict[str, Any] = {
+                "mode": "exact",
+                "max_concurrent_orders": max_conc,
+                "stagger_gap_s": gap,
+            }
+        else:
+            event_extra = {"mode": "exact"}
+
+        generated = [(order, lines) for order, lines, _ in entries]
         return self._persist_generated_orders(
             uow=uow,
             state=state,
             generated=generated,
             advance_rng=False,
-            event_extra={"mode": "exact"},
+            event_extra=event_extra,
         )
 
     def generate_wave(
