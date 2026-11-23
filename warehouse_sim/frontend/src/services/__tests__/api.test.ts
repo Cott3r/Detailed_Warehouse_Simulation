@@ -308,6 +308,46 @@ describe('REST API Client (src/services/api.ts)', () => {
     );
   });
 
+  it('generateOrders serializes max_concurrent_orders and stagger_gap_s when provided', async () => {
+    const mockOrderRes: GenerateOrdersResponse = {
+      generated_count: 6,
+      pio_numbers: ['PIO-001', 'PIO-002', 'PIO-003', 'PIO-004', 'PIO-005', 'PIO-006'],
+      snapshot: mockSnapshot,
+    };
+
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => mockOrderRes,
+    });
+
+    const staggeredPayload = {
+      count: 6,
+      mode: 'statistical' as const,
+      max_concurrent_orders: 2,
+      stagger_gap_s: 15,
+    };
+
+    const res = await generateOrders('default_warehouse', staggeredPayload);
+    expect(res.generated_count).toBe(6);
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      '/api/simulation/default_warehouse/orders/generate',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify(staggeredPayload),
+      }),
+    );
+    const sentBody = JSON.parse(
+      (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0][1].body,
+    );
+    expect(sentBody).toEqual({
+      count: 6,
+      mode: 'statistical',
+      max_concurrent_orders: 2,
+      stagger_gap_s: 15,
+    });
+  });
+
   it('getOrdersConfig fetches /api/simulation/{encodedProfileId}/orders/config', async () => {
     const mockConfig: PIOConfigResponse = {
       profile_id: 'warehouse a/b',
