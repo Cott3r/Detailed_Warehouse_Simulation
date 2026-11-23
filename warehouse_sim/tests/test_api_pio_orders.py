@@ -76,6 +76,9 @@ def test_get_orders_config_404_and_initial_defaults(client: TestClient) -> None:
     assert data["remaining_exact_waves"] == 0
     # Bootstrap schedules initial PIO_WAVE_ARRIVAL at t=0.0; after stepping past t=0.0, next wave is at 180.0
     assert data["next_wave_sim_time"] == 0.0
+    assert data["picking_station_count"] == 2
+    assert data["fastest_picking_case_time_s"] == pytest.approx(8.0)
+    assert data["picking_reserve_to_station_transit_s"] == pytest.approx(20.0)
     assert data["snapshot"] is None
 
     _step(client, 1.0)
@@ -910,4 +913,173 @@ def test_yaml_profiles_exact_repeat_exact_queue_and_legacy_disable_e2e(
             "/api/simulation/yaml_legacy_disabled/orders/timeline"
         ).json()
         assert tl_legacy["total_orders"] == 0
+
+
+def test_post_orders_generate_staggered_statistical_and_exact_endpoints(
+    client: TestClient,
+) -> None:
+    """Verifies staggered statistical & exact POST /orders/generate, /orders/timeline, and 422 validation."""
+    _load_default_profile(client)
+
+    disable_resp = client.put(
+        "/api/simulation/default_warehouse/orders/config",
+        json={"auto_generate_pios": False},
+    )
+    assert disable_resp.status_code == 200, disable_resp.text
+
+    # 1. Staggered statistical batch across 2 concurrency lanes with 25s gap
+    stat_resp = client.post(
+        "/api/simulation/default_warehouse/orders/generate",
+        json={
+            "mode": "statistical",
+            "count": 4,
+            "sku_count_distribution": "FIXED",
+            "avg_items_needed": 1.0,
+            "cases_per_item_distribution": "FIXED",
+            "avg_cases_per_item": 5.0,
+            "planned_start_lead_time_s": 100.0,
+            "staging_slack_time_s": 400.0,
+            "max_concurrent_orders": 2,
+            "stagger_gap_s": 25.0,
+        },
+    )
+    assert stat_resp.status_code == 200, stat_resp.text
+    stat_data = stat_resp.json()
+    assert stat_data["generated_count"] == 4
+    stat_pios = stat_data["pio_numbers"]
+    assert len(stat_pios) == 4
+
+    stat_details = []
+    for pio in stat_pios:
+        detail_resp = client.get(f"/api/simulation/default_warehouse/entities/{pio}")
+        assert detail_resp.status_code == 200, detail_resp.text
+        stat_details.append(detail_resp.json()["general_info"])
+
+    # First 2 PIOs start at base_start=100.0; next 2 start at lane_finish + 25.0
+    assert stat_details[0]["planned_start_time"] == pytest.approx(100.0)
+    assert stat_details[1]["planned_start_time"] == pytest.approx(100.0)
+    assert stat_details[2]["planned_start_time"] == pytest.approx(
+        stat_details[0]["planned_finish_time"] + 25.0
+    )
+    assert stat_details[3]["planned_start_time"] == pytest.approx(
+        stat_details[1]["planned_finish_time"] + 25.0
+    )
+    for info in stat_details:
+        assert info["latest_finish_time"] - info["planned_finish_time"] == pytest.approx(
+            400.0
+        )
+
+    # Verify /orders/timeline returns all 4 orders with matching staggered timestamps
+    tl_stat_resp = client.get("/api/simulation/default_warehouse/orders/timeline")
+    assert tl_stat_resp.status_code == 200, tl_stat_resp.text
+    tl_stat = tl_stat_resp.json()
+    assert tl_stat["total_orders"] == 4
+    tl_by_pio = {o["pio_number"]: o for o in tl_stat["orders"]}
+    for pio, info in zip(stat_pios, stat_details):
+        assert tl_by_pio[pio]["planned_start_time"] == pytest.approx(
+            info["planned_start_time"]
+        )
+        assert tl_by_pio[pio]["planned_finish_time"] == pytest.approx(
+            info["planned_finish_time"]
+        )
+        assert tl_by_pio[pio]["latest_finish_time"] == pytest.approx(
+            info["latest_finish_time"]
+        )
+
+    # 2. Staggered exact batch: 2 unpinned + 1 pinned (lead=20s) on 1 lane with 15s gap
+    exact_resp = client.post(
+        "/api/simulation/default_warehouse/orders/generate",
+        json={
+            "mode": "exact",
+            "planned_start_lead_time_s": 100.0,
+            "staging_slack_time_s": 300.0,
+            "max_concurrent_orders": 1,
+            "stagger_gap_s": 15.0,
+            "exact_orders": [
+                {"lines": [{"item_number": "SKU-1001", "cases_needed": 3}]},
+                {
+                    "lines": [{"item_number": "SKU-1002", "cases_needed": 2}],
+                    "planned_start_lead_time_s": 20.0,
+                },
+                {"lines": [{"item_number": "SKU-1001", "cases_needed": 4}]},
+            ],
+        },
+    )
+    assert exact_resp.status_code == 200, exact_resp.text
+    exact_data = exact_resp.json()
+    assert exact_data["generated_count"] == 3
+    exact_pios = exact_data["pio_numbers"]
+    assert len(exact_pios) == 3
+
+    exact_details = [
+        client.get(f"/api/simulation/default_warehouse/entities/{pio}").json()[
+            "general_info"
+        ]
+        for pio in exact_pios
+    ]
+    unpinned_1, pinned, unpinned_2 = exact_details
+    # Unpinned #1: 3*8 + 20 = 44s -> [100.0, 144.0]
+    assert unpinned_1["planned_start_time"] == pytest.approx(100.0)
+    assert unpinned_1["planned_finish_time"] == pytest.approx(144.0)
+    assert unpinned_1["latest_finish_time"] == pytest.approx(444.0)
+    # Pinned: 2*8 + 20 = 36s -> [20.0, 56.0] (does not shift unpinned lane)
+    assert pinned["planned_start_time"] == pytest.approx(20.0)
+    assert pinned["planned_finish_time"] == pytest.approx(56.0)
+    assert pinned["latest_finish_time"] == pytest.approx(356.0)
+    # Unpinned #2: starts at 144.0 + 15.0 = 159.0, 4*8 + 20 = 52s -> [159.0, 211.0]
+    assert unpinned_2["planned_start_time"] == pytest.approx(159.0)
+    assert unpinned_2["planned_finish_time"] == pytest.approx(211.0)
+    assert unpinned_2["latest_finish_time"] == pytest.approx(511.0)
+
+    # 3. HTTP 422 validation checks for invalid concurrency/stagger payloads
+    for invalid_payload in (
+        {"max_concurrent_orders": 0},
+        {"stagger_gap_s": -1},
+        {"stagger_gap_s": 10},
+    ):
+        bad_resp = client.post(
+            "/api/simulation/default_warehouse/orders/generate",
+            json=invalid_payload,
+        )
+        assert bad_resp.status_code == 422, f"{invalid_payload} -> {bad_resp.status_code}"
+
+    # 4. Paused WebSocket client immediately receives refreshed snapshot on staggered POST /orders/generate
+    pause_resp = client.post(
+        "/api/simulation/default_warehouse/control",
+        json={"action": "pause"},
+    )
+    assert pause_resp.status_code == 200, pause_resp.text
+    assert pause_resp.json()["run_status"] == "PAUSED"
+
+    with client.websocket_connect("/ws/simulation/default_warehouse") as ws:
+        init_ws = WarehouseSnapshotPayload.model_validate(ws.receive_json())
+        assert init_ws.run_status.value == "PAUSED"
+        hos_before_ws_gen = init_ws.scp_reserve_zone.hours_of_supply
+
+        ws_gen_resp = client.post(
+            "/api/simulation/default_warehouse/orders/generate",
+            json={
+                "mode": "exact",
+                "planned_start_lead_time_s": 40.0,
+                "staging_slack_time_s": 120.0,
+                "max_concurrent_orders": 1,
+                "stagger_gap_s": 10.0,
+                "exact_orders": [
+                    {"lines": [{"item_number": "SKU-1002", "cases_needed": 150}]},
+                    {"lines": [{"item_number": "SKU-1002", "cases_needed": 150}]},
+                ],
+            },
+        )
+        assert ws_gen_resp.status_code == 200, ws_gen_resp.text
+        ws_http_snap = WarehouseSnapshotPayload.model_validate(
+            ws_gen_resp.json()["snapshot"]
+        )
+
+        ws_broadcast = WarehouseSnapshotPayload.model_validate(ws.receive_json())
+        assert ws_broadcast.mode == "LIVE"
+        assert ws_broadcast.run_status.value == "PAUSED"
+        assert ws_broadcast.scp_reserve_zone.hours_of_supply < hos_before_ws_gen
+        assert ws_broadcast.scp_reserve_zone.hours_of_supply == pytest.approx(
+            ws_http_snap.scp_reserve_zone.hours_of_supply
+        )
 
