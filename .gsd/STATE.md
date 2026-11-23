@@ -1,13 +1,13 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-23 12:26
+> **Last Updated**: 2026-11-23 14:17
 > **Milestone**: `v7.0` — Branching Checkpoints, Unified Profile/State/Checkpoint Selector & Extended Simulation Statistics (`warehouse_sim`)
 
 ## Current Position
 - **Milestone**: `v7.0` — Branching Checkpoints, Unified Profile/State/Checkpoint Selector & Extended Simulation Statistics (`warehouse_sim`)
-- **Phase**: 5 (Staggered Batch Picking Order Scheduling & Concurrency Control)
-- **Task**: Phase 5 planning complete (`01-PLAN.md`, `02-PLAN.md`, `03-PLAN.md`, `04-PLAN.md`, `05-PLAN.md`); ready for execution
-- **Status**: Ready for execution
+- **Phase**: 5 (completed)
+- **Task**: All tasks complete (Milestone `v7.0` Phases 1–5 complete)
+- **Status**: Verified
 
 ## Last Session Summary
 - Phase 1 executed across 3 waves (`3` plans, `9` tasks) and independently verified (`PASS`, `10/10` must-haves in `.gsd/phases/1/VERIFICATION.md`).
@@ -18,16 +18,14 @@
   - Live isolated FastAPI + WebSocket + Vite preview SPA smoke verification (`/`, `/statistics`, `/api/health`, `/api/profiles`, genesis `t = 0`, checkpoints, branching, `LIVE`/`REPLAY` statistics parity, WebSocket `extended_statistics`) passed with `warehouse_sim/src/data/warehouse_sim.db` unchanged.
   - Full backend `pytest` suite (`warehouse_sim/.venv/bin/pytest warehouse_sim/tests -v`): `383 passed` across all `27` test modules.
 - Added Phase 5 (`Staggered Batch Picking Order Scheduling & Concurrency Control`) to `.gsd/ROADMAP.md` and recorded design decisions in `.gsd/DECISIONS.md`.
-- Completed Phase 5 research (`.gsd/phases/5/RESEARCH.md`) and authored & `plan-checker`-verified 5 Phase 5 execution plans across 3 waves:
-  - `.gsd/phases/5/01-PLAN.md` (Wave 1, 2 tasks): Core duration-packed virtual concurrency lane scheduler in `pio_generator.py` + unit tests.
-  - `.gsd/phases/5/02-PLAN.md` (Wave 2, 3 tasks): Service facade, FastAPI schemas/routes, `SCPScheduler` progression & API/schema integration tests.
-  - `.gsd/phases/5/03-PLAN.md` (Wave 1, 2 tasks): Frontend TypeScript DTO contracts, pure schedule preview utility & unit/API serialization tests.
-  - `.gsd/phases/5/04-PLAN.md` (Wave 2, 2 tasks): `OrderGeneratorModal` Manual-tab concurrency controls, live preview, station hint & Vitest tests.
-  - `.gsd/phases/5/05-PLAN.md` (Wave 3, 2 tasks): E2E staggered batch test, frontend verify, isolated `/tmp` live smoke check & full `pytest` suite.
+- Phase 5 executed across 3 waves (`5` plans, `11` tasks) and independently verified (`PASS`, `16/16` must-haves in `.gsd/phases/5/VERIFICATION.md`):
+  - Backend duration-packed virtual concurrency lane scheduler (`pio_generator.py`), service/runner/FastAPI schemas & routes (`sim_service.py`, `runtime.py`, `schemas.py`, `routes.py`), and frontend `warehouse.ts` / `orderSchedulePreview.ts` / `OrderGeneratorModal.tsx` controls & live preview.
+  - Frontend verification (`npm --prefix warehouse_sim/frontend run verify`): `tsc --noEmit` (`0` errors), `vitest run` (`25` test files, `342` tests passed), `vite build` (`1526` modules transformed).
+  - Live isolated FastAPI + WebSocket + Vite preview SPA smoke verification against `/tmp` DB passed with `warehouse_sim/src/data/warehouse_sim.db*` unchanged.
+  - Full backend `pytest` suite (`warehouse_sim/.venv/bin/pytest warehouse_sim/tests -v`): `401 passed` across all `27` test modules.
 
 ## In-Progress Work
-- None (Phase 5 plans verified and ready for execution).
-- Tests status: ready for `/execute 5`.
+- None (Milestone `v7.0` Phases 1–5 complete and verified).
 
 ## Blockers
 - None.
@@ -40,8 +38,8 @@
 - **Digest backward compatibility**: Exclude `parent_state_id` and `parent_checkpoint_id` from `compute_state_digest` and provide defaults on all new model/DTO columns so existing tests pass without modification.
 
 ### Files of Interest
-- `.gsd/phases/4/01-SUMMARY.md`..`05-SUMMARY.md` & `.gsd/phases/4/VERIFICATION.md`: Phase 4 execution summaries and independent verification report (`12/12` must-haves).
-- `warehouse_sim/frontend/src/utils/statistics.ts`, `warehouse_sim/frontend/src/store/useSimStore.ts`, `warehouse_sim/frontend/src/components/statistics/StatisticsLineChart.tsx`, `warehouse_sim/frontend/src/components/statistics/SkuFilterBar.tsx`, `warehouse_sim/frontend/src/pages/StatisticsPage.tsx`, `warehouse_sim/frontend/src/components/WarehouseMap.tsx`, `warehouse_sim/frontend/src/components/ControlHeader.tsx`, `warehouse_sim/frontend/src/App.tsx`: Phase 4 implementation files.
+- `.gsd/phases/5/01-SUMMARY.md`..`05-SUMMARY.md` & `.gsd/phases/5/VERIFICATION.md`: Phase 5 execution summaries and independent verification report (`16/16` must-haves).
+- `warehouse_sim/src/generators/pio_generator.py`, `warehouse_sim/src/services/sim_service.py`, `warehouse_sim/backend/schemas.py`, `warehouse_sim/backend/runtime.py`, `warehouse_sim/backend/routes.py`, `warehouse_sim/frontend/src/types/warehouse.ts`, `warehouse_sim/frontend/src/utils/orderSchedulePreview.ts`, `warehouse_sim/frontend/src/components/OrderGeneratorModal.tsx`: Phase 5 implementation files.
 
 ## Next Steps
-1. Run `/execute 5` to execute Phase 5 plans.
+1. All Milestone `v7.0` phases (`1`–`5`) are complete and verified — archive Milestone `v7.0` or add/plan a new phase/milestone when ready.
