@@ -197,8 +197,8 @@ def test_ws_corridor_lane_telemetry_and_high_speed_toggle(client: TestClient) ->
     with client.websocket_connect("/ws/simulation/default_warehouse") as ws:
         try:
             initial = WarehouseSnapshotPayload.model_validate(ws.receive_json())
-            assert initial.corridors[CorridorId.CORRIDOR_B].lane_count == 3
-            assert initial.corridors[CorridorId.CORRIDOR_C].lane_count == 2
+            assert initial.corridors[CorridorId.CORRIDOR_B].lane_count == 10
+            assert initial.corridors[CorridorId.CORRIDOR_C].lane_count == 4
             assert initial.corridors[CorridorId.CORRIDOR_A_FORWARD].lane_count is None
             assert initial.corridors[CorridorId.CORRIDOR_A_RETURN].lane_count is None
             assert initial.corridors[CorridorId.CORRIDOR_D].lane_count is None

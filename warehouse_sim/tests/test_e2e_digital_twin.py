@@ -63,8 +63,8 @@ def test_e2e_10000x_streaming_and_cadence(client: TestClient) -> None:
 
                 snap = json.loads(raw_text)
                 corridors = snap.get("corridors", {})
-                assert corridors["CORRIDOR_B"]["lane_count"] == 3
-                assert corridors["CORRIDOR_C"]["lane_count"] == 2
+                assert corridors["CORRIDOR_B"]["lane_count"] == 10
+                assert corridors["CORRIDOR_C"]["lane_count"] == 4
                 for cid, cdata in corridors.items():
                     transit_lus = cdata.get("in_transit_lus", [])
                     lane_count = cdata.get("lane_count")
@@ -509,8 +509,8 @@ def test_e2e_v3_corridor_lanes_zones_and_order_timeline(client: TestClient) -> N
         state = state_resp.json()
 
         corridors = state["corridors"]
-        assert corridors["CORRIDOR_B"]["lane_count"] == 3
-        assert corridors["CORRIDOR_C"]["lane_count"] == 2
+        assert corridors["CORRIDOR_B"]["lane_count"] == 10
+        assert corridors["CORRIDOR_C"]["lane_count"] == 4
 
         for cid in ("CORRIDOR_B", "CORRIDOR_C"):
             cdata = corridors[cid]

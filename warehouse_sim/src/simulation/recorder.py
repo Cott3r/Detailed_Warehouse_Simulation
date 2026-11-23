@@ -1494,12 +1494,17 @@ class MovementRecorder:
             try:
                 cfg_dict = yaml.safe_load(profile.config_yaml) or {}
                 stations_cfg = cfg_dict.get("stations", {})
-                r_robot = stations_cfg.get("repacking_robot", {}).get("count", 0)
-                r_worker = stations_cfg.get("repacking_worker", {}).get("count", 0)
-                if r_robot + r_worker > 0:
-                    corridor_b_lanes = r_robot + r_worker
-
                 transport_cfg = cfg_dict.get("transport", {})
+
+                b_paths = transport_cfg.get("corridor_b_paths")
+                if b_paths is not None:
+                    corridor_b_lanes = int(b_paths)
+                else:
+                    r_robot = stations_cfg.get("repacking_robot", {}).get("count", 0)
+                    r_worker = stations_cfg.get("repacking_worker", {}).get("count", 0)
+                    if r_robot + r_worker > 0:
+                        corridor_b_lanes = r_robot + r_worker
+
                 c_paths = transport_cfg.get("corridor_c_paths")
                 if c_paths is not None:
                     corridor_c_lanes = int(c_paths)

@@ -216,8 +216,10 @@ def test_reference_profiles_default_warehouse():
     assert cfg.stations.repacking_robot.count == 2
     assert cfg.stations.repacking_worker.count == 1
     assert cfg.stations.picking_robot.count == 2
-    assert cfg.corridor_b_paths == 3
-    assert cfg.corridor_c_paths == 2
+    assert cfg.transport.corridor_b_paths == 10
+    assert cfg.corridor_b_paths == 10
+    assert cfg.transport.corridor_c_paths == 4
+    assert cfg.corridor_c_paths == 4
     assert len(cfg.items) == 8
     # Verify initial reserve sum <= max trays
     assert sum(item.initial_picking_reserve_cases for item in cfg.items) <= cfg.storage.picking_reserve_max_trays
@@ -231,6 +233,8 @@ def test_reference_profiles_default_warehouse_zero_reserve():
     assert zero_cfg.storage == base_cfg.storage
     assert zero_cfg.stations == base_cfg.stations
     assert zero_cfg.transport == base_cfg.transport
+    assert zero_cfg.corridor_b_paths == 10
+    assert zero_cfg.corridor_c_paths == 4
     assert zero_cfg.loading_aids == base_cfg.loading_aids
     assert zero_cfg.cubatures == base_cfg.cubatures
     assert zero_cfg.pio_generator == base_cfg.pio_generator
@@ -255,6 +259,34 @@ def test_reference_profiles_high_throughput_warehouse():
     assert len(cfg.items) == 18
     # Verify initial reserve sum <= max trays
     assert sum(item.initial_picking_reserve_cases for item in cfg.items) <= cfg.storage.picking_reserve_max_trays
+
+
+def test_corridor_b_paths_default_fallback():
+    cfg_dict = make_valid_config_dict()
+    assert "corridor_b_paths" not in cfg_dict["transport"]
+    cfg = WarehouseConfig.model_validate(cfg_dict)
+    expected = cfg.stations.repacking_robot.count + cfg.stations.repacking_worker.count
+    assert cfg.transport.corridor_b_paths == expected
+    assert cfg.corridor_b_paths == expected
+
+
+def test_corridor_b_paths_explicit_override():
+    cfg_dict = make_valid_config_dict()
+    cfg_dict["transport"]["corridor_b_paths"] = 10
+    cfg = WarehouseConfig.model_validate(cfg_dict)
+    assert cfg.transport.corridor_b_paths == 10
+    assert cfg.corridor_b_paths == 10
+
+
+def test_corridor_b_paths_invalid_raises():
+    cfg_dict = make_valid_config_dict()
+    cfg_dict["transport"]["corridor_b_paths"] = 0
+    with pytest.raises(ValidationError):
+        WarehouseConfig.model_validate(cfg_dict)
+
+    cfg_dict["transport"]["corridor_b_paths"] = -1
+    with pytest.raises(ValidationError):
+        WarehouseConfig.model_validate(cfg_dict)
 
 
 def test_corridor_c_paths_default_fallback():

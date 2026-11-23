@@ -340,6 +340,7 @@ def test_corridor_parallel_lanes_cross_speed_determinism():
     config = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
     config.stations.repacking_robot.count = 1
     config.stations.repacking_worker.count = 1
+    config.transport.corridor_b_paths = 2
     assert config.corridor_b_paths == 2
     config.transport.repacking_to_picking_reserve_s = 15.0
 
@@ -461,6 +462,7 @@ def test_corridor_queuing_checkpoint_and_rewind():
     config = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
     config.stations.repacking_robot.count = 1
     config.stations.repacking_worker.count = 1
+    config.transport.corridor_b_paths = 2
     assert config.corridor_b_paths == 2
     config.transport.repacking_to_picking_reserve_s = 15.0
 
@@ -880,6 +882,7 @@ def test_corridor_b_and_c_concurrent_queuing_rewind():
     config.stations.repacking_robot.count = 1
     config.stations.repacking_worker.count = 1
     config.stations.picking_robot.count = 2
+    config.transport.corridor_b_paths = 2
     config.transport.corridor_c_paths = 2
     config.transport.repacking_to_picking_reserve_s = 15.0
     config.transport.picking_reserve_to_picking_s = 15.0

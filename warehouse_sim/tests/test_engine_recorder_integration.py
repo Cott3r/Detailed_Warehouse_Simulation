@@ -264,6 +264,7 @@ def test_rewind_during_corridor_queuing_preserves_movement_log_lane_integrity(te
     """Verify that rewinding during active corridor queuing prunes future logs, reopens in-transit intervals while preserving lane_index, and re-running produces identical MovementLog rows."""
     default_config.stations.repacking_robot.count = 1
     default_config.stations.repacking_worker.count = 1
+    default_config.transport.corridor_b_paths = 2
     assert default_config.corridor_b_paths == 2
     default_config.transport.repacking_to_picking_reserve_s = 15.0
 

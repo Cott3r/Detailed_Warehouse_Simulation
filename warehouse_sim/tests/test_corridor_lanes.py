@@ -40,7 +40,7 @@ def db() -> DatabaseManager:
 
 @pytest.fixture
 def default_config():
-    """Provides default warehouse config with 2 repacking robots + 1 worker = 3 lanes in Corridor B, 2 picking robots = 2 lanes in Corridor C."""
+    """Provides default warehouse config (corridor_b_paths=10, corridor_c_paths=4)."""
     cfg = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
     return cfg
 
@@ -49,6 +49,7 @@ def test_corridor_b_capacity_and_queuing(db: DatabaseManager, default_config):
     """Corridor B strictly limits in-transit LUs to 3 lanes (2 robots + 1 worker), queues excess in FIFO order, and releases sequentially upon arrival."""
     default_config.stations.repacking_robot.count = 2
     default_config.stations.repacking_worker.count = 1
+    default_config.transport.corridor_b_paths = 3
     assert default_config.corridor_b_paths == 3
     default_config.transport.repacking_to_picking_reserve_s = 15.0
     default_config.storage.picking_reserve_max_trays = 120
@@ -384,6 +385,7 @@ def test_corridor_lanes_1_lu_per_lane_invariant(db: DatabaseManager, default_con
     default_config.stations.repacking_robot.count = 2
     default_config.stations.repacking_worker.count = 1
     default_config.stations.picking_robot.count = 2
+    default_config.transport.corridor_b_paths = 3
     default_config.transport.corridor_c_paths = 2
     assert default_config.corridor_b_paths == 3
     assert default_config.corridor_c_paths == 2
@@ -558,10 +560,103 @@ def test_corridor_c_paths_custom_override(db: DatabaseManager, default_config):
         assert in_progress_5th[0].lane_index in {0, 1, 2, 3}
 
 
+def test_corridor_b_paths_custom_override(db: DatabaseManager, default_config):
+    """Configuring corridor_b_paths: 10 (overriding total_repacking_stations == 3) provisions 10 lanes allowing 10 simultaneous transits before queuing."""
+    default_config.stations.repacking_robot.count = 2
+    default_config.stations.repacking_worker.count = 1
+    default_config.transport.corridor_b_paths = 10
+    assert default_config.corridor_b_paths == 10
+    default_config.transport.repacking_to_picking_reserve_s = 15.0
+
+    with db.unit_of_work() as uow:
+        state = initialize_state_from_config(
+            uow=uow,
+            profile_name="default",
+            state_name="test_corridor_b_override",
+            config=default_config,
+            master_seed=42,
+        )
+        state_id = state.id
+
+        repacking_stations = uow.stations.get_stations(state_id, StationType.REPACKING)
+        repacking_station = repacking_stations[0]
+
+        loading_aids = uow.inventory.get_loading_aids(state_id)
+        tray_aid = next(la for la in loading_aids if la.aid_type == LoadingAidType.TRAY)
+        cubatures = uow.inventory.get_cubatures(state_id)
+        tray_cub = next(c for c in cubatures if c.loading_aid_id == tray_aid.id)
+
+        trays = []
+        for i in range(11):
+            tid, tseq = uow.states.generate_deterministic_id(state, "TRY")
+            tr = LoadingUnit(
+                id=tid,
+                state_id=state_id,
+                lu_barcode=f"TRY-B10-{tseq:06d}",
+                loading_aid_id=tray_aid.id,
+                cubature_id=tray_cub.id,
+                current_station_id=repacking_station.id,
+            )
+            uow.inventory.save_loading_unit(tr)
+            trays.append(tr)
+
+    engine = SCPEngine(state_id=state_id, config=default_config, db=db, auto_generate_pios=False)
+    engine.events.clear()
+
+    tpos = []
+    with db.unit_of_work() as uow:
+        state = uow.states.get_by_id(state_id)
+        for i, tr in enumerate(trays):
+            t_id, t_seq = uow.states.generate_deterministic_id(state, "TPO")
+            tpo = TransportOrder(
+                id=t_id,
+                state_id=state_id,
+                tpo_number=f"TPO-B10-{t_seq:06d}",
+                status=OrderStatus.PLANNED,
+                priority=20 + i,
+                lu_id=tr.id,
+                source_zone=repacking_station.station_code,
+                target_zone=StorageAreaType.PICKING_RESERVE.value,
+                transit_duration_s=15.0,
+                release_time=10.0,
+                start_time=None,
+                arrival_time=None,
+            )
+            uow.orders.save_transport_order(tpo)
+            tpos.append(tpo)
+            engine._dispatch_or_queue_corridor_tpo(uow, state, tpo, tr, CorridorId.CORRIDOR_B, 10.0)
+
+    recorder = MovementRecorder()
+    with db.unit_of_work() as uow:
+        orders = [uow.session.get(TransportOrder, t.id) for t in tpos]
+        in_progress = [t for t in orders if t.status == OrderStatus.IN_PROGRESS]
+        waiting = [t for t in orders if t.status == OrderStatus.WAITING_FOR_TRANSPORT]
+
+        assert len(in_progress) == 10
+        assert {t.lane_index for t in in_progress} == set(range(10))
+        assert len(waiting) == 1
+        assert waiting[0].lane_index is None
+
+        snap = recorder.reconstruct_snapshot_at(uow, state_id, target_sim_time=15.0, mode="LIVE")
+        corr_b = snap.corridors[CorridorId.CORRIDOR_B]
+        assert corr_b.lane_count == 10
+        assert corr_b.queued_count == 1
+
+    engine.run_slice(25.0)
+    with db.unit_of_work() as uow:
+        orders = [uow.session.get(TransportOrder, t.id) for t in tpos]
+        completed = [t for t in orders if t.status == OrderStatus.COMPLETED]
+        in_progress_11th = [t for t in orders if t.status == OrderStatus.IN_PROGRESS]
+        assert len(completed) == 10
+        assert len(in_progress_11th) == 1
+        assert in_progress_11th[0].lane_index in set(range(10))
+
+
 def test_corridor_snapshot_reconstruction_with_lanes_and_queues(db: DatabaseManager, default_config):
     """During active queuing in Corridor B, MovementRecorder.reconstruct_snapshot_at carries lane_index on InTransitLU and get_corridor_queued_count returns exact queue depth."""
     default_config.stations.repacking_robot.count = 1
     default_config.stations.repacking_worker.count = 1
+    default_config.transport.corridor_b_paths = 2
     assert default_config.corridor_b_paths == 2
     default_config.transport.repacking_to_picking_reserve_s = 15.0
 

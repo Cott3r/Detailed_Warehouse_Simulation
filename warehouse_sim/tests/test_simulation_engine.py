@@ -674,6 +674,7 @@ def test_corridor_b_parallel_lane_allocation_and_queuing(db: DatabaseManager, de
     # Ensure corridor_b_paths is 2
     default_config.stations.repacking_robot.count = 1
     default_config.stations.repacking_worker.count = 1
+    default_config.transport.corridor_b_paths = 2
     assert default_config.corridor_b_paths == 2
 
     with db.unit_of_work() as uow:

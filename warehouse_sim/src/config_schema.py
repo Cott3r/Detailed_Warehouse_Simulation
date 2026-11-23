@@ -84,6 +84,11 @@ class TransportDurationsConfig(BaseModel):
     repacking_to_picking_reserve_s: float = Field(..., gt=0.0)
     picking_reserve_to_picking_s: float = Field(..., gt=0.0)
     picking_to_shipping_buffer_s: float = Field(..., gt=0.0)
+    corridor_b_paths: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Number of parallel movement paths for Corridor B (Repacking -> Picking Reserve). Defaults to total repacking stations.",
+    )
     corridor_c_paths: Optional[int] = Field(
         default=None,
         ge=1,
@@ -365,7 +370,9 @@ class WarehouseConfig(BaseModel):
                             f"PKV '{pkv.version_code}' has robot_depalletizable == False"
                         )
 
-        # 7. Default corridor_c_paths to picking_robot.count if omitted
+        # 7. Default corridor_b_paths and corridor_c_paths to station counts if omitted
+        if self.transport.corridor_b_paths is None:
+            self.transport.corridor_b_paths = self.stations.total_repacking_stations
         if self.transport.corridor_c_paths is None:
             self.transport.corridor_c_paths = self.stations.picking_robot.count
 
@@ -373,7 +380,7 @@ class WarehouseConfig(BaseModel):
 
     @property
     def corridor_b_paths(self) -> int:
-        return self.stations.total_repacking_stations
+        return self.transport.corridor_b_paths or self.stations.total_repacking_stations
 
     @property
     def corridor_c_paths(self) -> int:

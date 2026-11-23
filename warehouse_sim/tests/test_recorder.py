@@ -1011,6 +1011,45 @@ def test_reconstruct_snapshot_corridor_lane_counts(db: DatabaseManager, base_set
         assert snapshot.corridors[CorridorId.CORRIDOR_D].lane_count is None
 
 
+def test_reconstruct_snapshot_corridor_lane_counts_explicit_config(db: DatabaseManager, base_setup: dict):
+    """Verify reconstruct_snapshot_at honors explicit transport.corridor_b_paths and corridor_c_paths from profile.config_yaml."""
+    recorder = MovementRecorder()
+    state = base_setup["state"]
+
+    with db.unit_of_work() as uow:
+        profile = uow.profiles.get_by_id(state.profile_id)
+        assert profile is not None
+        profile.config_yaml = """
+storage:
+  picking_reserve_max_trays: 100
+  target_hours_of_supply: 2.0
+stations:
+  repacking_robot:
+    count: 1
+    operator_type: ROBOT
+    time_per_layer_s: 15.0
+  repacking_worker:
+    count: 1
+    operator_type: WORKER
+    time_per_layer_s: 20.0
+  picking_robot:
+    count: 1
+    operator_type: ROBOT
+    time_per_case_s: 5.0
+transport:
+  corridor_b_paths: 10
+  corridor_c_paths: 4
+"""
+        uow.profiles.save(profile)
+
+        snapshot = recorder.reconstruct_snapshot_at(uow, state.id, target_sim_time=50.0)
+        assert snapshot.corridors[CorridorId.CORRIDOR_B].lane_count == 10
+        assert snapshot.corridors[CorridorId.CORRIDOR_C].lane_count == 4
+        assert snapshot.corridors[CorridorId.CORRIDOR_A_FORWARD].lane_count is None
+        assert snapshot.corridors[CorridorId.CORRIDOR_A_RETURN].lane_count is None
+        assert snapshot.corridors[CorridorId.CORRIDOR_D].lane_count is None
+
+
 def test_reconstruct_snapshot_queued_lus_and_fifo_order(db: DatabaseManager, base_setup: dict):
     """Verify queued_count matches get_corridor_queued_count exactly and queued_lus are ordered by (release_time, priority, tpo_number)."""
     recorder = MovementRecorder()
