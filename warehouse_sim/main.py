@@ -20,7 +20,7 @@ from rich import box
 from rich.console import Console
 from rich.table import Table
 
-from warehouse_sim.src.models import CheckpointType, SimulationRunStatus
+from warehouse_sim.src.models import CheckpointType, DomainError, SimulationRunStatus
 from warehouse_sim.src.services.sim_service import (
     CheckpointSummaryDTO,
     SimulationManager,
@@ -344,6 +344,60 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Execute automated multi-profile verification sequence",
     )
+    parser.add_argument(
+        "--export-yaml",
+        type=str,
+        default=None,
+        help="Path to write the Section 5.1 repacking optimization .yaml file",
+    )
+    parser.add_argument(
+        "--export-sim-time",
+        type=float,
+        default=None,
+        help="Optional point-in-time simulation timestamp in seconds to export (uses live sim_time when omitted)",
+    )
+    parser.add_argument(
+        "--t-bucket-duration",
+        type=float,
+        default=15.0,
+        help="Planning bucket duration in minutes (default: 15.0)",
+    )
+    parser.add_argument(
+        "--t-max",
+        type=int,
+        default=4,
+        help="Number of discrete planning time buckets (default: 4)",
+    )
+    parser.add_argument(
+        "--safety-limit",
+        type=int,
+        default=None,
+        help="Optional Picking Reserve soft safety limit S_lim override",
+    )
+    parser.add_argument(
+        "--max-station-spread",
+        type=int,
+        default=None,
+        help="Optional max active repacking station spread Z_delta override",
+    )
+    parser.add_argument(
+        "--solver-strategy",
+        type=str,
+        default="MILP",
+        help="Solver strategy metadata string (default: MILP)",
+    )
+    parser.add_argument(
+        "--time-limit-seconds",
+        type=float,
+        default=60.0,
+        help="Solver execution timeout metadata in seconds (default: 60.0)",
+    )
+    parser.add_argument(
+        "--strict-deadline-mode",
+        action="store_true",
+        default=False,
+        help="Enable strict_deadline_mode: true in the exported policy block",
+    )
     return parser
 
 
@@ -361,9 +415,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         console.print(f"[red]Error: --speed must be between 0.1 and 10000.0, got {args.speed}[/red]")
         return 1
 
-    if args.duration <= 0.0:
-        console.print(f"[red]Error: --duration must be greater than 0, got {args.duration}[/red]")
-        return 1
+    if args.export_yaml is None:
+        if args.duration <= 0.0:
+            console.print(f"[red]Error: --duration must be greater than 0, got {args.duration}[/red]")
+            return 1
+    else:
+        if args.duration < 0.0:
+            console.print(f"[red]Error: --duration must be non-negative when --export-yaml is used, got {args.duration}[/red]")
+            return 1
 
     config_path = resolve_config_path(args.config)
     if not config_path.is_file():
@@ -390,14 +449,39 @@ def main(argv: Optional[List[str]] = None) -> int:
     register_signal_handlers(sim_manager, console)
     sim_manager.set_speed(args.speed)
 
-    console.print(f"[cyan]Advancing simulation for {args.duration:.1f} simulated seconds at {args.speed:.1f}x speed...[/cyan]")
-    metrics = sim_manager.step(args.duration)
+    if args.duration > 0.0:
+        console.print(
+            f"[cyan]Advancing simulation for {args.duration:.1f} simulated seconds at {args.speed:.1f}x speed...[/cyan]"
+        )
+        metrics = sim_manager.step(args.duration)
+        render_telemetry_table(metrics, console)
+        sim_manager.pause()
+        ckpt = sim_manager.save_state("run_complete")
+        console.print(f"[bold green]Simulation run complete. Checkpoint '{ckpt.checkpoint_name}' saved.[/bold green]")
+    else:
+        metrics = sim_manager.get_metrics()
+        render_telemetry_table(metrics, console)
 
-    render_telemetry_table(metrics, console)
+    if args.export_yaml is not None:
+        try:
+            yaml_content = sim_manager.export_repacking_optimization_yaml(
+                sim_time=args.export_sim_time,
+                t_bucket_duration=args.t_bucket_duration,
+                t_max=args.t_max,
+                safety_limit_s_lim=args.safety_limit,
+                max_station_spread_z_delta=args.max_station_spread,
+                solver_strategy=args.solver_strategy,
+                time_limit_seconds=args.time_limit_seconds,
+                strict_deadline_mode=args.strict_deadline_mode,
+            )
+        except (ValueError, DomainError) as exc:
+            console.print(f"[red]Error exporting YAML: {exc}[/red]")
+            return 1
 
-    sim_manager.pause()
-    ckpt = sim_manager.save_state("run_complete")
-    console.print(f"[bold green]Simulation run complete. Checkpoint '{ckpt.checkpoint_name}' saved.[/bold green]")
+        export_path = Path(args.export_yaml).resolve()
+        export_path.parent.mkdir(parents=True, exist_ok=True)
+        export_path.write_text(yaml_content, encoding="utf-8")
+        console.print(f"[bold green]Exported Section 5.1 repacking optimization YAML to {export_path}[/bold green]")
 
     return 0
 
