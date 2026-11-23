@@ -16,6 +16,7 @@ from uuid import UUID, uuid5
 
 import numpy as np
 
+from sqlalchemy import func
 from sqlmodel import Session, select
 
 from warehouse_sim.src.config_schema import ExactOrderSpec, PIOGeneratorConfig, WarehouseConfig
@@ -64,6 +65,8 @@ class PIOGenerationContext:
     target_loading_aid: LoadingAid
     fastest_picking_case_time_s: float
     picking_reserve_to_station_transit_s: float
+    context_pre_sorted: bool = False
+    context_validated: bool = False
 
 
 def sample_distribution(
@@ -442,17 +445,24 @@ class StatisticalMultiSKUStrategy(BasePIOGenerationStrategy):
         batch_size: Optional[int] = None,
         order_offset: int = 0,
     ) -> list[tuple[PickingOrder, list[PickingOrderLine]]]:
-        self._validate_cubature(context)
+        if not context.context_validated:
+            self._validate_cubature(context)
 
-        # Canonical sorting: items by item_number ASC, PKVs by version_code ASC
-        sorted_items = sorted(context.available_items, key=lambda it: it.item_number)
-        if not sorted_items:
-            return []
+        if context.context_pre_sorted:
+            sorted_items = context.available_items
+            if not sorted_items:
+                return []
+            sorted_pkvs_by_item_id = context.pkvs_by_item_id
+        else:
+            # Canonical sorting: items by item_number ASC, PKVs by version_code ASC
+            sorted_items = sorted(context.available_items, key=lambda it: it.item_number)
+            if not sorted_items:
+                return []
 
-        sorted_pkvs_by_item_id = {
-            item.id: sorted(context.pkvs_by_item_id.get(item.id, []), key=lambda p: p.version_code)
-            for item in sorted_items
-        }
+            sorted_pkvs_by_item_id = {
+                item.id: sorted(context.pkvs_by_item_id.get(item.id, []), key=lambda p: p.version_code)
+                for item in sorted_items
+            }
 
         # Wave sizing: explicit batch_size > auto_wave_batch_size > simultaneous_items_picked heuristic
         if batch_size is None:
@@ -535,6 +545,12 @@ class ABCVelocityWeightedStrategy(StatisticalMultiSKUStrategy):
     ABC class weights (default: A=70%, B=20%, C=10%) with optional seasonal multipliers.
     """
 
+    def __init__(self, config: PIOGeneratorConfig, rng: np.random.Generator) -> None:
+        super().__init__(config, rng)
+        self._item_probs_cache: dict[
+            tuple[int, int, str, str], tuple[list[Item], np.ndarray]
+        ] = {}
+
     def _compute_item_probabilities(
         self,
         sorted_items: list[Item],
@@ -599,7 +615,26 @@ class ABCVelocityWeightedStrategy(StatisticalMultiSKUStrategy):
         sorted_items: list[Item],
         sku_count: int,
     ) -> list[Item]:
-        item_probs = self._compute_item_probabilities(sorted_items)
+        cache = getattr(self, "_item_probs_cache", None)
+        if cache is None:
+            cache = {}
+            self._item_probs_cache = cache
+
+        cache_key = (
+            id(sorted_items),
+            len(sorted_items),
+            repr(self.config.custom_options.get("abc_weights")),
+            repr(self.config.custom_options.get("seasonal_multiplier")),
+        )
+        cached_entry = cache.get(cache_key)
+        if cached_entry is not None and cached_entry[0] is sorted_items:
+            item_probs = cached_entry[1]
+        else:
+            item_probs = self._compute_item_probabilities(sorted_items)
+            if len(cache) >= 8:
+                cache.pop(next(iter(cache)))
+            cache[cache_key] = (sorted_items, item_probs)
+
         chosen_indices = self.rng.choice(
             len(sorted_items),
             size=sku_count,
@@ -735,6 +770,26 @@ class PickingOrderGenerator:
     ) -> None:
         self.config = config
         self.strategy: BasePIOGenerationStrategy = PIOStrategyRegistry.create(config, rng)
+        self._catalog_cache: dict[
+            tuple[UUID, str, int, int],
+            tuple[
+                list[Item],
+                dict[UUID, list[PackagingVersion]],
+                LoadingUnitCubature,
+                LoadingAid,
+            ],
+        ] = {}
+        self._validated_cubature_keys: set[tuple[UUID, UUID, int, int]] = set()
+
+    @staticmethod
+    def _get_db_bind_id(session: Session) -> int:
+        bind = session.get_bind()
+        return id(bind) if bind is not None else 0
+
+    def invalidate_catalog_cache(self) -> None:
+        """Clear cached catalog items, PKVs, cubatures, and validation flags."""
+        self._catalog_cache.clear()
+        self._validated_cubature_keys.clear()
 
     @property
     def rng(self) -> np.random.Generator:
@@ -756,28 +811,61 @@ class PickingOrderGenerator:
         config: WarehouseConfig,
     ) -> PIOGenerationContext:
         """Constructs an immutable PIOGenerationContext snapshot from database state."""
-        items = list(session.exec(select(Item).where(Item.state_id == state.id)).all())
-        pkvs = list(session.exec(select(PackagingVersion).where(PackagingVersion.state_id == state.id)).all())
-        pkvs_by_item_id: dict[UUID, list[PackagingVersion]] = {}
-        for pkv in pkvs:
-            pkvs_by_item_id.setdefault(pkv.item_id, []).append(pkv)
-
         target_cub_name = config.pio_generator.target_outbound_cubature
-        target_cubature = session.exec(
-            select(LoadingUnitCubature).where(
-                LoadingUnitCubature.state_id == state.id,
-                LoadingUnitCubature.name == target_cub_name,
-            )
-        ).first()
-        if target_cubature is None:
-            raise ValueError(f"Target cubature '{target_cub_name}' not found for state {state.id}")
+        item_count = int(
+            session.scalar(select(func.count(Item.id)).where(Item.state_id == state.id)) or 0
+        )
+        db_bind_id = self._get_db_bind_id(session)
+        cache_key = (state.id, target_cub_name, item_count, db_bind_id)
 
-        target_loading_aid = session.get(LoadingAid, target_cubature.loading_aid_id)
-        if target_loading_aid is None:
-            raise ValueError(
-                f"Loading aid {target_cubature.loading_aid_id} for cubature '{target_cub_name}' "
-                f"not found for state {state.id}"
+        cached = self._catalog_cache.get(cache_key)
+        if cached is not None:
+            sorted_items, sorted_pkvs_by_item_id, target_cubature, target_loading_aid = cached
+        else:
+            items = list(session.exec(select(Item).where(Item.state_id == state.id)).all())
+            pkvs = list(
+                session.exec(
+                    select(PackagingVersion).where(PackagingVersion.state_id == state.id)
+                ).all()
             )
+            raw_pkvs_by_item_id: dict[UUID, list[PackagingVersion]] = {}
+            for pkv in pkvs:
+                raw_pkvs_by_item_id.setdefault(pkv.item_id, []).append(pkv)
+
+            sorted_items = sorted(items, key=lambda it: it.item_number)
+            sorted_pkvs_by_item_id = {
+                it.id: sorted(raw_pkvs_by_item_id.get(it.id, []), key=lambda p: p.version_code)
+                for it in sorted_items
+            }
+
+            target_cubature = session.exec(
+                select(LoadingUnitCubature).where(
+                    LoadingUnitCubature.state_id == state.id,
+                    LoadingUnitCubature.name == target_cub_name,
+                )
+            ).first()
+            if target_cubature is None:
+                raise ValueError(
+                    f"Target cubature '{target_cub_name}' not found for state {state.id}"
+                )
+
+            target_loading_aid = session.get(LoadingAid, target_cubature.loading_aid_id)
+            if target_loading_aid is None:
+                raise ValueError(
+                    f"Loading aid {target_cubature.loading_aid_id} for cubature '{target_cub_name}' "
+                    f"not found for state {state.id}"
+                )
+
+            if not getattr(session, "expire_on_commit", False):
+                self._catalog_cache[cache_key] = (
+                    sorted_items,
+                    sorted_pkvs_by_item_id,
+                    target_cubature,
+                    target_loading_aid,
+                )
+
+        val_key = (state.id, target_cubature.id, item_count, db_bind_id)
+        context_validated = val_key in self._validated_cubature_keys
 
         fastest_picking_case_time_s = config.stations.picking_robot.time_per_case_s
         picking_reserve_to_station_transit_s = config.transport.picking_reserve_to_picking_s
@@ -786,12 +874,14 @@ class PickingOrderGenerator:
             state_id=state.id,
             current_sim_time=state.sim_time,
             config=config.pio_generator,
-            available_items=items,
-            pkvs_by_item_id=pkvs_by_item_id,
+            available_items=sorted_items,
+            pkvs_by_item_id=sorted_pkvs_by_item_id,
             target_cubature=target_cubature,
             target_loading_aid=target_loading_aid,
             fastest_picking_case_time_s=fastest_picking_case_time_s,
             picking_reserve_to_station_transit_s=picking_reserve_to_station_transit_s,
+            context_pre_sorted=True,
+            context_validated=context_validated,
         )
 
     def _persist_generated_orders(
@@ -804,6 +894,7 @@ class PickingOrderGenerator:
     ) -> list[PickingOrder]:
         """Assign deterministic IDs, persist generated PickingOrders/Lines, and record PIO_BATCH_GENERATED."""
         persisted_orders: list[PickingOrder] = []
+        to_stage: list[Any] = []
         for order, lines in generated:
             order_id, pio_seq = uow.states.generate_deterministic_id(state, "PIO")
             order.id = order_id
@@ -816,18 +907,18 @@ class PickingOrderGenerator:
                 line.id = line_id
                 line.state_id = state.id
                 line.pio_id = order.id
-                uow.orders.save_picking_order_line(line)
                 persisted_lines.append(line)
 
             order.lines = persisted_lines
-            uow.orders.save_picking_order(order)
+            to_stage.append(order)
+            to_stage.extend(persisted_lines)
             persisted_orders.append(order)
 
         if advance_rng and not isinstance(self.strategy, ExactOrderStrategy):
             state.rng_state_json = self.export_rng_state()
 
         event_seq = uow.states.next_event_sequence_id(state)
-        uow.states.save(state)
+        to_stage.append(state)
 
         payload: dict[str, Any] = {
             "orders_generated": len(persisted_orders),
@@ -845,7 +936,8 @@ class PickingOrderGenerator:
             event_type="PIO_BATCH_GENERATED",
             payload_json=json.dumps(payload),
         )
-        uow.states.save_event(event_record)
+        to_stage.append(event_record)
+        uow.session.add_all(to_stage)
         uow.session.flush()
 
         return persisted_orders
@@ -895,6 +987,18 @@ class PickingOrderGenerator:
             event_extra = {"max_concurrent_orders": max_conc, "stagger_gap_s": gap}
         else:
             generated = self.strategy.generate_orders(context, batch_size=batch_size)
+
+        if isinstance(self.strategy, StatisticalMultiSKUStrategy) and not getattr(
+            uow.session, "expire_on_commit", False
+        ):
+            self._validated_cubature_keys.add(
+                (
+                    state.id,
+                    context.target_cubature.id,
+                    len(context.available_items),
+                    self._get_db_bind_id(uow.session),
+                )
+            )
 
         advance_rng = not isinstance(self.strategy, ExactOrderStrategy)
         return self._persist_generated_orders(
@@ -1016,6 +1120,8 @@ class PickingOrderGenerator:
                         update={"strategy_name": "statistical_multi_sku"}
                     )
                     fallback_gen = PickingOrderGenerator(fallback_cfg, self.rng)
+                    fallback_gen._catalog_cache = self._catalog_cache
+                    fallback_gen._validated_cubature_keys = self._validated_cubature_keys
                     orders = fallback_gen.generate_and_persist(
                         uow, state_id, config, batch_size=batch_size
                     )
