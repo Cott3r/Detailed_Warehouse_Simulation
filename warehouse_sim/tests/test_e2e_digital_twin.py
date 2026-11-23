@@ -134,6 +134,141 @@ def test_e2e_order_generation_with_runtime_overrides(client: TestClient) -> None
     assert len(timeline_data["markers"]) > 0
 
 
+def test_e2e_staggered_manual_batch_orders_and_scheduler_progression(
+    client: TestClient,
+) -> None:
+    """Verifies staggered manual batch order generation, timeline schedules, and SCPScheduler dispatch progression."""
+    load_resp = client.post("/api/profiles/load", json={"profile_name": "default_warehouse"})
+    assert load_resp.status_code == 200, load_resp.text
+
+    disable_resp = client.put(
+        "/api/simulation/default_warehouse/orders/config",
+        json={"auto_generate_pios": False},
+    )
+    assert disable_resp.status_code == 200, disable_resp.text
+    assert disable_resp.json()["auto_generate_pios"] is False
+
+    cfg_resp = client.get("/api/simulation/default_warehouse/orders/config")
+    assert cfg_resp.status_code == 200, cfg_resp.text
+    cfg = cfg_resp.json()
+    assert cfg["picking_station_count"] == 2
+    assert cfg["fastest_picking_case_time_s"] > 0.0
+    assert cfg["picking_reserve_to_station_transit_s"] > 0.0
+
+    est_dur = round(
+        3.0 * cfg["fastest_picking_case_time_s"]
+        + cfg["picking_reserve_to_station_transit_s"],
+        6,
+    )
+    expected_second_start = round(15.0 + est_dur + 20.0, 6)
+
+    gen_resp = client.post(
+        "/api/simulation/default_warehouse/orders/generate",
+        json={
+            "count": 4,
+            "max_concurrent_orders": 2,
+            "stagger_gap_s": 20.0,
+            "planned_start_lead_time_s": 15.0,
+            "staging_slack_time_s": 300.0,
+            "sku_count_distribution": "FIXED",
+            "avg_items_needed": 1.0,
+            "cases_per_item_distribution": "FIXED",
+            "avg_cases_per_item": 3.0,
+        },
+    )
+    assert gen_resp.status_code == 200, gen_resp.text
+    gen_data = gen_resp.json()
+    assert gen_data["generated_count"] == 4
+    pios = gen_data["pio_numbers"]
+    assert len(pios) == 4
+
+    tl_init_resp = client.get("/api/simulation/default_warehouse/orders/timeline")
+    assert tl_init_resp.status_code == 200, tl_init_resp.text
+    tl_init = tl_init_resp.json()
+    assert tl_init["total_orders"] == 4
+    tl_by_pio = {o["pio_number"]: o for o in tl_init["orders"]}
+
+    for idx, pio in enumerate(pios):
+        expected_start = 15.0 if idx < 2 else expected_second_start
+        expected_finish = round(expected_start + est_dur, 6)
+        expected_latest = round(expected_finish + 300.0, 6)
+
+        entity_resp = client.get(f"/api/simulation/default_warehouse/entities/{pio}")
+        assert entity_resp.status_code == 200, entity_resp.text
+        entity_data = entity_resp.json()
+        info = entity_data["general_info"]
+        assert entity_data["raw_data"]["estimated_duration"] == pytest.approx(est_dur)
+        assert info["planned_start_time"] == pytest.approx(expected_start)
+        assert info["planned_finish_time"] == pytest.approx(expected_finish)
+        assert info["latest_finish_time"] == pytest.approx(expected_latest)
+
+        tl_order = tl_by_pio[pio]
+        assert tl_order["planned_start_time"] == pytest.approx(expected_start)
+        assert tl_order["planned_finish_time"] == pytest.approx(expected_finish)
+        assert tl_order["latest_finish_time"] == pytest.approx(expected_latest)
+
+    # Step to t=25.0 (past first slot's 15.0 start, before second slot's staggered start)
+    step_25_resp = client.post(
+        "/api/simulation/default_warehouse/control",
+        json={"action": "step", "step_seconds": 25.0},
+    )
+    assert step_25_resp.status_code == 200, step_25_resp.text
+    assert step_25_resp.json()["sim_time"] == pytest.approx(25.0)
+
+    tl_25_resp = client.get("/api/simulation/default_warehouse/orders/timeline")
+    assert tl_25_resp.status_code == 200, tl_25_resp.text
+    tl_25_by_pio = {o["pio_number"]: o for o in tl_25_resp.json()["orders"]}
+
+    for pio in pios[:2]:
+        assert tl_25_by_pio[pio]["lifecycle_stage"] != "PLANNED"
+    for pio in pios[2:]:
+        assert tl_25_by_pio[pio]["lifecycle_stage"] in ("PLANNED", "REPACKING")
+        assert tl_25_by_pio[pio]["picking_start_time"] is None
+
+    # Step past second slot's staggered planned_start_time and verify second-slot orders enter picking/progression
+    step_past_second = (expected_second_start - 25.0) + 15.0
+    step_2_resp = client.post(
+        "/api/simulation/default_warehouse/control",
+        json={"action": "step", "step_seconds": step_past_second},
+    )
+    assert step_2_resp.status_code == 200, step_2_resp.text
+    assert step_2_resp.json()["sim_time"] > expected_second_start
+
+    tl_after_by_pio: dict[str, dict] = {}
+    for _ in range(40):
+        tl_after_resp = client.get("/api/simulation/default_warehouse/orders/timeline")
+        assert tl_after_resp.status_code == 200, tl_after_resp.text
+        tl_after_by_pio = {o["pio_number"]: o for o in tl_after_resp.json()["orders"]}
+        if all(
+            tl_after_by_pio[pio]["lifecycle_stage"] in ("PICKING", "SHIPPING", "SHIPPED")
+            and tl_after_by_pio[pio]["picking_start_time"] is not None
+            for pio in pios[2:]
+        ):
+            break
+        cont_resp = client.post(
+            "/api/simulation/default_warehouse/control",
+            json={"action": "step", "step_seconds": 15.0},
+        )
+        assert cont_resp.status_code == 200, cont_resp.text
+
+    for pio in pios[:2]:
+        assert tl_after_by_pio[pio]["lifecycle_stage"] in (
+            "PICKING",
+            "SHIPPING",
+            "SHIPPED",
+        )
+        assert tl_after_by_pio[pio]["picking_start_time"] is not None
+        assert tl_after_by_pio[pio]["picking_start_time"] >= 15.0
+    for pio in pios[2:]:
+        assert tl_after_by_pio[pio]["lifecycle_stage"] in (
+            "PICKING",
+            "SHIPPING",
+            "SHIPPED",
+        )
+        assert tl_after_by_pio[pio]["picking_start_time"] is not None
+        assert tl_after_by_pio[pio]["picking_start_time"] >= expected_second_start
+
+
 def test_e2e_historical_scrubbing_and_progress(client: TestClient) -> None:
     """Verifies stepping forward, scrubbing back to T, progress normalization, and returning to LIVE."""
     load_resp = client.post("/api/profiles/load", json={"profile_name": "default_warehouse"})
