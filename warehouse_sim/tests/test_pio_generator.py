@@ -23,6 +23,7 @@ from warehouse_sim.src.generators.pio_generator import (
     PickingOrderGenerator,
     StatisticalMultiSKUStrategy,
     sample_distribution,
+    validate_concurrency_schedule_args,
 )
 from warehouse_sim.src.models import (
     CheckpointType,
@@ -1478,3 +1479,400 @@ def test_generate_wave_exact_repeat_and_exact_queue_modes():
         assert ex_c2 is True
         assert len(ex_w2) >= 2
         assert st_exact_fb.rng_state_json != "{}"
+
+
+def test_statistical_concurrency_lane_packing_duration_and_stagger_gap():
+    """Verify duration-packed concurrency lane scheduling and stagger_gap_s in statistical mode."""
+    base_config = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    db = DatabaseManager("sqlite:///:memory:")
+    db.create_db_and_tables()
+
+    with db.unit_of_work() as uow:
+        cfg_no_gap = base_config.model_copy(update={"profile_name": "conc_stat_no_gap"})
+        cfg_with_gap = base_config.model_copy(update={"profile_name": "conc_stat_with_gap"})
+        st_no_gap = _populate_state_from_config(uow, cfg_no_gap, state_name="no_gap", master_seed=42)
+        st_with_gap = _populate_state_from_config(uow, cfg_with_gap, state_name="with_gap", master_seed=42)
+        st_no_gap.sim_time = 50.0
+        st_with_gap.sim_time = 50.0
+        uow.states.save(st_no_gap)
+        uow.states.save(st_with_gap)
+
+        gen_no_gap = PickingOrderGenerator(cfg_no_gap.pio_generator)
+        orders_no_gap = gen_no_gap.generate_and_persist(
+            uow,
+            st_no_gap.id,
+            cfg_no_gap,
+            batch_size=5,
+            max_concurrent_orders=2,
+            stagger_gap_s=0.0,
+        )
+        assert len(orders_no_gap) >= 5
+
+        base_start = round(50.0 + cfg_no_gap.pio_generator.planned_start_lead_time_s, 6)
+        assert base_start == 650.0
+        assert orders_no_gap[0].planned_start_time == 650.0
+        assert orders_no_gap[1].planned_start_time == 650.0
+        assert orders_no_gap[2].planned_start_time == min(
+            orders_no_gap[0].planned_finish_time,
+            orders_no_gap[1].planned_finish_time,
+        )
+
+        lanes = [(base_start, False), (base_start, False)]
+        for order in orders_no_gap:
+            lane_idx = min(range(2), key=lambda idx: (lanes[idx][0], idx))
+            avail_t, has_assigned = lanes[lane_idx]
+            expected_start = base_start if not has_assigned else round(avail_t + 0.0, 6)
+            expected_finish = round(expected_start + order.estimated_duration, 6)
+            assert order.planned_start_time == expected_start
+            assert order.planned_finish_time == expected_finish
+            assert round(order.latest_finish_time - order.planned_finish_time, 6) == (
+                cfg_no_gap.pio_generator.staging_slack_time_s
+            )
+            lanes[lane_idx] = (expected_finish, True)
+
+        gen_with_gap = PickingOrderGenerator(cfg_with_gap.pio_generator)
+        orders_with_gap = gen_with_gap.generate_and_persist(
+            uow,
+            st_with_gap.id,
+            cfg_with_gap,
+            batch_size=5,
+            max_concurrent_orders=2,
+            stagger_gap_s=30.0,
+        )
+        assert len(orders_with_gap) == len(orders_no_gap)
+        assert orders_with_gap[0].planned_start_time == 650.0
+        assert orders_with_gap[1].planned_start_time == 650.0
+        assert orders_with_gap[2].planned_start_time == round(
+            min(orders_with_gap[0].planned_finish_time, orders_with_gap[1].planned_finish_time) + 30.0,
+            6,
+        )
+
+        lanes_gap = [(base_start, False), (base_start, False)]
+        for order in orders_with_gap:
+            lane_idx = min(range(2), key=lambda idx: (lanes_gap[idx][0], idx))
+            avail_t, has_assigned = lanes_gap[lane_idx]
+            expected_start = base_start if not has_assigned else round(avail_t + 30.0, 6)
+            expected_finish = round(expected_start + order.estimated_duration, 6)
+            assert order.planned_start_time == expected_start
+            assert order.planned_finish_time == expected_finish
+            assert round(order.latest_finish_time - order.planned_finish_time, 6) == (
+                cfg_with_gap.pio_generator.staging_slack_time_s
+            )
+            lanes_gap[lane_idx] = (expected_finish, True)
+
+        events = [
+            json.loads(e.payload_json)
+            for e in uow.states.get_events(st_with_gap.id)
+            if e.event_type == "PIO_BATCH_GENERATED"
+        ]
+        assert len(events) == 1
+        assert events[0]["max_concurrent_orders"] == 2
+        assert events[0]["stagger_gap_s"] == 30.0
+
+
+def test_statistical_concurrency_prng_bit_for_bit_invariance():
+    """Verify concurrency lane scheduling preserves PCG64 state and sampled SKUs/cases bit-for-bit."""
+    base_config = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    db = DatabaseManager("sqlite:///:memory:")
+    db.create_db_and_tables()
+
+    with db.unit_of_work() as uow:
+        cfg_legacy = base_config.model_copy(update={"profile_name": "prng_legacy"})
+        cfg_stagger = base_config.model_copy(update={"profile_name": "prng_stagger"})
+        cfg_legacy_noop = base_config.model_copy(update={"profile_name": "prng_legacy_noop"})
+
+        st_legacy = _populate_state_from_config(uow, cfg_legacy, state_name="legacy", master_seed=42)
+        st_stagger = _populate_state_from_config(uow, cfg_stagger, state_name="stagger", master_seed=42)
+        st_noop = _populate_state_from_config(uow, cfg_legacy_noop, state_name="noop", master_seed=42)
+
+        gen_legacy = PickingOrderGenerator(cfg_legacy.pio_generator)
+        gen_stagger = PickingOrderGenerator(cfg_stagger.pio_generator)
+        gen_noop = PickingOrderGenerator(cfg_legacy_noop.pio_generator)
+
+        legacy_orders = gen_legacy.generate_and_persist(
+            uow, st_legacy.id, cfg_legacy, batch_size=6, max_concurrent_orders=None
+        )
+        stagger_orders = gen_stagger.generate_and_persist(
+            uow,
+            st_stagger.id,
+            cfg_stagger,
+            batch_size=6,
+            max_concurrent_orders=2,
+            stagger_gap_s=15.0,
+        )
+        noop_orders = gen_noop.generate_and_persist(
+            uow,
+            st_noop.id,
+            cfg_legacy_noop,
+            batch_size=6,
+            max_concurrent_orders=None,
+            stagger_gap_s=0.0,
+        )
+
+        legacy_items = {it.id: it.item_number for it in uow.inventory.get_items(st_legacy.id)}
+        stagger_items = {it.id: it.item_number for it in uow.inventory.get_items(st_stagger.id)}
+        noop_items = {it.id: it.item_number for it in uow.inventory.get_items(st_noop.id)}
+
+        assert [
+            [(legacy_items[l.item_id], l.cases_required) for l in o.lines]
+            for o in legacy_orders
+        ] == [
+            [(stagger_items[l.item_id], l.cases_required) for l in o.lines]
+            for o in stagger_orders
+        ]
+        assert [o.estimated_duration for o in legacy_orders] == [
+            o.estimated_duration for o in stagger_orders
+        ]
+        assert st_legacy.rng_state_json == st_stagger.rng_state_json
+        assert st_legacy.rng_state_json != "{}"
+
+        # Legacy orders all start at base_start; staggered orders advance lanes after first 2 slots
+        base_start = round(0.0 + cfg_legacy.pio_generator.planned_start_lead_time_s, 6)
+        assert all(o.planned_start_time == base_start for o in legacy_orders)
+        assert stagger_orders[0].planned_start_time == base_start
+        assert stagger_orders[1].planned_start_time == base_start
+        assert all(o.planned_start_time > base_start for o in stagger_orders[2:])
+
+        # Third un-staggered run with max_concurrent_orders=None omits concurrency keys from event payload
+        assert [
+            [(noop_items[l.item_id], l.cases_required) for l in o.lines]
+            for o in noop_orders
+        ] == [
+            [(legacy_items[l.item_id], l.cases_required) for l in o.lines]
+            for o in legacy_orders
+        ]
+        noop_events = [
+            json.loads(e.payload_json)
+            for e in uow.states.get_events(st_noop.id)
+            if e.event_type == "PIO_BATCH_GENERATED"
+        ]
+        assert len(noop_events) == 1
+        assert "max_concurrent_orders" not in noop_events[0]
+        assert "stagger_gap_s" not in noop_events[0]
+
+
+def test_exact_concurrency_lanes_explicit_lead_time_overrides_and_cubature_split():
+    """Verify exact concurrency scheduling honors pinned lead times and cubature split pallets."""
+    base_config = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    db = DatabaseManager("sqlite:///:memory:")
+    db.create_db_and_tables()
+
+    exact_specs = [
+        # Spec 1: unpinned, custom slack=500.0 -> occupies Lane 0 at base_start=700.0
+        ExactOrderSpec(
+            lines=[ExactOrderLineSpec(item_number="SKU-1002", cases_needed=12)],
+            staging_slack_time_s=500.0,
+        ),
+        # Spec 2a: explicitly pinned at 0.0 -> must stay at sim_time + 0.0 and not touch Lane 1
+        ExactOrderSpec(
+            lines=[ExactOrderLineSpec(item_number="SKU-1001", cases_needed=5)],
+            planned_start_lead_time_s=0.0,
+        ),
+        # Spec 2b: explicitly pinned equal to config default (600.0) -> must still not touch Lane 1
+        ExactOrderSpec(
+            lines=[ExactOrderLineSpec(item_number="SKU-1001", cases_needed=4)],
+            planned_start_lead_time_s=600.0,
+            staging_slack_time_s=900.0,
+        ),
+        # Spec 3: 55 cases of SKU-1003 (splits into [48, 7] pallets) -> Lane 1 at 700.0, then Lane 0 at 816+10
+        ExactOrderSpec(
+            lines=[ExactOrderLineSpec(item_number="SKU-1003", cases_needed=55)],
+        ),
+    ]
+
+    with db.unit_of_work() as uow:
+        cfg = base_config.model_copy(update={"profile_name": "exact_conc"})
+        state = _populate_state_from_config(uow, cfg, state_name="exact_conc", master_seed=42)
+        state.sim_time = 100.0
+        uow.states.save(state)
+
+        rng_before = state.rng_state_json
+        gen = PickingOrderGenerator(cfg.pio_generator)
+        orders = gen.generate_exact_orders(
+            uow,
+            state.id,
+            cfg,
+            exact_specs,
+            max_concurrent_orders=2,
+            stagger_gap_s=10.0,
+        )
+
+        assert state.rng_state_json == rng_before
+        assert [o.total_cases_required for o in orders] == [12, 5, 4, 48, 7]
+
+        # default_warehouse: time_per_case_s=8.0, transit_s=20.0, base_start=100+600=700.0
+        # Spec 1 (Lane 0): duration=12*8+20=116 -> 700..816, latest=816+500=1316
+        assert orders[0].planned_start_time == 700.0
+        assert orders[0].estimated_duration == 116.0
+        assert orders[0].planned_finish_time == 816.0
+        assert orders[0].latest_finish_time == 1316.0
+
+        # Spec 2a (pinned 0.0): duration=5*8+20=60 -> 100..160, latest=1960
+        assert orders[1].planned_start_time == 100.0
+        assert orders[1].planned_finish_time == 160.0
+        assert orders[1].latest_finish_time == 1960.0
+
+        # Spec 2b (pinned 600.0 == default): duration=4*8+20=52 -> 700..752, latest=1652
+        assert orders[2].planned_start_time == 700.0
+        assert orders[2].planned_finish_time == 752.0
+        assert orders[2].latest_finish_time == 1652.0
+
+        # Spec 3 pallet 1 (48 cases -> empty Lane 1 at base_start=700.0): duration=48*8+20=404 -> 700..1104
+        assert orders[3].planned_start_time == 700.0
+        assert orders[3].estimated_duration == 404.0
+        assert orders[3].planned_finish_time == 1104.0
+        assert orders[3].latest_finish_time == 2904.0
+
+        # Spec 3 pallet 2 (7 cases -> Lane 0 avail 816 < Lane 1 avail 1104, +10s gap = 826.0): duration=7*8+20=76
+        assert orders[4].planned_start_time == 826.0
+        assert orders[4].estimated_duration == 76.0
+        assert orders[4].planned_finish_time == 902.0
+        assert orders[4].latest_finish_time == 2702.0
+
+        events = [
+            json.loads(e.payload_json)
+            for e in uow.states.get_events(state.id)
+            if e.event_type == "PIO_BATCH_GENERATED"
+        ]
+        assert len(events) == 1
+        assert events[0]["mode"] == "exact"
+        assert events[0]["max_concurrent_orders"] == 2
+        assert events[0]["stagger_gap_s"] == 10.0
+
+        # Also verify generate_and_persist when strategy is ExactOrderStrategy
+        cfg_strat = base_config.model_copy(
+            update={
+                "profile_name": "exact_conc_via_strat",
+                "pio_generator": base_config.pio_generator.model_copy(
+                    update={"strategy_name": "exact", "exact_orders": exact_specs}
+                ),
+            }
+        )
+        state_strat = _populate_state_from_config(uow, cfg_strat, state_name="exact_strat", master_seed=42)
+        state_strat.sim_time = 100.0
+        uow.states.save(state_strat)
+        gen_strat = PickingOrderGenerator(cfg_strat.pio_generator)
+        strat_orders = gen_strat.generate_and_persist(
+            uow,
+            state_strat.id,
+            cfg_strat,
+            max_concurrent_orders=2,
+            stagger_gap_s=10.0,
+        )
+        assert [
+            (o.total_cases_required, o.planned_start_time, o.planned_finish_time, o.latest_finish_time)
+            for o in strat_orders
+        ] == [
+            (o.total_cases_required, o.planned_start_time, o.planned_finish_time, o.latest_finish_time)
+            for o in orders
+        ]
+
+
+def test_concurrency_validation_guards_and_generate_wave_unchanged():
+    """Verify validation errors for bad concurrency/gap args and invariance of generate_wave()."""
+    base_config = load_warehouse_config("warehouse_sim/config/default_warehouse.yaml")
+    db = DatabaseManager("sqlite:///:memory:")
+    db.create_db_and_tables()
+
+    # Pure validator checks
+    assert validate_concurrency_schedule_args(None, None) == (None, 0.0)
+    assert validate_concurrency_schedule_args(None, 0.0) == (None, 0.0)
+    assert validate_concurrency_schedule_args(3, None) == (3, 0.0)
+    assert validate_concurrency_schedule_args(3, 12.5) == (3, 12.5)
+
+    invalid_cases = [
+        (0, None),
+        (-1, None),
+        (True, None),
+        (2, -0.5),
+        (2, float("nan")),
+        (2, float("inf")),
+        (2, True),
+        (None, 5.0),
+    ]
+    for max_conc, gap in invalid_cases:
+        with pytest.raises(ValueError):
+            validate_concurrency_schedule_args(max_conc, gap)
+
+    sample_spec = [ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-1001", cases_needed=2)])]
+
+    with db.unit_of_work() as uow:
+        cfg_val = base_config.model_copy(update={"profile_name": "val_guard"})
+        st_val = _populate_state_from_config(uow, cfg_val, state_name="val_guard")
+        gen_val = PickingOrderGenerator(cfg_val.pio_generator)
+
+        for max_conc, gap in invalid_cases:
+            with pytest.raises(ValueError):
+                gen_val.generate_and_persist(
+                    uow,
+                    st_val.id,
+                    cfg_val,
+                    batch_size=2,
+                    max_concurrent_orders=max_conc,
+                    stagger_gap_s=gap,
+                )
+            with pytest.raises(ValueError):
+                gen_val.generate_exact_orders(
+                    uow,
+                    st_val.id,
+                    cfg_val,
+                    sample_spec,
+                    max_concurrent_orders=max_conc,
+                    stagger_gap_s=gap,
+                )
+
+        # Ensure failed validation caused zero persisted orders/events
+        assert uow.orders.get_picking_orders(st_val.id) == []
+        assert uow.states.get_events(st_val.id) == []
+
+        # Verify generate_wave() remains un-staggered in statistical, exact_repeat, and exact_queue
+        cfg_stat = base_config.model_copy(
+            update={
+                "profile_name": "wave_stat_unchanged",
+                "pio_generator": base_config.pio_generator.model_copy(
+                    update={"auto_mode": "statistical", "auto_wave_batch_size": 4}
+                ),
+            }
+        )
+        st_stat = _populate_state_from_config(uow, cfg_stat, state_name="wave_stat")
+        stat_orders, _ = PickingOrderGenerator(cfg_stat.pio_generator).generate_wave(
+            uow, st_stat.id, cfg_stat
+        )
+        expected_base = round(st_stat.sim_time + cfg_stat.pio_generator.planned_start_lead_time_s, 6)
+        assert len(stat_orders) >= 4
+        assert all(o.planned_start_time == expected_base for o in stat_orders)
+
+        wave_specs = [
+            ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-1001", cases_needed=3)]),
+            ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-1002", cases_needed=4)]),
+            ExactOrderSpec(lines=[ExactOrderLineSpec(item_number="SKU-2001", cases_needed=5)]),
+        ]
+        cfg_rep = base_config.model_copy(
+            update={
+                "profile_name": "wave_rep_unchanged",
+                "pio_generator": base_config.pio_generator.model_copy(
+                    update={"auto_mode": "exact_repeat", "exact_orders": wave_specs}
+                ),
+            }
+        )
+        st_rep = _populate_state_from_config(uow, cfg_rep, state_name="wave_rep")
+        rep_orders, _ = PickingOrderGenerator(cfg_rep.pio_generator).generate_wave(
+            uow, st_rep.id, cfg_rep
+        )
+        assert len(rep_orders) == 3
+        assert all(o.planned_start_time == expected_base for o in rep_orders)
+
+        cfg_q = base_config.model_copy(
+            update={
+                "profile_name": "wave_q_unchanged",
+                "pio_generator": base_config.pio_generator.model_copy(
+                    update={"auto_mode": "exact_queue", "exact_wave_queue": [wave_specs]}
+                ),
+            }
+        )
+        st_q = _populate_state_from_config(uow, cfg_q, state_name="wave_q")
+        q_orders, _ = PickingOrderGenerator(cfg_q.pio_generator).generate_wave(
+            uow, st_q.id, cfg_q
+        )
+        assert len(q_orders) == 3
+        assert all(o.planned_start_time == expected_base for o in q_orders)
