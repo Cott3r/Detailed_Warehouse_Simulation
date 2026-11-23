@@ -67,3 +67,11 @@
 | REQ-V7-04 | Frontend unified `ProfileStateSelector`, Save/Branch controls (`ControlHeader`, `ReplayTimeline`, `useSimStore`), and `/statistics` visualization (`StatisticsPage`, `StatisticsLineChart`, `SkuFilterBar`, Overview KPI HUD) | `ROADMAP.md` (`v7.0`) | Complete (`Phase 3` `15/15` & `Phase 4` `12/12` must-haves verified) |
 | REQ-V7-05 | Staggered batch picking order scheduling & concurrency control (`max_concurrent_orders`, `stagger_gap_s`, duration-packed virtual lane scheduling in `pio_generator.py`, API schemas/routes, and `OrderGeneratorModal` live preview) | `ROADMAP.md` (`v7.0`) | Complete (`Phase 5`, `16/16` must-haves verified) |
 | REQ-V7-06 | Comprehensive backend `pytest` (`406` tests across `27` files) and frontend verification (`tsc --noEmit`, `25` Vitest files / `342` tests, `vite build`), plus configurable `corridor_b_paths` & default profile lane tuning (`10`/`4`) | `ROADMAP.md` (`v7.0`) | Complete (`Phase 4`, `Phase 5` & post-Phase-5 verification) |
+
+## v8.0 Requirements (`warehouse_sim` External/Procedural 10,000-SKU Catalogs & Section 5.1 YAML Export)
+| ID | Requirement | Source | Status |
+|----|-------------|--------|--------|
+| REQ-V8-01 | External SKU catalog files (`warehouse_sim/config/catalogs/*.yaml`), deterministic `PCG64` procedural item-archetype generation for 10,000+ SKUs, `storage.zero_initial_picking_reserve`, compact self-contained SQLite `config_yaml`, and migrated/10k reference profiles | `ROADMAP.md` (`v8.0`) | Complete (`Phase 1 01-PLAN.md`..`03-PLAN.md`, `10/10` must-haves verified) |
+| REQ-V8-02 | 10,000-SKU bulk SQLite seeding, bounded WebSocket/telemetry payload sizing (<64 KB frame budget), and searchable/paginated frontend handling | `ROADMAP.md` (`v8.0`) | Not Started |
+| REQ-V8-03 | Section 5.1 discrete time-bucket repacking optimization YAML export (`SimulationManager`, FastAPI `.yaml` download endpoint, CLI) covering High Bay pallets, repacking stations, bucketed planned PIOs, SCP reserve state/size, and combined travel + repacking time | `ROADMAP.md` (`v8.0`) | Not Started |
+| REQ-V8-04 | Frontend Section 5.1 YAML export controls (live & replay) plus end-to-end 10k-SKU & `simplified_warehouse_sim` round-trip verification | `ROADMAP.md` (`v8.0`) | Not Started |
