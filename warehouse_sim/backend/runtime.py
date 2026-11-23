@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass
 import logging
 from pathlib import Path
+import re
 import time
 from typing import Any, Literal, Optional, Sequence
 from uuid import UUID
@@ -17,6 +18,7 @@ from warehouse_sim.backend.schemas import (
     BranchStateResponse,
     CheckpointResponse,
     CheckpointSummaryDTO,
+    DemandTimeBasis,
     EntityInspectorDetail,
     OrderTimelineResponse,
     ProfileWithStatesDTO,
@@ -25,7 +27,12 @@ from warehouse_sim.backend.schemas import (
     WarehouseSnapshotPayload,
     ZoneDetailResponse,
 )
-from warehouse_sim.src.config_schema import ExactOrderSpec, load_warehouse_config, yaml_safe_load_fast
+from warehouse_sim.src.config_schema import (
+    ExactOrderSpec,
+    load_warehouse_config,
+    yaml_safe_dump_fast,
+    yaml_safe_load_fast,
+)
 from warehouse_sim.src.database import DatabaseManager
 from warehouse_sim.src.models import (
     DomainError,
@@ -666,6 +673,94 @@ class ProfileRunner:
             stage=stage,
             limit=limit,
             offset=offset,
+        )
+
+    def _export_repacking_yaml_sync(
+        self,
+        *,
+        state_id: Optional[UUID] = None,
+        sim_time: Optional[float] = None,
+        t_bucket_duration: float = 15.0,
+        t_max: int = 4,
+        safety_limit_s_lim: Optional[int] = None,
+        max_station_spread_z_delta: Optional[int] = None,
+        solver_strategy: str = "MILP",
+        time_limit_seconds: float = 60.0,
+        run_id: Optional[str] = None,
+        objective_weights: Optional[Sequence[float]] = None,
+        alpha_1_normal_penalty: float = 0.1,
+        alpha_2_safety_penalty: float = 5.0,
+        strict_deadline_mode: bool = False,
+        demand_time_basis: DemandTimeBasis = "planned_start_time",
+        include_derived_fields: bool = False,
+        only_active_items: bool = False,
+    ) -> tuple[str, str]:
+        """Builds Section 5.1 inbound payload, serializes to YAML, and generates a clean filename."""
+        payload = self.manager.build_repacking_optimization_inbound(
+            state_id=state_id,
+            sim_time=sim_time,
+            t_bucket_duration=t_bucket_duration,
+            t_max=t_max,
+            safety_limit_s_lim=safety_limit_s_lim,
+            max_station_spread_z_delta=max_station_spread_z_delta,
+            solver_strategy=solver_strategy,
+            time_limit_seconds=time_limit_seconds,
+            run_id=run_id,
+            objective_weights=objective_weights,
+            alpha_1_normal_penalty=alpha_1_normal_penalty,
+            alpha_2_safety_penalty=alpha_2_safety_penalty,
+            strict_deadline_mode=strict_deadline_mode,
+            demand_time_basis=demand_time_basis,
+            include_derived_fields=include_derived_fields,
+            only_active_items=only_active_items,
+        )
+        yaml_content = yaml_safe_dump_fast(payload, sort_keys=False)
+        raw_run_id = str(payload.get("run_metadata", {}).get("run_id") or self.profile_name)
+        safe_run_id = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_run_id).strip("_") or self.profile_name
+        filename = f"{safe_run_id}.yaml"
+        return yaml_content, filename
+
+    async def export_repacking_yaml(
+        self,
+        *,
+        state_id: Optional[UUID] = None,
+        sim_time: Optional[float] = None,
+        t_bucket_duration: float = 15.0,
+        t_max: int = 4,
+        safety_limit_s_lim: Optional[int] = None,
+        max_station_spread_z_delta: Optional[int] = None,
+        solver_strategy: str = "MILP",
+        time_limit_seconds: float = 60.0,
+        run_id: Optional[str] = None,
+        objective_weights: Optional[Sequence[float]] = None,
+        alpha_1_normal_penalty: float = 0.1,
+        alpha_2_safety_penalty: float = 5.0,
+        strict_deadline_mode: bool = False,
+        demand_time_basis: DemandTimeBasis = "planned_start_time",
+        include_derived_fields: bool = False,
+        only_active_items: bool = False,
+    ) -> tuple[str, str]:
+        """Validates state ownership and generates Section 5.1 repacking optimization YAML off the event loop."""
+        if state_id is not None:
+            await asyncio.to_thread(self.validate_state_belongs_to_profile, state_id)
+        return await asyncio.to_thread(
+            self._export_repacking_yaml_sync,
+            state_id=state_id,
+            sim_time=sim_time,
+            t_bucket_duration=t_bucket_duration,
+            t_max=t_max,
+            safety_limit_s_lim=safety_limit_s_lim,
+            max_station_spread_z_delta=max_station_spread_z_delta,
+            solver_strategy=solver_strategy,
+            time_limit_seconds=time_limit_seconds,
+            run_id=run_id,
+            objective_weights=objective_weights,
+            alpha_1_normal_penalty=alpha_1_normal_penalty,
+            alpha_2_safety_penalty=alpha_2_safety_penalty,
+            strict_deadline_mode=strict_deadline_mode,
+            demand_time_basis=demand_time_basis,
+            include_derived_fields=include_derived_fields,
+            only_active_items=only_active_items,
         )
 
     def _inspect_entity_sync(

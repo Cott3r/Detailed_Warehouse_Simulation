@@ -41,6 +41,35 @@ from warehouse_sim.src.simulation.recorder import (
 # REST API Request & Response Schemas
 # =============================================================================
 
+DemandTimeBasis = Literal[
+    "planned_start_time", "latest_finish_time", "planned_finish_time"
+]
+
+
+class RepackingExportQueryParams(BaseModel):
+    """Query parameter schema for Section 5.1 repacking optimization YAML export."""
+
+    state_id: Optional[UUID] = None
+    sim_time: Optional[float] = Field(default=None, ge=0.0)
+    t_bucket_duration: float = Field(default=15.0, gt=0.0)
+    t_max: int = Field(default=4, ge=1, le=200)
+    safety_limit_s_lim: Optional[int] = Field(default=None, ge=1)
+    max_station_spread_z_delta: Optional[int] = Field(default=None, ge=0)
+    solver_strategy: str = Field(default="MILP", min_length=1)
+    time_limit_seconds: float = Field(default=60.0, gt=0.0)
+    run_id: Optional[str] = None
+    objective_weights: Optional[list[float]] = None
+    w1: Optional[float] = Field(default=None, ge=0.0)
+    w2: Optional[float] = Field(default=None, ge=0.0)
+    w3: Optional[float] = Field(default=None, ge=0.0)
+    w4: Optional[float] = Field(default=None, ge=0.0)
+    alpha_1_normal_penalty: float = Field(default=0.1, gt=0.0)
+    alpha_2_safety_penalty: float = Field(default=5.0, gt=0.0)
+    strict_deadline_mode: bool = False
+    demand_time_basis: DemandTimeBasis = "planned_start_time"
+    include_derived_fields: bool = False
+    only_active_items: bool = False
+
 
 class LoadProfileRequest(BaseModel):
     """Payload to load, branch, or create a simulation state for a warehouse profile."""
@@ -683,4 +712,6 @@ __all__ = [
     "OrderTimelineStage",
     "OrderTimelineItem",
     "OrderTimelineResponse",
+    "DemandTimeBasis",
+    "RepackingExportQueryParams",
 ]
