@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 from uuid import UUID, uuid4
 
 import yaml
 from pydantic import BaseModel, Field
+from sqlalchemy import delete, func, update
 from sqlmodel import select
 
 from warehouse_sim.src.models import (
@@ -35,6 +36,30 @@ from warehouse_sim.src.models import (
     TelemetrySample,
     TransportOrder,
 )
+
+
+# =====================================================================
+# Scalability Thresholds & Payload Budget Constants
+# =====================================================================
+
+PER_ITEM_FULL_MAP_MAX_SKUS = 100
+TELEMETRY_SAMPLE_TOP_N = 50
+WS_ITEM_MAP_TOP_N = 20
+WS_SAMPLE_LU_LIMIT = 20
+WS_IN_TRANSIT_LU_LIMIT = 25
+WS_QUEUED_LU_LIMIT = 10
+WS_FRAME_BUDGET_BYTES = 65536
+
+
+def _top_n_item_map(counts: dict[str, int], limit: int) -> dict[str, int]:
+    """Returns at most `limit` non-zero entries sorted by (-count, item_number)."""
+    if limit <= 0 or not counts:
+        return {}
+    top_entries = sorted(
+        ((item_num, int(cnt)) for item_num, cnt in counts.items() if cnt > 0),
+        key=lambda kv: (-kv[1], kv[0]),
+    )[:limit]
+    return dict(top_entries)
 
 
 # =====================================================================
@@ -169,6 +194,8 @@ class HighBayZoneState(BaseModel):
     full_pallets_count: int
     partial_pallets_count: int
     total_cases: int
+    active_sku_count: Optional[int] = None
+    is_truncated: bool = False
     sku_breakdown: List[SKUBreakdownItem]
     sample_lus: List[StationaryLUSummary]
 
@@ -184,6 +211,8 @@ class SCPReserveZoneState(BaseModel):
     hours_of_supply: float
     target_hours_of_supply: float
     health_level: Literal["EMERALD", "AMBER", "CRIMSON"]
+    stocked_sku_count: Optional[int] = None
+    is_truncated: bool = False
     sku_tray_counts: Dict[str, int]
     total_cases: int = 0
     sku_case_counts: Dict[str, int] = Field(default_factory=dict)
@@ -585,97 +614,126 @@ class MovementRecorder:
         sim_time: float,
         hb_area: Optional[StorageArea],
         pr_trays: int,
-    ) -> dict[str, any]:
+    ) -> dict[str, Any]:
         """Collects per-item inventory, active stations, and active TPO telemetry metrics."""
-        catalog_items = list(
-            uow.session.exec(
-                select(Item).where(Item.state_id == state.id).order_by(Item.item_number)
-            ).all()
+        catalog_sku_count = int(
+            uow.session.scalar(
+                select(func.count(Item.id)).where(Item.state_id == state.id)
+            )
+            or 0
         )
-        hb_pallets_by_item: dict[str, int] = {it.item_number: 0 for it in catalog_items}
-        scp_cases_by_item: dict[str, int] = {it.item_number: 0 for it in catalog_items}
-        item_id_to_number: dict[UUID, str] = {it.id: it.item_number for it in catalog_items}
 
-        lu_rows = list(
+        hb_pallets_by_item: dict[str, int] = {}
+        scp_cases_by_item: dict[str, int] = {}
+        if 0 < catalog_sku_count <= PER_ITEM_FULL_MAP_MAX_SKUS:
+            item_numbers = list(
+                uow.session.exec(
+                    select(Item.item_number)
+                    .where(Item.state_id == state.id)
+                    .order_by(Item.item_number)
+                ).all()
+            )
+            for item_num in item_numbers:
+                hb_pallets_by_item[item_num] = 0
+                scp_cases_by_item[item_num] = 0
+
+        hb_rows = list(
             uow.session.exec(
                 select(
-                    LoadingUnit.id,
-                    LoadingUnit.current_area_type,
-                    LoadingUnitItem.item_id,
-                    LoadingUnitItem.case_quantity,
+                    Item.item_number,
+                    func.count(func.distinct(LoadingUnit.id)),
                 )
+                .select_from(LoadingUnit)
                 .join(LoadingUnitItem, LoadingUnitItem.lu_id == LoadingUnit.id)
+                .join(Item, Item.id == LoadingUnitItem.item_id)
                 .where(
                     LoadingUnit.state_id == state.id,
-                    LoadingUnit.current_area_type.in_(
-                        [StorageAreaType.HIGH_BAY_RESERVE, StorageAreaType.PICKING_RESERVE]
-                    ),
+                    LoadingUnit.current_area_type == StorageAreaType.HIGH_BAY_RESERVE,
                 )
+                .group_by(Item.item_number)
             ).all()
         )
+        has_hb_lu_items = len(hb_rows) > 0
+        for item_number, pallet_cnt in hb_rows:
+            hb_pallets_by_item[item_number] = int(pallet_cnt or 0)
 
-        hb_seen_pairs: set[tuple[UUID, str]] = set()
-        has_hb_lu_items = False
-        has_pr_lu_items = False
-        for lu_id, area_type, item_id, case_quantity in lu_rows:
-            item_number = item_id_to_number.get(item_id)
-            if item_number is None:
-                item_obj = uow.session.get(Item, item_id)
-                if item_obj is None:
-                    continue
-                item_number = item_obj.item_number
-                item_id_to_number[item_id] = item_number
-                hb_pallets_by_item.setdefault(item_number, 0)
-                scp_cases_by_item.setdefault(item_number, 0)
-
-            if area_type == StorageAreaType.HIGH_BAY_RESERVE:
-                has_hb_lu_items = True
-                pair = (lu_id, item_number)
-                if pair not in hb_seen_pairs:
-                    hb_seen_pairs.add(pair)
-                    hb_pallets_by_item[item_number] = hb_pallets_by_item.get(item_number, 0) + 1
-            elif area_type == StorageAreaType.PICKING_RESERVE:
-                has_pr_lu_items = True
-                scp_cases_by_item[item_number] = (
-                    scp_cases_by_item.get(item_number, 0) + int(case_quantity or 0)
-                )
-
-        stations = list(
+        pr_rows = list(
             uow.session.exec(
-                select(RepackingStation).where(RepackingStation.state_id == state.id)
+                select(
+                    Item.item_number,
+                    func.coalesce(func.sum(LoadingUnitItem.case_quantity), 0),
+                )
+                .select_from(LoadingUnit)
+                .join(LoadingUnitItem, LoadingUnitItem.lu_id == LoadingUnit.id)
+                .join(Item, Item.id == LoadingUnitItem.item_id)
+                .where(
+                    LoadingUnit.state_id == state.id,
+                    LoadingUnit.current_area_type == StorageAreaType.PICKING_RESERVE,
+                )
+                .group_by(Item.item_number)
             ).all()
         )
-        tpos = list(
-            uow.session.exec(
-                select(TransportOrder).where(TransportOrder.state_id == state.id)
-            ).all()
+        has_pr_lu_items = len(pr_rows) > 0
+        for item_number, case_sum in pr_rows:
+            scp_cases_by_item[item_number] = int(case_sum or 0)
+
+        total_stations = int(
+            uow.session.scalar(
+                select(func.count(RepackingStation.id)).where(
+                    RepackingStation.state_id == state.id
+                )
+            )
+            or 0
+        )
+        total_tpos = int(
+            uow.session.scalar(
+                select(func.count(TransportOrder.id)).where(
+                    TransportOrder.state_id == state.id
+                )
+            )
+            or 0
         )
 
         active_repacking_stations = 0
         active_picking_stations = 0
-        if stations:
-            active_repacking_stations = sum(
-                1
-                for st in stations
-                if st.station_type == StationType.REPACKING
-                and (st.is_busy or st.active_order_id is not None)
+        if total_stations > 0:
+            station_rows = list(
+                uow.session.exec(
+                    select(
+                        RepackingStation.station_type,
+                        func.count(RepackingStation.id),
+                    )
+                    .where(
+                        RepackingStation.state_id == state.id,
+                        (RepackingStation.is_busy == True)  # noqa: E712
+                        | (RepackingStation.active_order_id.is_not(None)),
+                    )
+                    .group_by(RepackingStation.station_type)
+                ).all()
             )
-            active_picking_stations = sum(
-                1
-                for st in stations
-                if st.station_type == StationType.PICKING
-                and (st.is_busy or st.active_order_id is not None)
-            )
+            for st_type, cnt in station_rows:
+                if st_type == StationType.REPACKING:
+                    active_repacking_stations = int(cnt or 0)
+                elif st_type == StationType.PICKING:
+                    active_picking_stations = int(cnt or 0)
 
         active_tpos = 0
-        if tpos:
-            active_tpos = sum(1 for tpo in tpos if tpo.status == OrderStatus.IN_PROGRESS)
+        if total_tpos > 0:
+            active_tpos = int(
+                uow.session.scalar(
+                    select(func.count(TransportOrder.id)).where(
+                        TransportOrder.state_id == state.id,
+                        TransportOrder.status == OrderStatus.IN_PROGRESS,
+                    )
+                )
+                or 0
+            )
 
         # Synthetic MovementLog-only fallbacks for unit tests without live entity rows
         need_hb_fallback = not has_hb_lu_items
         need_pr_fallback = not has_pr_lu_items
-        need_station_fallback = not stations
-        need_tpo_fallback = not tpos and not stations
+        need_station_fallback = total_stations == 0
+        need_tpo_fallback = (total_tpos == 0) and (total_stations == 0)
         if need_hb_fallback or need_pr_fallback or need_station_fallback or need_tpo_fallback:
             active_logs = self.get_active_movement_logs(uow, state.id, sim_time)
             if need_hb_fallback:
@@ -729,11 +787,24 @@ class MovementRecorder:
             scp_cases_sum if (has_pr_lu_items or scp_cases_sum > 0) else pr_trays
         )
 
+        if catalog_sku_count > PER_ITEM_FULL_MAP_MAX_SKUS:
+            hb_json = json.dumps(
+                _top_n_item_map(hb_pallets_by_item, TELEMETRY_SAMPLE_TOP_N),
+                separators=(",", ":"),
+            )
+            scp_json = json.dumps(
+                _top_n_item_map(scp_cases_by_item, TELEMETRY_SAMPLE_TOP_N),
+                separators=(",", ":"),
+            )
+        else:
+            hb_json = json.dumps(hb_pallets_by_item, sort_keys=True)
+            scp_json = json.dumps(scp_cases_by_item, sort_keys=True)
+
         return {
             "high_bay_pallets": hb_pallets,
-            "high_bay_pallets_by_item_json": json.dumps(hb_pallets_by_item, sort_keys=True),
+            "high_bay_pallets_by_item_json": hb_json,
             "scp_reserve_cases": scp_reserve_cases,
-            "scp_reserve_cases_by_item_json": json.dumps(scp_cases_by_item, sort_keys=True),
+            "scp_reserve_cases_by_item_json": scp_json,
             "active_repacking_stations": active_repacking_stations,
             "active_tpos": active_tpos,
             "active_picking_stations": active_picking_stations,
@@ -767,30 +838,34 @@ class MovementRecorder:
             pr_trays=pr_trays,
         )
 
-        # 2. Corridor flow rates over trailing 60s
+        # 2. Corridor flow rates over trailing 60s (single GROUP BY query)
         t_start = max(0.0, sim_time - 60.0)
         t_end = sim_time
 
-        def _count_flow(cid: CorridorId) -> float:
-            c_stmt = (
-                select(MovementLog)
-                .where(
-                    MovementLog.state_id == state.id,
-                    MovementLog.corridor_id == cid,
-                    MovementLog.enter_sim_time <= t_end,
-                )
-                .where(
-                    (MovementLog.exit_sim_time.is_(None))
-                    | (MovementLog.exit_sim_time >= t_start)
-                )
+        flow_stmt = (
+            select(MovementLog.corridor_id, func.count(MovementLog.id))
+            .where(
+                MovementLog.state_id == state.id,
+                MovementLog.corridor_id.is_not(None),
+                MovementLog.enter_sim_time <= t_end,
             )
-            return float(len(list(uow.session.exec(c_stmt).all())))
+            .where(
+                (MovementLog.exit_sim_time.is_(None))
+                | (MovementLog.exit_sim_time >= t_start)
+            )
+            .group_by(MovementLog.corridor_id)
+        )
+        flow_by_corridor: dict[CorridorId, float] = {}
+        for f_cid, f_cnt in uow.session.exec(flow_stmt).all():
+            if f_cid is not None:
+                cid_enum = f_cid if isinstance(f_cid, CorridorId) else CorridorId(f_cid)
+                flow_by_corridor[cid_enum] = float(f_cnt or 0)
 
-        flow_a_fwd = _count_flow(CorridorId.CORRIDOR_A_FORWARD)
-        flow_a_ret = _count_flow(CorridorId.CORRIDOR_A_RETURN)
-        flow_b = _count_flow(CorridorId.CORRIDOR_B)
-        flow_c = _count_flow(CorridorId.CORRIDOR_C)
-        flow_d = _count_flow(CorridorId.CORRIDOR_D)
+        flow_a_fwd = flow_by_corridor.get(CorridorId.CORRIDOR_A_FORWARD, 0.0)
+        flow_a_ret = flow_by_corridor.get(CorridorId.CORRIDOR_A_RETURN, 0.0)
+        flow_b = flow_by_corridor.get(CorridorId.CORRIDOR_B, 0.0)
+        flow_c = flow_by_corridor.get(CorridorId.CORRIDOR_C, 0.0)
+        flow_d = flow_by_corridor.get(CorridorId.CORRIDOR_D, 0.0)
 
         # 3. Check for existing sample at (state.id, sim_time) to avoid duplicate key error
         existing_stmt = select(TelemetrySample).where(
@@ -848,40 +923,47 @@ class MovementRecorder:
         if target_sim_time < 0.0:
             raise InvalidRewindTargetError(f"Rewind target {target_sim_time} cannot be negative")
 
+        uow.session.flush()
+
         # 1. Delete MovementLog rows with enter_sim_time > target_sim_time
-        del_ml_stmt = select(MovementLog).where(
-            MovementLog.state_id == state_id,
-            MovementLog.enter_sim_time > target_sim_time,
+        uow.session.execute(
+            delete(MovementLog).where(
+                MovementLog.state_id == state_id,
+                MovementLog.enter_sim_time > target_sim_time,
+            ),
+            execution_options={"synchronize_session": "fetch"},
         )
-        for ml in list(uow.session.exec(del_ml_stmt).all()):
-            uow.session.delete(ml)
 
         # 2. Delete TelemetrySample rows with sim_time > target_sim_time
-        del_ts_stmt = select(TelemetrySample).where(
-            TelemetrySample.state_id == state_id,
-            TelemetrySample.sim_time > target_sim_time,
+        uow.session.execute(
+            delete(TelemetrySample).where(
+                TelemetrySample.state_id == state_id,
+                TelemetrySample.sim_time > target_sim_time,
+            ),
+            execution_options={"synchronize_session": "fetch"},
         )
-        for ts in list(uow.session.exec(del_ts_stmt).all()):
-            uow.session.delete(ts)
 
         # 3. If target_sim_time == 0.0 (Genesis reset), delete non-storage rows
         if target_sim_time == 0.0:
-            del_non_storage = select(MovementLog).where(
-                MovementLog.state_id == state_id,
-                MovementLog.state_type != LUStateType.IN_STORAGE,
+            uow.session.execute(
+                delete(MovementLog).where(
+                    MovementLog.state_id == state_id,
+                    MovementLog.state_type != LUStateType.IN_STORAGE,
+                ),
+                execution_options={"synchronize_session": "fetch"},
             )
-            for ml in list(uow.session.exec(del_non_storage).all()):
-                uow.session.delete(ml)
 
         # 4. Reopen intervals spanning target_sim_time (enter_sim_time <= target_sim_time < exit_sim_time)
-        reopen_stmt = select(MovementLog).where(
-            MovementLog.state_id == state_id,
-            MovementLog.enter_sim_time <= target_sim_time,
-            MovementLog.exit_sim_time > target_sim_time,
+        uow.session.execute(
+            update(MovementLog)
+            .where(
+                MovementLog.state_id == state_id,
+                MovementLog.enter_sim_time <= target_sim_time,
+                MovementLog.exit_sim_time > target_sim_time,
+            )
+            .values(exit_sim_time=None),
+            execution_options={"synchronize_session": "fetch"},
         )
-        for ml in list(uow.session.exec(reopen_stmt).all()):
-            ml.exit_sim_time = None
-            uow.session.add(ml)
 
         uow.session.flush()
 
