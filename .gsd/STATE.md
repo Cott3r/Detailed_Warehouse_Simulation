@@ -1,13 +1,13 @@
 # STATE.md — Project Memory
 
-> **Last Updated**: 2026-11-23 11:42
+> **Last Updated**: 2026-11-23 12:11
 > **Milestone**: `v7.0` — Branching Checkpoints, Unified Profile/State/Checkpoint Selector & Extended Simulation Statistics (`warehouse_sim`)
 
 ## Current Position
 - **Milestone**: `v7.0` — Branching Checkpoints, Unified Profile/State/Checkpoint Selector & Extended Simulation Statistics (`warehouse_sim`)
-- **Phase**: 4 (completed)
-- **Task**: All tasks complete (Milestone `v7.0` complete)
-- **Status**: Verified
+- **Phase**: 5 (Staggered Batch Picking Order Scheduling & Concurrency Control)
+- **Task**: Phase 5 added to roadmap; awaiting planning
+- **Status**: Not started
 
 ## Last Session Summary
 - Phase 1 executed across 3 waves (`3` plans, `9` tasks) and independently verified (`PASS`, `10/10` must-haves in `.gsd/phases/1/VERIFICATION.md`).
@@ -17,9 +17,10 @@
   - Frontend verification (`npm --prefix warehouse_sim/frontend run verify`): `tsc --noEmit` (0 errors), `vitest run` (`24` test files, `330` tests passed), `vite build` (`1525` modules transformed).
   - Live isolated FastAPI + WebSocket + Vite preview SPA smoke verification (`/`, `/statistics`, `/api/health`, `/api/profiles`, genesis `t = 0`, checkpoints, branching, `LIVE`/`REPLAY` statistics parity, WebSocket `extended_statistics`) passed with `warehouse_sim/src/data/warehouse_sim.db` unchanged.
   - Full backend `pytest` suite (`warehouse_sim/.venv/bin/pytest warehouse_sim/tests -v`): `383 passed` across all `27` test modules.
+- Added Phase 5 (`Staggered Batch Picking Order Scheduling & Concurrency Control`) to `.gsd/ROADMAP.md`.
 
 ## In-Progress Work
-- None (Milestone `v7.0` Phases 1–4 complete and verified).
+- None (Phase 5 added to roadmap; ready for `/plan 5`).
 
 ## Blockers
 - None.
@@ -36,4 +37,4 @@
 - `warehouse_sim/frontend/src/utils/statistics.ts`, `warehouse_sim/frontend/src/store/useSimStore.ts`, `warehouse_sim/frontend/src/components/statistics/StatisticsLineChart.tsx`, `warehouse_sim/frontend/src/components/statistics/SkuFilterBar.tsx`, `warehouse_sim/frontend/src/pages/StatisticsPage.tsx`, `warehouse_sim/frontend/src/components/WarehouseMap.tsx`, `warehouse_sim/frontend/src/components/ControlHeader.tsx`, `warehouse_sim/frontend/src/App.tsx`: Phase 4 implementation files.
 
 ## Next Steps
-1. Milestone `v7.0` is complete — archive Milestone `v7.0` or begin planning the next milestone when ready.
+1. Run `/plan 5` to create execution plans for Phase 5.
