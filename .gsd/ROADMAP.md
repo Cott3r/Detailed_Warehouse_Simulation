@@ -12,11 +12,11 @@
   - Active transport orders (TPOs) count at any given time
   - Active picking stations count at any given time
 - [x] **Unified Profile, Savestate & Checkpoint API (`sim_service.py`, `runtime.py`, `routes.py`, `schemas.py`)**: Expose the full hierarchy of warehouse profiles, branched simulation states, and checkpoints (`GET /api/profiles`), support explicitly creating a brand-new `t = 0` savestate from any profile, switching between any saved state or warehouse, saving checkpoints at live or replay `sim_time`, loading/branching from any checkpoint, and serving the extended time-series statistics via `/timeline` and snapshot/statistics payloads.
-- [ ] **Frontend Profile/State/Checkpoint Selector, Save/Branch Controls & Statistics UI (`ControlHeader.tsx`, `ReplayTimeline.tsx`, `useSimStore.ts`)**: Upgrade the profile selection UI to display profiles, states, and branching checkpoints together (allowing switching between any warehouse, state, or checkpoint, plus creating a brand-new `t = 0` savestate from any profile), provide intuitive Save Checkpoint / Branch Checkpoint controls in live and replay modes, and display the 5 new time-series statistics (per-item & total High Bay pallets, per-item & total SCP Reserve cases, active repacking stations, active TPOs, active picking stations) in the frontend UI.
-- [ ] **Tests & Build Verification**: Comprehensive backend `pytest` unit/integration tests and frontend Vitest, `tsc --noEmit`, and `vite build` verification with zero regressions.
+- [x] **Frontend Profile/State/Checkpoint Selector, Save/Branch Controls & Statistics UI (`ControlHeader.tsx`, `ReplayTimeline.tsx`, `useSimStore.ts`)**: Upgrade the profile selection UI to display profiles, states, and branching checkpoints together (allowing switching between any warehouse, state, or checkpoint, plus creating a brand-new `t = 0` savestate from any profile), provide intuitive Save Checkpoint / Branch Checkpoint controls in live and replay modes, and display the 5 new time-series statistics (per-item & total High Bay pallets, per-item & total SCP Reserve cases, active repacking stations, active TPOs, active picking stations) in the frontend UI.
+- [x] **Tests & Build Verification**: Comprehensive backend `pytest` unit/integration tests and frontend Vitest, `tsc --noEmit`, and `vite build` verification with zero regressions.
 
 ## Nice-to-Haves
-- [ ] Visual branch badge / parent checkpoint indicator in the selector and timeline markers, plus interactive item filter pills on the per-item High Bay Pallets and SCP Reserve Cases statistics charts.
+- [x] Visual branch badge / parent checkpoint indicator in the selector and timeline markers, plus interactive item filter pills on the per-item High Bay Pallets and SCP Reserve Cases statistics charts.
 
 ## Phases
 
@@ -33,7 +33,7 @@
 **Objective**: Update TypeScript contracts (`warehouse.ts`), API client (`api.ts`), Zustand store (`useSimStore.ts`), `ControlHeader.tsx`, and `ReplayTimeline.tsx` so users can save checkpoints in time, view the full branching hierarchy of profiles, states, and checkpoints in the profile selector, switch between any warehouse/state/checkpoint, branch from a checkpoint in time, or launch a brand-new `t = 0` savestate from any profile.
 
 ### Phase 4: Frontend Time-Series Statistics Visualization & End-to-End Verification
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 **Objective**: Build and integrate frontend visualization for the 5 persisted statistics (per-item and total High Bay Reserve pallets, per-item and total SCP Reserve cases, active repacking stations, active TPOs, and active picking stations over time), and run full backend `pytest`, frontend Vitest, `tsc --noEmit`, `vite build`, and live verification.
 
 ## Archived Milestones
