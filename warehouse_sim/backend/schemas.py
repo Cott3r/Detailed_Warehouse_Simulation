@@ -13,6 +13,7 @@ from warehouse_sim.src.config_schema import ExactOrderLineSpec, ExactOrderSpec
 from warehouse_sim.src.models import OrderStatus, SimulationRunStatus, StationVisualStatus
 from warehouse_sim.src.services.sim_service import (
     AvailableCatalogItemDTO,
+    CatalogSearchResultDTO,
     CheckpointSummaryDTO,
     PIOConfigSnapshot,
     StateSummaryDTO,
@@ -193,6 +194,8 @@ class PIOConfigResponse(BaseModel):
     next_wave_sim_time: Optional[float] = None
     target_cubature: TargetCubatureSummarySchema
     available_items: list[AvailableCatalogItemSchema] = Field(default_factory=list)
+    catalog_total_count: int = 0
+    catalog_is_truncated: bool = False
     picking_station_count: Optional[int] = None
     fastest_picking_case_time_s: Optional[float] = None
     picking_reserve_to_station_transit_s: Optional[float] = None
@@ -256,10 +259,55 @@ class PIOConfigResponse(BaseModel):
                 )
                 for item in dto.available_items
             ],
+            catalog_total_count=dto.catalog_total_count,
+            catalog_is_truncated=dto.catalog_is_truncated,
             picking_station_count=dto.picking_station_count,
             fastest_picking_case_time_s=dto.fastest_picking_case_time_s,
             picking_reserve_to_station_transit_s=dto.picking_reserve_to_station_transit_s,
             snapshot=snapshot,
+        )
+
+
+class CatalogSearchResponse(BaseModel):
+    """Paginated server-side catalog search response for SKU selectors."""
+
+    profile_id: str
+    state_id: UUID
+    total_count: int
+    filtered_count: int
+    limit: int
+    offset: int
+    has_more: bool
+    items: list[AvailableCatalogItemSchema] = Field(default_factory=list)
+
+    @classmethod
+    def from_dto(
+        cls,
+        profile_id: str,
+        dto: CatalogSearchResultDTO,
+    ) -> CatalogSearchResponse:
+        """Map a SimulationManager CatalogSearchResultDTO into a REST response."""
+        return cls(
+            profile_id=profile_id,
+            state_id=dto.state_id,
+            total_count=dto.total_count,
+            filtered_count=dto.filtered_count,
+            limit=dto.limit,
+            offset=dto.offset,
+            has_more=dto.has_more,
+            items=[
+                AvailableCatalogItemSchema(
+                    item_number=item.item_number,
+                    name=item.name,
+                    abc_class=item.abc_class,
+                    weight_kg_per_case=item.weight_kg_per_case,
+                    default_pkv_code=item.default_pkv_code,
+                    cases_per_layer=item.cases_per_layer,
+                    layers_per_pallet=item.layers_per_pallet,
+                    case_volume_m3=item.case_volume_m3,
+                )
+                for item in dto.items
+            ],
         )
 
 
@@ -594,6 +642,7 @@ __all__ = [
     "WarehouseMetricsSnapshot",
     "PIOConfigSnapshot",
     "AvailableCatalogItemDTO",
+    "CatalogSearchResultDTO",
     "TargetCubatureSummaryDTO",
     # Backend REST / WS models
     "LoadProfileRequest",
@@ -607,6 +656,7 @@ __all__ = [
     "ExactOrderLineSchema",
     "ExactOrderSpecSchema",
     "AvailableCatalogItemSchema",
+    "CatalogSearchResponse",
     "TargetCubatureSummarySchema",
     "PIOConfigResponse",
     "UpdatePIOConfigRequest",

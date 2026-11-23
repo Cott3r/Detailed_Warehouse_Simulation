@@ -49,6 +49,7 @@ from warehouse_sim.src.models import (
     TransportOrder,
 )
 from warehouse_sim.src.services.sim_service import (
+    CatalogSearchResultDTO,
     CheckpointNotFoundError,
     PIOConfigSnapshot,
     ProfileNotFoundError,
@@ -516,10 +517,35 @@ class ProfileRunner:
 
             return await asyncio.to_thread(self.manager.get_snapshot)
 
-    async def get_pio_config(self) -> PIOConfigSnapshot:
-        """Returns the live PIO generator configuration, queue cursor, and catalog metadata."""
+    async def get_pio_config(
+        self,
+        include_catalog: Optional[bool] = None,
+        catalog_preview_limit: int = 50,
+    ) -> PIOConfigSnapshot:
+        """Returns the live PIO generator configuration, queue cursor, and bounded catalog metadata."""
         async with self.lock:
-            return await asyncio.to_thread(self.manager.get_pio_config)
+            return await asyncio.to_thread(
+                self.manager.get_pio_config,
+                include_catalog=include_catalog,
+                catalog_preview_limit=catalog_preview_limit,
+            )
+
+    async def search_catalog(
+        self,
+        q: Optional[str] = None,
+        abc_class: Optional[Literal["A", "B", "C"]] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> CatalogSearchResultDTO:
+        """Searches and paginates the active SKU catalog via worker thread."""
+        async with self.lock:
+            return await asyncio.to_thread(
+                self.manager.search_catalog,
+                q=q,
+                abc_class=abc_class,
+                limit=limit,
+                offset=offset,
+            )
 
     async def update_pio_config(
         self,

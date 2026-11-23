@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import NoReturn, Optional
+from typing import Literal, NoReturn, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -19,6 +19,7 @@ from warehouse_sim.backend.schemas import (
     BranchAtTimeRequest,
     BranchCheckpointRequest,
     BranchStateResponse,
+    CatalogSearchResponse,
     CheckpointResponse,
     CheckpointSummaryDTO,
     CreateCheckpointRequest,
@@ -200,9 +201,13 @@ async def control_simulation(
 )
 async def get_orders_config(
     profile_id: str,
+    include_catalog: Optional[bool] = Query(
+        default=None,
+        description="Optional override to include full catalog (true), omit catalog (false), or auto-preview (null)",
+    ),
     registry: RunnerRegistry = Depends(get_registry),
 ) -> PIOConfigResponse:
-    """Returns the live PIO generation configuration, wave queue state, and SKU catalog."""
+    """Returns the live PIO generation configuration, wave queue state, and bounded SKU catalog."""
     runner = registry.get_runner(profile_id)
     if runner is None:
         raise HTTPException(
@@ -211,8 +216,35 @@ async def get_orders_config(
         )
 
     try:
-        dto = await runner.get_pio_config()
+        dto = await runner.get_pio_config(include_catalog=include_catalog)
         return PIOConfigResponse.from_dto(profile_id=runner.profile_name, dto=dto)
+    except (StateNotFoundError, ProfileNotFoundError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+
+
+@api_router.get(
+    "/simulation/{profile_id}/catalog",
+    response_model=CatalogSearchResponse,
+)
+async def search_catalog(
+    profile_id: str,
+    q: Optional[str] = Query(default=None, description="Case-insensitive SKU number or description substring"),
+    abc_class: Optional[Literal["A", "B", "C"]] = Query(default=None, description="Optional ABC class filter"),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    registry: RunnerRegistry = Depends(get_registry),
+) -> CatalogSearchResponse:
+    """Searches and paginates the active warehouse SKU catalog server-side."""
+    runner = _require_runner(registry, profile_id)
+
+    try:
+        dto = await runner.search_catalog(
+            q=q,
+            abc_class=abc_class,
+            limit=limit,
+            offset=offset,
+        )
+        return CatalogSearchResponse.from_dto(profile_id=runner.profile_name, dto=dto)
     except (StateNotFoundError, ProfileNotFoundError) as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 

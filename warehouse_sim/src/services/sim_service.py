@@ -74,6 +74,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _UNSET: Any = object()
+CATALOG_PREVIEW_THRESHOLD = 200
+CATALOG_PREVIEW_LIMIT = 50
 
 
 def _coerce_exact_order_spec(spec: ExactOrderSpec | dict[str, Any]) -> ExactOrderSpec:
@@ -231,9 +233,22 @@ class PIOConfigSnapshot(BaseModel):
     next_wave_sim_time: Optional[float] = None
     target_cubature: TargetCubatureSummaryDTO
     available_items: list[AvailableCatalogItemDTO] = Field(default_factory=list)
+    catalog_total_count: int = 0
+    catalog_is_truncated: bool = False
     picking_station_count: Optional[int] = None
     fastest_picking_case_time_s: Optional[float] = None
     picking_reserve_to_station_transit_s: Optional[float] = None
+
+
+class CatalogSearchResultDTO(BaseModel):
+    profile_id: str
+    state_id: UUID
+    total_count: int
+    filtered_count: int
+    limit: int
+    offset: int
+    has_more: bool
+    items: list[AvailableCatalogItemDTO] = Field(default_factory=list)
 
 
 # =============================================================================
@@ -352,6 +367,14 @@ class SimulationManager:
         self._cached_metrics: Optional[WarehouseMetricsSnapshot] = None
         self.recorder = MovementRecorder()
         self._cached_snapshot: Optional[WarehouseSnapshotPayload] = None
+        self._catalog_index_cache: Optional[
+            tuple[
+                WarehouseConfig,
+                int,
+                list[tuple[str, str, str, AvailableCatalogItemDTO]],
+                dict[str, str],
+            ]
+        ] = None
 
     @property
     def last_error(self) -> Optional[Exception]:
@@ -1071,8 +1094,65 @@ class SimulationManager:
 
             return self._cached_metrics
 
-    def get_pio_config(self) -> PIOConfigSnapshot:
-        """Returns the live PIOGeneratorConfig, queue/wave status, target cubature, and catalog SKUs."""
+    def _get_catalog_index(
+        self,
+    ) -> tuple[
+        list[tuple[str, str, str, AvailableCatalogItemDTO]],
+        dict[str, str],
+    ]:
+        """Lazily builds and caches the sorted catalog index for the active WarehouseConfig."""
+        if self._config is None:
+            raise StateNotFoundError("No active configuration loaded.")
+        cfg = self._config
+        item_count = len(cfg.items)
+        if (
+            self._catalog_index_cache is not None
+            and self._catalog_index_cache[0] is cfg
+            and self._catalog_index_cache[1] == item_count
+        ):
+            return self._catalog_index_cache[2], self._catalog_index_cache[3]
+
+        entries: list[tuple[str, str, str, AvailableCatalogItemDTO]] = []
+        name_lower_map: dict[str, str] = {}
+        for item in sorted(cfg.items, key=lambda it: it.item_number):
+            pkv = next(
+                (
+                    p
+                    for p in item.packaging_versions
+                    if p.version_code == item.default_pkv_code
+                ),
+                item.packaging_versions[0],
+            )
+            dto = AvailableCatalogItemDTO(
+                item_number=item.item_number,
+                name=item.name,
+                abc_class=item.abc_class,
+                weight_kg_per_case=item.weight_kg_per_case,
+                default_pkv_code=pkv.version_code,
+                cases_per_layer=pkv.cases_per_layer,
+                layers_per_pallet=pkv.layers_per_pallet,
+                case_volume_m3=pkv.case_volume_m3,
+            )
+            name_lower = item.name.lower()
+            entries.append(
+                (
+                    item.item_number.lower(),
+                    name_lower,
+                    item.abc_class.upper(),
+                    dto,
+                )
+            )
+            name_lower_map[item.item_number] = name_lower
+
+        self._catalog_index_cache = (cfg, item_count, entries, name_lower_map)
+        return entries, name_lower_map
+
+    def get_pio_config(
+        self,
+        include_catalog: Optional[bool] = None,
+        catalog_preview_limit: int = CATALOG_PREVIEW_LIMIT,
+    ) -> PIOConfigSnapshot:
+        """Returns the live PIOGeneratorConfig, queue/wave status, target cubature, and bounded SKU catalog."""
         with self._lock:
             if self._active_state_id is None or self._engine is None:
                 raise StateNotFoundError("No active state initialized.")
@@ -1134,28 +1214,23 @@ class SimulationManager:
                     max_weight_kg=cubature_cfg.max_weight_kg,
                 )
 
-                available_items: list[AvailableCatalogItemDTO] = []
-                for item in sorted(self._config.items, key=lambda it: it.item_number):
-                    pkv = next(
-                        (
-                            p
-                            for p in item.packaging_versions
-                            if p.version_code == item.default_pkv_code
-                        ),
-                        item.packaging_versions[0],
-                    )
-                    available_items.append(
-                        AvailableCatalogItemDTO(
-                            item_number=item.item_number,
-                            name=item.name,
-                            abc_class=item.abc_class,
-                            weight_kg_per_case=item.weight_kg_per_case,
-                            default_pkv_code=pkv.version_code,
-                            cases_per_layer=pkv.cases_per_layer,
-                            layers_per_pallet=pkv.layers_per_pallet,
-                            case_volume_m3=pkv.case_volume_m3,
-                        )
-                    )
+                cached_entries, _ = self._get_catalog_index()
+                catalog_total_count = len(cached_entries)
+                if include_catalog is False:
+                    available_items: list[AvailableCatalogItemDTO] = []
+                    catalog_is_truncated = catalog_total_count > 0
+                elif (
+                    include_catalog is True
+                    or catalog_total_count <= CATALOG_PREVIEW_THRESHOLD
+                ):
+                    available_items = [entry[3] for entry in cached_entries]
+                    catalog_is_truncated = False
+                else:
+                    preview_cap = max(0, int(catalog_preview_limit))
+                    available_items = [
+                        entry[3] for entry in cached_entries[:preview_cap]
+                    ]
+                    catalog_is_truncated = catalog_total_count > len(available_items)
 
                 profile_name = self._active_profile_name or (
                     prof.profile_name
@@ -1173,12 +1248,76 @@ class SimulationManager:
                     next_wave_sim_time=next_wave_sim_time,
                     target_cubature=target_cubature,
                     available_items=available_items,
+                    catalog_total_count=catalog_total_count,
+                    catalog_is_truncated=catalog_is_truncated,
                     picking_station_count=self._config.stations.picking_robot.count,
                     fastest_picking_case_time_s=self._config.stations.picking_robot.time_per_case_s,
                     picking_reserve_to_station_transit_s=(
                         self._config.transport.picking_reserve_to_picking_s
                     ),
                 )
+
+    def search_catalog(
+        self,
+        q: Optional[str] = None,
+        abc_class: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> CatalogSearchResultDTO:
+        """Searches and paginates the active SKU catalog by substring and ABC class."""
+        with self._lock:
+            if self._active_state_id is None or self._engine is None:
+                raise StateNotFoundError("No active state initialized.")
+            self._sync_config_from_engine()
+
+            cached_entries, _ = self._get_catalog_index()
+            total_count = len(cached_entries)
+            q_norm = (q or "").strip().lower()
+            abc_norm = (abc_class or "").strip().upper() or None
+            clamped_limit = max(1, min(200, int(limit)))
+            clamped_offset = max(0, int(offset))
+
+            if not q_norm:
+                if abc_norm is None:
+                    matches = [entry[3] for entry in cached_entries]
+                else:
+                    matches = [
+                        entry[3] for entry in cached_entries if entry[2] == abc_norm
+                    ]
+            else:
+                ranked: list[tuple[int, str, AvailableCatalogItemDTO]] = []
+                for item_num_lower, desc_lower, abc_val, dto in cached_entries:
+                    if abc_norm is not None and abc_val != abc_norm:
+                        continue
+                    if item_num_lower == q_norm:
+                        rank = 0
+                    elif item_num_lower.startswith(q_norm):
+                        rank = 1
+                    elif q_norm in item_num_lower or q_norm in desc_lower:
+                        rank = 2
+                    else:
+                        continue
+                    ranked.append((rank, dto.item_number, dto))
+                ranked.sort(key=lambda row: (row[0], row[1]))
+                matches = [row[2] for row in ranked]
+
+            filtered_count = len(matches)
+            page = matches[clamped_offset : clamped_offset + clamped_limit]
+            has_more = (clamped_offset + len(page)) < filtered_count
+
+            profile_name = self._active_profile_name or (
+                self._config.profile_name if self._config is not None else ""
+            )
+            return CatalogSearchResultDTO(
+                profile_id=profile_name,
+                state_id=self._active_state_id,
+                total_count=total_count,
+                filtered_count=filtered_count,
+                limit=clamped_limit,
+                offset=clamped_offset,
+                has_more=has_more,
+                items=page,
+            )
 
     def update_pio_config(
         self,
