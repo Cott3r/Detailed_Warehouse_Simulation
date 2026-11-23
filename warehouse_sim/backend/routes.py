@@ -398,6 +398,10 @@ async def get_timeline(
     profile_id: str,
     state_id: Optional[UUID] = Query(default=None),
     max_points: int = Query(default=500, ge=10, le=5000),
+    include_per_item: Optional[bool] = Query(
+        default=None,
+        description="Include per-SKU series maps (defaults to true for <=100 SKUs, false above)",
+    ),
     registry: RunnerRegistry = Depends(get_registry),
 ) -> TimelineResponse:
     """Returns timeline time-series metrics and event markers for the replay slider."""
@@ -410,6 +414,7 @@ async def get_timeline(
             runner.manager.get_timeline,
             state_id=state_id,
             max_points=max_points,
+            include_per_item=include_per_item,
         )
     except StateNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
@@ -540,6 +545,8 @@ async def get_simulation_statistics(
     state_id: Optional[UUID] = Query(default=None, description="Optional target state UUID"),
     sim_time: Optional[float] = Query(default=None, description="Point-in-time timestamp for replay statistics"),
     max_points: int = Query(default=500, ge=10, le=5000),
+    skus: Optional[list[str]] = Query(default=None, description="Specific SKU item numbers to include (supports repeated or comma-separated)"),
+    top_n: Optional[int] = Query(default=None, ge=1, le=100, description="Top-N SKU limit for large catalogs"),
     registry: RunnerRegistry = Depends(get_registry),
 ) -> SimulationStatisticsResponse:
     """Returns current point-in-time extended statistics alongside historical time-series data."""
@@ -556,6 +563,8 @@ async def get_simulation_statistics(
             state_id=state_id,
             sim_time=sim_time,
             max_points=max_points,
+            skus=skus,
+            top_n=top_n,
         )
     except (
         StateNotFoundError,
@@ -601,9 +610,17 @@ async def get_zone_detail(
     zone_id: str,
     sim_time: Optional[float] = Query(default=None, description="Point-in-time timestamp for historical reconstruction"),
     state_id: Optional[UUID] = Query(default=None, description="Optional target state UUID"),
+    limit: Optional[int] = Query(default=None, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    search: Optional[str] = Query(default=None),
+    lu_type: Optional[str] = Query(default=None),
+    sku_filter: Optional[str] = Query(default=None),
+    sku_limit: Optional[int] = Query(default=None, ge=1, le=500),
+    sku_offset: int = Query(default=0, ge=0),
+    sku_search: Optional[str] = Query(default=None),
     registry: RunnerRegistry = Depends(get_registry),
 ) -> ZoneDetailResponse:
-    """Returns uncapped Zone details (SKUs, Pallets, Trays, Workers, Robots, Stations) for one of the 5 warehouse zones."""
+    """Returns searchable, auto-paginated Zone details for one of the 5 warehouse zones."""
     if sim_time is not None and sim_time < 0.0:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -619,6 +636,14 @@ async def get_zone_detail(
             zone_id=zone_id,
             sim_time=sim_time,
             state_id=state_id,
+            limit=limit,
+            offset=offset,
+            search=search,
+            lu_type=lu_type,
+            sku_filter=sku_filter,
+            sku_limit=sku_limit,
+            sku_offset=sku_offset,
+            sku_search=sku_search,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))

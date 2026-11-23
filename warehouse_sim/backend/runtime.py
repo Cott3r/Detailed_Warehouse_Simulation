@@ -422,6 +422,8 @@ class ProfileRunner:
         state_id: Optional[UUID] = None,
         sim_time: Optional[float] = None,
         max_points: int = 500,
+        skus: Optional[list[str]] = None,
+        top_n: Optional[int] = None,
     ) -> SimulationStatisticsResponse:
         """Returns current point-in-time extended statistics alongside historical time-series data."""
         if state_id is not None:
@@ -431,6 +433,8 @@ class ProfileRunner:
             state_id=state_id,
             sim_time=sim_time,
             max_points=max_points,
+            skus=skus,
+            top_n=top_n,
         )
         return SimulationStatisticsResponse(
             profile_id=self.profile_name,
@@ -442,6 +446,10 @@ class ProfileRunner:
             max_sim_time=stats_dto.timeline.max_sim_time,
             series=stats_dto.timeline.series,
             markers=stats_dto.timeline.markers,
+            catalog_sku_count=stats_dto.catalog_sku_count,
+            hb_active_sku_count=stats_dto.hb_active_sku_count,
+            scp_active_sku_count=stats_dto.scp_active_sku_count,
+            is_truncated=stats_dto.is_truncated,
         )
 
     async def execute_control(
@@ -617,13 +625,29 @@ class ProfileRunner:
         zone_id: str,
         sim_time: Optional[float] = None,
         state_id: Optional[UUID] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        search: Optional[str] = None,
+        lu_type: Optional[str] = None,
+        sku_filter: Optional[str] = None,
+        sku_limit: Optional[int] = None,
+        sku_offset: int = 0,
+        sku_search: Optional[str] = None,
     ) -> ZoneDetailResponse:
-        """Returns uncapped Zone details (SKUs, Pallets, Trays, Workers, Robots, Stations) for one of the 5 warehouse zones."""
+        """Returns searchable, auto-paginated Zone details for one of the 5 warehouse zones."""
         return await asyncio.to_thread(
             self.manager.get_zone_detail,
             zone_id=zone_id,
             state_id=state_id,
             sim_time=sim_time,
+            limit=limit,
+            offset=offset,
+            search=search,
+            lu_type=lu_type,
+            sku_filter=sku_filter,
+            sku_limit=sku_limit,
+            sku_offset=sku_offset,
+            sku_search=sku_search,
         )
 
     async def get_order_timeline(
