@@ -7,7 +7,10 @@ import heapq
 import json
 import time
 from typing import Any, Optional
-from uuid import UUID
+from uuid import UUID, uuid4
+
+from sqlalchemy import delete, func
+from sqlmodel import select
 
 from warehouse_sim.src.config_schema import PIOGeneratorConfig, WarehouseConfig
 from warehouse_sim.src.database import DatabaseManager, UnitOfWork
@@ -19,6 +22,7 @@ from warehouse_sim.src.models import (
     LoadingAidType,
     LoadingUnit,
     LoadingUnitItem,
+    MovementLog,
     OrderStatus,
     PackagingVersion,
     PickingOrder,
@@ -120,25 +124,28 @@ class SCPEngine:
         Preserves non-heap audit records (such as 'PIO_BATCH_GENERATED' and '_CHECKPOINT_ID_MAP')
         while replacing all pending discrete EventType records with current heap contents.
         """
-        existing_records = uow.states.get_events(self.state_id)
         valid_event_types = {e.value for e in EventType}
-
-        for r in existing_records:
-            if r.event_type in valid_event_types:
-                uow.session.delete(r)
-        uow.session.flush()
-
-        for ev in self.events:
-            rec = SimulationEventRecord(
-                state_id=self.state_id,
-                sequence_id=ev.sequence_id,
-                sim_time=ev.sim_time,
-                priority=ev.priority,
-                event_type=ev.event_type.value,
-                entity_id=ev.entity_id,
-                payload_json=json.dumps(ev.payload),
+        uow.session.exec(
+            delete(SimulationEventRecord).where(
+                SimulationEventRecord.state_id == self.state_id,
+                SimulationEventRecord.event_type.in_(valid_event_types),
             )
-            uow.session.add(rec)
+        )
+        if self.events:
+            mappings = [
+                {
+                    "id": uuid4(),
+                    "state_id": self.state_id,
+                    "sequence_id": ev.sequence_id,
+                    "sim_time": ev.sim_time,
+                    "priority": ev.priority,
+                    "event_type": ev.event_type.value,
+                    "entity_id": ev.entity_id,
+                    "payload_json": json.dumps(ev.payload),
+                }
+                for ev in self.events
+            ]
+            uow.session.bulk_insert_mappings(SimulationEventRecord, mappings)
         uow.session.flush()
 
     # =========================================================================
@@ -162,14 +169,26 @@ class SCPEngine:
 
     def _get_occupied_lanes(self, uow: UnitOfWork, corridor_id: CorridorId) -> set[int]:
         """Returns set of occupied lane indices for active IN_PROGRESS orders in corridor."""
-        active_tpos = uow.orders.get_transport_orders(
-            self.state_id, status=OrderStatus.IN_PROGRESS
+        stmt = select(
+            TransportOrder.lane_index,
+            TransportOrder.source_zone,
+            TransportOrder.target_zone,
+        ).where(
+            TransportOrder.state_id == self.state_id,
+            TransportOrder.status == OrderStatus.IN_PROGRESS,
+            TransportOrder.lane_index.is_not(None),
         )
-        return {
-            t.lane_index
-            for t in active_tpos
-            if t.lane_index is not None and self._resolve_tpo_corridor_id(t) == corridor_id
-        }
+        occupied: set[int] = set()
+        for lane_idx, src_zone, dst_zone in uow.session.exec(stmt).all():
+            if lane_idx is None:
+                continue
+            try:
+                resolved = self.recorder.resolve_corridor_id(src_zone, dst_zone)
+            except Exception:
+                resolved = None
+            if resolved == corridor_id:
+                occupied.add(lane_idx)
+        return occupied
 
     def _dispatch_or_queue_corridor_tpo(
         self,
@@ -296,18 +315,24 @@ class SCPEngine:
         if not self.auto_generate_pios:
             return
 
+        if self.generator.config != self.config.pio_generator:
+            self.generator = PickingOrderGenerator(self.config.pio_generator, self.rng)
+
         if state.rng_state_json and state.rng_state_json != "{}":
             self.generator.restore_rng_state(state.rng_state_json)
 
         _, should_continue = self.generator.generate_wave(uow, self.state_id, self.config)
 
-        # Refresh state and sync engine PRNG
+        # Refresh state and sync engine PRNG while preserving generator catalog & ABC caches
         state = uow.states.get_by_id(self.state_id)
         if state is None:
             raise ValueError(f"State {self.state_id} not found")
         if state.rng_state_json and state.rng_state_json != "{}":
             self.rng = uow.states.create_seeded_rng(state.master_seed, state.rng_state_json)
-        self.generator = PickingOrderGenerator(self.config.pio_generator, self.rng)
+        if self.generator.config != self.config.pio_generator:
+            self.generator = PickingOrderGenerator(self.config.pio_generator, self.rng)
+        else:
+            self.generator.strategy.rng = self.rng
 
         if not should_continue:
             self.auto_generate_pios = False
@@ -358,8 +383,16 @@ class SCPEngine:
         report = self.scheduler.schedule_tick(uow, self.state_id, self.config, event.sim_time)
 
         if report.dispatched_tpos:
-            all_tpos = uow.orders.get_transport_orders(self.state_id)
-            tpo_map = {t.id: t for t in all_tpos}
+            tpo_map: dict[UUID, TransportOrder] = {}
+            for idx in range(0, len(report.dispatched_tpos), 900):
+                chunk = report.dispatched_tpos[idx : idx + 900]
+                for tpo_row in uow.session.exec(
+                    select(TransportOrder).where(
+                        TransportOrder.state_id == self.state_id,
+                        TransportOrder.id.in_(chunk),
+                    )
+                ).all():
+                    tpo_map[tpo_row.id] = tpo_row
             for tpo_id in report.dispatched_tpos:
                 tpo = tpo_map.get(tpo_id)
                 if tpo:
@@ -409,6 +442,8 @@ class SCPEngine:
             )
         )
 
+        # Flush staged slice mutations so checkpoint snapshot cloning sees consistent DB state
+        uow.session.flush()
         self.create_checkpoint(
             checkpoint_name=f"AUTO-{int(event.sim_time)}",
             checkpoint_type=CheckpointType.AUTO,
@@ -901,29 +936,36 @@ class SCPEngine:
         self._cases_picked_in_slice += 1
 
         if pio.total_cases_picked < pio.total_cases_required:
-            # Dispatch next allocated tray from PICKING_RESERVE
-            lines = uow.orders.get_picking_order_lines(pio.id)
+            # Dispatch next allocated tray from PICKING_RESERVE via single JOIN query
             next_line = next((l for l in lines if l.cases_picked < l.cases_required), None)
 
-            allocated_trays = [
-                t
-                for t in uow.inventory.get_loading_units(
-                    self.state_id, StorageAreaType.PICKING_RESERVE
-                )
-                if t.allocated_to_order_id == pio.id and t.in_transit_tpo_id is None
-            ]
+            tray_rows = list(
+                uow.session.exec(
+                    select(LoadingUnit, LoadingUnitItem.item_id)
+                    .outerjoin(
+                        LoadingUnitItem,
+                        (LoadingUnitItem.lu_id == LoadingUnit.id)
+                        & (LoadingUnitItem.state_id == self.state_id),
+                    )
+                    .where(
+                        LoadingUnit.state_id == self.state_id,
+                        LoadingUnit.current_area_type == StorageAreaType.PICKING_RESERVE,
+                        LoadingUnit.allocated_to_order_id == pio.id,
+                        LoadingUnit.in_transit_tpo_id.is_(None),
+                    )
+                    .order_by(LoadingUnit.lu_barcode)
+                ).all()
+            )
 
             chosen_tray = None
             if next_line:
-                for t in allocated_trays:
-                    t_items = uow.inventory.get_loading_unit_items(t.id)
-                    if t_items and t_items[0].item_id == next_line.item_id:
-                        chosen_tray = t
+                for tray_lu, tray_item_id in tray_rows:
+                    if tray_item_id == next_line.item_id:
+                        chosen_tray = tray_lu
                         break
 
-            if not chosen_tray and allocated_trays:
-                allocated_trays.sort(key=lambda t: t.lu_barcode)
-                chosen_tray = allocated_trays[0]
+            if chosen_tray is None and tray_rows:
+                chosen_tray = tray_rows[0][0]
 
             if chosen_tray and station:
                 t_id, t_seq = uow.states.generate_deterministic_id(state, "TPO")
@@ -1125,15 +1167,14 @@ class SCPEngine:
         self._cases_picked_in_slice = 0
         self._pallets_depalletized_in_slice = 0
 
-        while self.events and self.events[0].sim_time <= target_sim_time:
-            ev = self.pop_event()
-            self.clock.sim_time = ev.sim_time
-            with self.db.unit_of_work() as uow:
-                self.handle_event(ev, uow)
-            events_processed += 1
-
-        self.clock.sim_time = target_sim_time
         with self.db.unit_of_work() as uow:
+            while self.events and self.events[0].sim_time <= target_sim_time:
+                ev = self.pop_event()
+                self.clock.sim_time = ev.sim_time
+                self.handle_event(ev, uow)
+                events_processed += 1
+
+            self.clock.sim_time = target_sim_time
             state = uow.states.get_by_id(self.state_id)
             if state:
                 state.sim_time = target_sim_time
@@ -1267,6 +1308,9 @@ class SCPEngine:
             if self._explicit_auto_generate_override is not None
             else bool(effective_auto)
         )
+        old_generator = getattr(self, "generator", None)
+        if old_generator is not None:
+            old_generator.invalidate_catalog_cache()
         self.generator = PickingOrderGenerator(self.config.pio_generator, self.rng)
 
         records = uow.states.get_events(self.state_id)
@@ -1291,14 +1335,28 @@ class SCPEngine:
         self._pallets_depalletized_in_slice = 0
 
         if state.sim_time == 0.0:
-            existing_logs = uow.replay.get_movement_logs(self.state_id)
-            if not existing_logs:
+            has_existing_log = (
+                uow.session.exec(
+                    select(MovementLog.id)
+                    .where(MovementLog.state_id == self.state_id)
+                    .limit(1)
+                ).first()
+                is not None
+            )
+            if not has_existing_log:
                 all_lus = uow.inventory.get_loading_units(self.state_id)
                 for lu in all_lus:
                     area = lu.current_area_type or StorageAreaType.HIGH_BAY_RESERVE
                     self.recorder.record_lu_storage_enter(uow, lu, area, 0.0)
-                samples = uow.replay.get_telemetry_samples(self.state_id)
-                if not samples:
+                has_sample = (
+                    uow.session.exec(
+                        select(TelemetrySample.id)
+                        .where(TelemetrySample.state_id == self.state_id)
+                        .limit(1)
+                    ).first()
+                    is not None
+                )
+                if not has_sample:
                     self.recorder.record_telemetry_sample(uow, state, 0.0)
 
     def _prune_auto_checkpoints(self, uow: UnitOfWork) -> None:
@@ -1363,26 +1421,41 @@ class SCPEngine:
     ) -> TelemetrySample:
         """Copies a TelemetrySample onto self.state_id at sim_time using active MovementLogs for corridor flows."""
         t_start = max(0.0, sim_time - 60.0)
-        has_active_logs = bool(uow.replay.get_movement_logs(self.state_id, end_time=sim_time))
+        has_active_logs = (
+            uow.session.exec(
+                select(MovementLog.id)
+                .where(
+                    MovementLog.state_id == self.state_id,
+                    MovementLog.enter_sim_time <= sim_time,
+                )
+                .limit(1)
+            ).first()
+            is not None
+        )
         if has_active_logs:
-            window_logs = uow.replay.get_movement_logs(
-                self.state_id, start_time=t_start, end_time=sim_time
+            flow_stmt = (
+                select(MovementLog.corridor_id, func.count(MovementLog.id))
+                .where(
+                    MovementLog.state_id == self.state_id,
+                    MovementLog.corridor_id.is_not(None),
+                    MovementLog.enter_sim_time <= sim_time,
+                )
+                .where(
+                    (MovementLog.exit_sim_time.is_(None))
+                    | (MovementLog.exit_sim_time >= t_start)
+                )
+                .group_by(MovementLog.corridor_id)
             )
-            flow_a_fwd = float(
-                sum(1 for m in window_logs if m.corridor_id == CorridorId.CORRIDOR_A_FORWARD)
-            )
-            flow_a_ret = float(
-                sum(1 for m in window_logs if m.corridor_id == CorridorId.CORRIDOR_A_RETURN)
-            )
-            flow_b = float(
-                sum(1 for m in window_logs if m.corridor_id == CorridorId.CORRIDOR_B)
-            )
-            flow_c = float(
-                sum(1 for m in window_logs if m.corridor_id == CorridorId.CORRIDOR_C)
-            )
-            flow_d = float(
-                sum(1 for m in window_logs if m.corridor_id == CorridorId.CORRIDOR_D)
-            )
+            flow_by_corridor: dict[CorridorId, float] = {}
+            for f_cid, f_cnt in uow.session.exec(flow_stmt).all():
+                if f_cid is not None:
+                    cid_enum = f_cid if isinstance(f_cid, CorridorId) else CorridorId(f_cid)
+                    flow_by_corridor[cid_enum] = float(f_cnt or 0)
+            flow_a_fwd = flow_by_corridor.get(CorridorId.CORRIDOR_A_FORWARD, 0.0)
+            flow_a_ret = flow_by_corridor.get(CorridorId.CORRIDOR_A_RETURN, 0.0)
+            flow_b = flow_by_corridor.get(CorridorId.CORRIDOR_B, 0.0)
+            flow_c = flow_by_corridor.get(CorridorId.CORRIDOR_C, 0.0)
+            flow_d = flow_by_corridor.get(CorridorId.CORRIDOR_D, 0.0)
         else:
             flow_a_fwd = source_sample.corridor_a_fwd_lus_per_min
             flow_a_ret = source_sample.corridor_a_ret_lus_per_min
