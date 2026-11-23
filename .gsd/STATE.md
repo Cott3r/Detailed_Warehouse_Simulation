@@ -1,20 +1,20 @@
 # STATE.md — Project Memory
 
 > **Last Updated**: 2026-11-23
-> **Milestone**: `v7.0` — Completed & Archived (tag: `v7.0`)
+> **Milestone**: `v8.0` — Scalable External/Procedural SKU Catalogs & Repacking Optimization YAML Export (`warehouse_sim`)
 
 ## Current Position
-- **Milestone**: `v7.0` — Branching Checkpoints, Unified Profile/State/Checkpoint Selector & Extended Simulation Statistics (`warehouse_sim`)
-- **Phase**: All phases (`1`–`5`) completed and archived
-- **Status**: Complete
+- **Milestone**: `v8.0` — Scalable External/Procedural SKU Catalogs & Repacking Optimization YAML Export (`warehouse_sim`)
+- **Phase**: Not started (Phases `1`–`4` planned)
+- **Status**: Milestone planned
 
 ## Last Session Summary
-- Completed and archived Milestone `v7.0` (`66/66` phase must-haves verified across Phases 1–5, plus post-Phase-5 `transport.corridor_b_paths` configurability and `default_warehouse.yaml` / `default_warehouse_zero_reserve.yaml` lane updates to `10` / `4`):
-  - Archived phase artifacts (`1`–`5`), `DECISIONS.md`, `JOURNAL.md`, and `REQUIREMENTS.md` snapshot into `.gsd/milestones/v7.0/` and generated `.gsd/milestones/v7.0-SUMMARY.md`.
-  - Refreshed `.gsd/ARCHITECTURE.md`, `.gsd/STACK.md`, `.gsd/REQUIREMENTS.md`, and reset `.gsd/ROADMAP.md`, `.gsd/DECISIONS.md`, `.gsd/JOURNAL.md`.
-  - Final verification:
-    - Frontend (`npm --prefix warehouse_sim/frontend run verify`): `tsc --noEmit` (0 errors), `vitest run` (`25` files, `342` passed), `vite build` (`1526` modules).
-    - Backend: Phase 5 full `pytest` (`401/401` passed) + post-Phase-5 targeted `pytest` across all 9 affected modules (`123/123` passed; `406` tests collected across `27` test files).
+- Completed and archived Milestone `v7.0` (tag `v7.0`).
+- Created Milestone `v8.0` in `.gsd/ROADMAP.md`, `.gsd/SPEC.md`, `.gsd/DECISIONS.md`, and `.gsd/STATE.md` with 4 phases:
+  1. Phase 1: External & Procedural SKU Catalog Schema & Generator
+  2. Phase 2: 10,000-SKU Engine, Persistence, Telemetry & UI Scalability
+  3. Phase 3: Section 5.1 Discrete Time-Bucket Repacking Optimization YAML Export (Backend & CLI)
+  4. Phase 4: Frontend Export Controls & End-to-End Verification
 
 ## In-Progress Work
 - None.
@@ -23,5 +23,4 @@
 - None.
 
 ## Next Steps
-1. Run `/new-milestone` to start the next milestone.
-2. Optionally run `/audit-milestone v7.0` to review the archived milestone.
+1. Run `/plan 1` to create Phase 1 execution plans (`External & Procedural SKU Catalog Schema & Generator`).

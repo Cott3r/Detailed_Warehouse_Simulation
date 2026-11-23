@@ -1,6 +1,6 @@
 # SPEC.md — Project Specification
 
-> **Status**: `FINALIZED` (Updated for Milestone `v7.0` — Branching Checkpoints, Unified Profile/State/Checkpoint Selector & Extended Simulation Statistics)
+> **Status**: `FINALIZED` (Updated for Milestone `v8.0` — Scalable External/Procedural SKU Catalogs & Repacking Optimization YAML Export)
 
 ## Vision
 Build **Configurable Simulated Warehouse (SCP System)** (`warehouse_sim`, completed across Milestones `v1.0`–`v3.0`) and **`./simplified_warehouse_sim`** (Milestone `v4.0`), a discrete time-bucket warehouse simulator for the Repacking / Depalletizing & Picking Reserve optimization loop that strictly satisfies [warehouse_solver_interface_requirements.md](../warehouse_solver_interface_requirements.md) and communicates with the shared external Python optimizer via a CLI interface.
@@ -30,7 +30,7 @@ While `warehouse_sim` provides the full-stack continuous/discrete-event Digital 
 1. **Multi-Instance Stage Emission (`sim_service.py` & `schemas.py`):** Emit separate `OrderTimelineStage` spans with instance metadata (`instance_id`, `label`, `entity_id`, `entity_code`) for each linked `RepackingOrder` and distinct picking/shipping/transport segment on a single PIO rather than collapsing into `[min(start), max(end)]`.
 2. **Separate Vertical Sub-Lanes per Stage Type & Instance (`OrderTimelineChart.tsx` & `orderTimeline.ts`):** Render `PLANNED`, `REPACKING`, `PICKING`, `SHIPPING`/`SHIPPED`, and `BLOCKED` on distinct non-overlapping vertical sub-lanes within each PIO row.
 
-### Milestone v7.0 (Current — `warehouse_sim` Branching Checkpoints, Unified Profile/State/Checkpoint Selector & Extended Simulation Statistics)
+### Milestone v7.0 (Completed — `warehouse_sim` Branching Checkpoints, Unified Profile/State/Checkpoint Selector & Extended Simulation Statistics)
 1. **Non-Destructive Branching Checkpoints & History Cloning (`models.py`, `database.py`, `engine.py`):** Track state & checkpoint lineage (`parent_state_id`, `parent_checkpoint_id`) and support saving checkpoints at any simulation time (live or historical replay timestamp $t$) and loading/branching from any checkpoint into a new or resumed `SimulationState` while cloning historical `MovementLog` and `TelemetrySample` records up to $t$ so the parent branch and all its checkpoints remain intact.
 2. **Comprehensive Time-Series Statistics Persistence (`models.py`, `recorder.py`, `engine.py`):** Record and persist full time-series statistics across all simulation events/ticks and checkpoint branches:
    - High Bay Reserve pallets per item (`item_number`) as well as total sum (`high_bay_pallets_total` + `high_bay_pallets_by_item`).
@@ -70,3 +70,15 @@ While `warehouse_sim` provides the full-stack continuous/discrete-event Digital 
 - [x] The profile selector displays all warehouse profiles, their saved simulation states (with branch lineage), and their checkpoints, allowing the user to switch between any warehouse/state/checkpoint or explicitly create a brand-new `t = 0` genesis savestate from any profile.
 - [x] Statistics are persisted across all time samples and branches for: (1) High Bay Reserve pallets per item and total sum, (2) SCP Picking Reserve cases per item and total sum, (3) active repacking stations at any time, (4) active TPOs at any given time, and (5) active picking stations at any given time.
 - [x] All new statistics and checkpoint/branch capabilities are exposed via the FastAPI REST/WebSocket backend, rendered in the React Digital Twin UI, and verified by backend `pytest` and frontend Vitest/`tsc`/`vite build` suites.
+
+
+### Milestone v8.0 (Current — `warehouse_sim` External/Procedural 10,000-SKU Catalogs & Section 5.1 Repacking Optimization YAML Export)
+1. **External & Procedural SKU Catalog Configuration (`config_schema.py`, `warehouse_sim/config/catalogs/`):** Separate item/SKU lineups from warehouse configuration YAML files into dedicated catalog files referenced by profiles (preserving inline `items:` compatibility), with deterministic procedural archetype generation supporting **10,000+ SKUs** without manual per-item descriptions or definitions.
+2. **10,000-SKU Scalability (`bootstrap.py`, `database.py`, `recorder.py`, `engine.py`, `frontend/`):** Bulk database seeding, bounded WebSocket/telemetry serialization, and searchable/paginated frontend views supporting 10,000-SKU profiles interactively.
+3. **Section 5.1 Discrete Time-Bucket Repacking Optimization YAML Export (`sim_service.py`, `routes.py`, `main.py`, `frontend/`):** Export current warehouse state (live or scrubbed replay `sim_time`) as a `.yaml` file compatible with `simplified_warehouse_sim` Section 5.1 inbound format (`horizon` with `t_bucket_duration` and `t_max`, High Bay pallet inventory per item, repacking station count `max_stations_a`, bucketed planned picking order demands `pio_demand_o`, SCP reserve inventory `initial_inventory_i0` and size `total_capacity_s`/`safety_limit_s_lim`, and combined travel + repacking time `layer_proc_time_l`) across `SimulationManager`, FastAPI download endpoint, CLI, and React UI.
+
+## Success Criteria (Milestone v8.0)
+- [ ] Warehouse configuration YAMLs reference external SKU catalog files (while remaining backward-compatible with inline `items:`), and procedural archetype generation deterministically produces 10,000+ valid SKUs without per-item definitions or descriptions.
+- [ ] 10,000-SKU simulation states bootstrap, execute, scrub, and stream within WebSocket frame budgets and render smoothly in the React Digital Twin UI.
+- [ ] Exporting state at live or replay `sim_time` produces a valid Section 5.1 discrete time-bucket YAML containing High Bay pallet inventory, repacking station count, bucketed planned picking orders, SCP reserve inventory & capacity, and combined travel + repacking time per item, accessible via Python service, FastAPI download endpoint, CLI, and React UI.
+- [ ] Backend `pytest` (including 10,000-SKU integration and `simplified_warehouse_sim` Section 5.1 validation round-trip) and frontend `tsc --noEmit` / Vitest / `vite build` pass with zero regressions.
