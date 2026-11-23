@@ -351,7 +351,8 @@ function StationStatusSummaryGrid({
 // -----------------------------------------------------------------------------
 
 function HighBayZoneView({ data }: { data: HighBayZoneState }) {
-  const activeSkuCount = data.sku_breakdown?.length ?? 0;
+  const activeSkuCount =
+    data.active_sku_count ?? data.sku_breakdown?.length ?? 0;
   const isReady = data.total_pallets > 0;
 
   return (
@@ -405,7 +406,7 @@ function HighBayZoneView({ data }: { data: HighBayZoneState }) {
           data-testid="high-bay-active-sku-count"
           className="font-mono text-sm font-bold text-cyan-300"
         >
-          {activeSkuCount}
+          {activeSkuCount.toLocaleString()}
         </span>
       </div>
 
@@ -536,7 +537,8 @@ function SCPReserveZoneView({ data }: { data: SCPReserveZoneState }) {
     badgeTheme = 'bg-red-950 text-red-400 border-red-500';
   }
 
-  const stockedSkuCount = Object.keys(data.sku_tray_counts || {}).length;
+  const stockedSkuCount =
+    data.stocked_sku_count ?? Object.keys(data.sku_tray_counts || {}).length;
 
   return (
     <div
@@ -621,7 +623,7 @@ function SCPReserveZoneView({ data }: { data: SCPReserveZoneState }) {
           data-testid="scp-stocked-sku-count"
           className="font-mono text-sm font-bold text-emerald-300"
         >
-          {stockedSkuCount}
+          {stockedSkuCount.toLocaleString()}
         </span>
       </div>
 

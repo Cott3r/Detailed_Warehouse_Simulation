@@ -9,7 +9,9 @@ import { create } from 'zustand';
 import { api } from '../services/api';
 import { SimWebSocketClient } from '../services/websocket';
 import type {
+  AvailableCatalogItem,
   BranchStateResponse,
+  CatalogSearchResponse,
   CheckpointSummaryDTO,
   EntityInspectorDetail,
   EntityType,
@@ -25,6 +27,7 @@ import type {
   TimelineResponse,
   UpdatePIOConfigRequest,
   WarehouseSnapshotPayload,
+  ZoneDetailQueryOptions,
   ZoneDetailResponse,
 } from '../types/warehouse';
 
@@ -51,6 +54,9 @@ export interface SimState {
   statistics: SimulationStatisticsResponse | null;
   isLoadingStatistics: boolean;
   ordersConfig: PIOConfigResponse | null;
+  catalogTotalCount: number;
+  catalogIsTruncated: boolean;
+  knownCatalogItems: Record<string, AvailableCatalogItem>;
   isLoadingOrdersConfig: boolean;
   isUpdatingOrdersConfig: boolean;
   isOrderModalOpen: boolean;
@@ -124,9 +130,19 @@ export interface SimActions {
   clearSelectedEntity: () => void;
   setOrderModalOpen: (open: boolean, tab?: OrderModalTab) => void;
   fetchOrdersConfig: () => Promise<PIOConfigResponse | null>;
+  searchCatalog: (options?: {
+    q?: string;
+    abcClass?: 'A' | 'B' | 'C';
+    limit?: number;
+    offset?: number;
+  }) => Promise<CatalogSearchResponse | null>;
   updateOrdersConfig: (req: UpdatePIOConfigRequest) => Promise<PIOConfigResponse>;
-  fetchTimeline: (maxPoints?: number) => Promise<void>;
-  fetchZoneDetail: (zoneId: string, simTime?: number) => Promise<void>;
+  fetchTimeline: (maxPoints?: number, includePerItem?: boolean) => Promise<void>;
+  fetchZoneDetail: (
+    zoneId: string,
+    simTimeOrQuery?: number | Omit<ZoneDetailQueryOptions, 'stateId'>,
+    extraQuery?: Omit<ZoneDetailQueryOptions, 'stateId' | 'simTime'>,
+  ) => Promise<void>;
   fetchOrderTimeline: (filters?: {
     status?: string;
     stage?: string;
@@ -136,6 +152,8 @@ export interface SimActions {
   fetchStatistics: (options?: {
     simTime?: number;
     maxPoints?: number;
+    skus?: string[];
+    topN?: number;
   }) => Promise<SimulationStatisticsResponse | null>;
   reset: () => void;
   getWsClient: () => SimWebSocketClient | null;
@@ -166,6 +184,9 @@ const initialState: SimState = {
   statistics: null,
   isLoadingStatistics: false,
   ordersConfig: null,
+  catalogTotalCount: 0,
+  catalogIsTruncated: false,
+  knownCatalogItems: {},
   isLoadingOrdersConfig: false,
   isUpdatingOrdersConfig: false,
   isOrderModalOpen: false,
@@ -185,6 +206,20 @@ let storeResetSeq = 0;
 let ordersConfigResetSeq = 0;
 let ordersConfigFetchSeq = 0;
 let statisticsFetchSeq = 0;
+
+function mergeKnownCatalogItems(
+  existing: Record<string, AvailableCatalogItem>,
+  items: AvailableCatalogItem[] | undefined,
+): Record<string, AvailableCatalogItem> {
+  if (!items || items.length === 0) {
+    return existing;
+  }
+  const next = { ...existing };
+  for (const item of items) {
+    next[item.item_number] = item;
+  }
+  return next;
+}
 
 function createStateSwitchPatch(state: SimState, snapshot: WarehouseSnapshotPayload) {
   return {
@@ -207,6 +242,9 @@ function createStateSwitchPatch(state: SimState, snapshot: WarehouseSnapshotPayl
     statistics: null,
     isLoadingStatistics: false,
     ordersConfig: null,
+    catalogTotalCount: 0,
+    catalogIsTruncated: false,
+    knownCatalogItems: {},
     isLoadingOrdersConfig: false,
     isUpdatingOrdersConfig: false,
     dataRevision: state.dataRevision + 1,
@@ -885,7 +923,17 @@ export const useSimStore = create<SimStore>((set, get) => {
         get().activeProfileId === activeProfileId &&
         get().activeStateId === activeStateId
       ) {
-        set({ ordersConfig: config, isLoadingOrdersConfig: false });
+        set((state) => ({
+          ordersConfig: config,
+          catalogTotalCount:
+            config.catalog_total_count ?? config.available_items?.length ?? 0,
+          catalogIsTruncated: Boolean(config.catalog_is_truncated),
+          knownCatalogItems: mergeKnownCatalogItems(
+            state.knownCatalogItems,
+            config.available_items,
+          ),
+          isLoadingOrdersConfig: false,
+        }));
         return config;
       }
       return null;
@@ -898,6 +946,48 @@ export const useSimStore = create<SimStore>((set, get) => {
         get().activeStateId === activeStateId
       ) {
         set({ isLoadingOrdersConfig: false, lastError: message });
+      }
+      return null;
+    }
+  },
+
+  searchCatalog: async (options?: {
+    q?: string;
+    abcClass?: 'A' | 'B' | 'C';
+    limit?: number;
+    offset?: number;
+  }) => {
+    const { activeProfileId, activeStateId } = get();
+    if (!activeProfileId) {
+      return null;
+    }
+
+    const resetSeq = ordersConfigResetSeq;
+    try {
+      const result = await api.searchCatalog(activeProfileId, options);
+      if (
+        resetSeq === ordersConfigResetSeq &&
+        get().activeProfileId === activeProfileId &&
+        get().activeStateId === activeStateId
+      ) {
+        set((state) => ({
+          catalogTotalCount: result.total_count,
+          knownCatalogItems: mergeKnownCatalogItems(
+            state.knownCatalogItems,
+            result.items,
+          ),
+        }));
+        return result;
+      }
+      return null;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (
+        resetSeq === ordersConfigResetSeq &&
+        get().activeProfileId === activeProfileId &&
+        get().activeStateId === activeStateId
+      ) {
+        set({ lastError: message });
       }
       return null;
     }
@@ -920,13 +1010,21 @@ export const useSimStore = create<SimStore>((set, get) => {
         get().activeStateId === activeStateId
       ) {
         ordersConfigFetchSeq += 1;
-        set({
+        set((state) => ({
           ordersConfig: res,
+          catalogTotalCount:
+            res.catalog_total_count ?? res.available_items?.length ?? state.catalogTotalCount,
+          catalogIsTruncated:
+            res.catalog_is_truncated ?? state.catalogIsTruncated,
+          knownCatalogItems: mergeKnownCatalogItems(
+            state.knownCatalogItems,
+            res.available_items,
+          ),
           ...(res.snapshot ? { snapshot: res.snapshot } : {}),
           isUpdatingOrdersConfig: false,
           dataRevision: get().dataRevision + 1,
           lastError: null,
-        });
+        }));
         void get().fetchTimeline();
       } else {
         set({ isUpdatingOrdersConfig: false });
@@ -939,17 +1037,25 @@ export const useSimStore = create<SimStore>((set, get) => {
     }
   },
 
-  fetchTimeline: async (maxPoints?: number) => {
+  fetchTimeline: async (maxPoints?: number, includePerItem?: boolean) => {
     const { activeProfileId, activeStateId } = get();
     if (!activeProfileId) return;
 
     const resetSeq = ordersConfigResetSeq;
     try {
-      const timelineData = await api.getTimeline(
-        activeProfileId,
-        activeStateId || undefined,
-        maxPoints,
-      );
+      const timelineData =
+        includePerItem !== undefined
+          ? await api.getTimeline(
+              activeProfileId,
+              activeStateId || undefined,
+              maxPoints,
+              includePerItem,
+            )
+          : await api.getTimeline(
+              activeProfileId,
+              activeStateId || undefined,
+              maxPoints,
+            );
       if (
         resetSeq === ordersConfigResetSeq &&
         get().activeProfileId === activeProfileId &&
@@ -969,16 +1075,33 @@ export const useSimStore = create<SimStore>((set, get) => {
     }
   },
 
-  fetchZoneDetail: async (zoneId: string, simTime?: number) => {
+  fetchZoneDetail: async (
+    zoneId: string,
+    simTimeOrQuery?: number | Omit<ZoneDetailQueryOptions, 'stateId'>,
+    extraQuery?: Omit<ZoneDetailQueryOptions, 'stateId' | 'simTime'>,
+  ) => {
     const { activeProfileId, activeStateId } = get();
     if (!activeProfileId) return;
 
+    const queryOptions: ZoneDetailQueryOptions =
+      typeof simTimeOrQuery === 'object' && simTimeOrQuery !== null
+        ? {
+            ...simTimeOrQuery,
+            stateId: activeStateId || undefined,
+          }
+        : {
+            simTime: simTimeOrQuery,
+            stateId: activeStateId || undefined,
+            ...(extraQuery ?? {}),
+          };
+
     set({ isLoadingZoneDetail: true, lastError: null });
     try {
-      const zoneDetail = await api.getZoneDetail(activeProfileId, zoneId, {
-        simTime,
-        stateId: activeStateId || undefined,
-      });
+      const zoneDetail = await api.getZoneDetail(
+        activeProfileId,
+        zoneId,
+        queryOptions,
+      );
       if (get().activeProfileId === activeProfileId && get().activeStateId === activeStateId) {
         set({ zoneDetail, isLoadingZoneDetail: false });
       }
@@ -1019,6 +1142,8 @@ export const useSimStore = create<SimStore>((set, get) => {
   fetchStatistics: async (options?: {
     simTime?: number;
     maxPoints?: number;
+    skus?: string[];
+    topN?: number;
   }) => {
     const { activeProfileId, activeStateId } = get();
     if (!activeProfileId) {
@@ -1030,11 +1155,24 @@ export const useSimStore = create<SimStore>((set, get) => {
     set({ isLoadingStatistics: true, lastError: null });
 
     try {
-      const statistics = await api.getStatistics(activeProfileId, {
+      const apiOptions: {
+        stateId?: string;
+        simTime?: number;
+        maxPoints?: number;
+        skus?: string[];
+        topN?: number;
+      } = {
         stateId: activeStateId || undefined,
         simTime: options?.simTime,
         maxPoints: options?.maxPoints,
-      });
+      };
+      if (options?.skus !== undefined) {
+        apiOptions.skus = options.skus;
+      }
+      if (options?.topN !== undefined) {
+        apiOptions.topN = options.topN;
+      }
+      const statistics = await api.getStatistics(activeProfileId, apiOptions);
       if (
         fetchSeq === statisticsFetchSeq &&
         resetSeq === storeResetSeq &&

@@ -7,6 +7,7 @@
  * - POST /api/profiles/load
  * - POST /api/simulation/{profile_id}/control
  * - GET  /api/simulation/{profile_id}/orders/config
+ * - GET  /api/simulation/{profile_id}/catalog
  * - PUT  /api/simulation/{profile_id}/orders/config
  * - POST /api/simulation/{profile_id}/orders/generate
  * - GET  /api/simulation/{profile_id}/state
@@ -25,6 +26,7 @@ import type {
   BranchAtTimeRequest,
   BranchCheckpointRequest,
   BranchStateResponse,
+  CatalogSearchResponse,
   CheckpointResponse,
   CheckpointSummaryDTO,
   CreateCheckpointRequest,
@@ -40,6 +42,7 @@ import type {
   TimelineResponse,
   UpdatePIOConfigRequest,
   WarehouseSnapshotPayload,
+  ZoneDetailQueryOptions,
   ZoneDetailResponse,
 } from '../types/warehouse';
 
@@ -199,9 +202,48 @@ export async function controlSimulation(
 /**
  * Fetches live PIO generator configuration, wave state, and catalog metadata.
  */
-export async function getOrdersConfig(profileId: string): Promise<PIOConfigResponse> {
+export async function getOrdersConfig(
+  profileId: string,
+  options?: { includeCatalog?: boolean },
+): Promise<PIOConfigResponse> {
+  const params = new URLSearchParams();
+  if (options?.includeCatalog !== undefined) {
+    params.set('include_catalog', options.includeCatalog ? 'true' : 'false');
+  }
+  const query = params.toString() ? `?${params.toString()}` : '';
   return request<PIOConfigResponse>(
-    `/simulation/${encodeURIComponent(profileId)}/orders/config`,
+    `/simulation/${encodeURIComponent(profileId)}/orders/config${query}`,
+  );
+}
+
+/**
+ * Searches and paginates the active warehouse SKU catalog server-side.
+ */
+export async function searchCatalog(
+  profileId: string,
+  options?: {
+    q?: string;
+    abcClass?: 'A' | 'B' | 'C';
+    limit?: number;
+    offset?: number;
+  },
+): Promise<CatalogSearchResponse> {
+  const params = new URLSearchParams();
+  if (options?.q !== undefined && options.q.length > 0) {
+    params.set('q', options.q);
+  }
+  if (options?.abcClass) {
+    params.set('abc_class', options.abcClass);
+  }
+  if (options?.limit !== undefined && options?.limit !== null) {
+    params.set('limit', options.limit.toString());
+  }
+  if (options?.offset !== undefined && options?.offset !== null) {
+    params.set('offset', options.offset.toString());
+  }
+  const query = params.toString() ? `?${params.toString()}` : '';
+  return request<CatalogSearchResponse>(
+    `/simulation/${encodeURIComponent(profileId)}/catalog${query}`,
   );
 }
 
@@ -265,6 +307,7 @@ export async function getTimeline(
   profileId: string,
   stateId?: string,
   maxPoints?: number,
+  includePerItem?: boolean,
 ): Promise<TimelineResponse> {
   const params = new URLSearchParams();
   if (stateId) {
@@ -272,6 +315,9 @@ export async function getTimeline(
   }
   if (maxPoints !== undefined && maxPoints !== null) {
     params.set('max_points', maxPoints.toString());
+  }
+  if (includePerItem !== undefined) {
+    params.set('include_per_item', includePerItem ? 'true' : 'false');
   }
   const query = params.toString() ? `?${params.toString()}` : '';
   return request<TimelineResponse>(
@@ -298,12 +344,12 @@ export async function getEntityDetail(
 }
 
 /**
- * Fetches uncapped inventory, station, and queue details for a warehouse zone.
+ * Fetches inventory, station, and queue details for a warehouse zone (auto-paginated on large catalogs).
  */
 export async function getZoneDetail(
   profileId: string,
   zoneId: string,
-  options?: { simTime?: number; stateId?: string },
+  options?: ZoneDetailQueryOptions,
 ): Promise<ZoneDetailResponse> {
   const params = new URLSearchParams();
   if (options?.simTime !== undefined && options?.simTime !== null) {
@@ -311,6 +357,30 @@ export async function getZoneDetail(
   }
   if (options?.stateId) {
     params.set('state_id', options.stateId);
+  }
+  if (options?.limit !== undefined && options?.limit !== null) {
+    params.set('limit', options.limit.toString());
+  }
+  if (options?.offset !== undefined && options?.offset !== null) {
+    params.set('offset', options.offset.toString());
+  }
+  if (options?.search) {
+    params.set('search', options.search);
+  }
+  if (options?.luType) {
+    params.set('lu_type', options.luType);
+  }
+  if (options?.skuFilter) {
+    params.set('sku_filter', options.skuFilter);
+  }
+  if (options?.skuLimit !== undefined && options?.skuLimit !== null) {
+    params.set('sku_limit', options.skuLimit.toString());
+  }
+  if (options?.skuOffset !== undefined && options?.skuOffset !== null) {
+    params.set('sku_offset', options.skuOffset.toString());
+  }
+  if (options?.skuSearch) {
+    params.set('sku_search', options.skuSearch);
   }
   const query = params.toString() ? `?${params.toString()}` : '';
   return request<ZoneDetailResponse>(
@@ -424,7 +494,13 @@ export async function branchAtTime(
  */
 export async function getStatistics(
   profileId: string,
-  options?: { stateId?: string; simTime?: number; maxPoints?: number },
+  options?: {
+    stateId?: string;
+    simTime?: number;
+    maxPoints?: number;
+    skus?: string[];
+    topN?: number;
+  },
 ): Promise<SimulationStatisticsResponse> {
   const params = new URLSearchParams();
   if (options?.stateId) {
@@ -435,6 +511,17 @@ export async function getStatistics(
   }
   if (options?.maxPoints !== undefined && options?.maxPoints !== null) {
     params.set('max_points', options.maxPoints.toString());
+  }
+  if (options?.skus && options.skus.length > 0) {
+    for (const sku of options.skus) {
+      const trimmed = sku.trim();
+      if (trimmed.length > 0) {
+        params.append('skus', trimmed);
+      }
+    }
+  }
+  if (options?.topN !== undefined && options?.topN !== null) {
+    params.set('top_n', options.topN.toString());
   }
   const query = params.toString() ? `?${params.toString()}` : '';
   return request<SimulationStatisticsResponse>(
@@ -448,6 +535,7 @@ export const api = {
   loadProfile,
   controlSimulation,
   getOrdersConfig,
+  searchCatalog,
   updateOrdersConfig,
   generateOrders,
   getSimulationState,

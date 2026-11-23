@@ -204,6 +204,8 @@ export interface HighBayZoneState {
   full_pallets_count: number;
   partial_pallets_count: number;
   total_cases: number;
+  active_sku_count?: number | null;
+  is_truncated?: boolean;
   sku_breakdown: SKUBreakdownItem[];
   sample_lus: StationaryLUSummary[];
 }
@@ -217,6 +219,8 @@ export interface SCPReserveZoneState {
   hours_of_supply: number;
   target_hours_of_supply: number;
   health_level: HealthLevel;
+  stocked_sku_count?: number | null;
+  is_truncated?: boolean;
   sku_tray_counts: Record<string, number>;
   total_cases?: number;
   sku_case_counts?: Record<string, number>;
@@ -427,6 +431,10 @@ export interface SimulationStatisticsResponse {
   max_sim_time: number;
   series: TimelinePoint[];
   markers: TimelineEventMarker[];
+  catalog_sku_count?: number | null;
+  hb_active_sku_count?: number | null;
+  scp_active_sku_count?: number | null;
+  is_truncated?: boolean;
 }
 
 export interface ExactOrderLineSpec {
@@ -486,10 +494,23 @@ export interface PIOConfigResponse {
   next_wave_sim_time: number | null;
   target_cubature: TargetCubatureSummary;
   available_items: AvailableCatalogItem[];
+  catalog_total_count?: number;
+  catalog_is_truncated?: boolean;
   picking_station_count?: number | null;
   fastest_picking_case_time_s?: number | null;
   picking_reserve_to_station_transit_s?: number | null;
   snapshot?: WarehouseSnapshotPayload | null;
+}
+
+export interface CatalogSearchResponse {
+  profile_id: string;
+  state_id: string;
+  total_count: number;
+  filtered_count: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  items: AvailableCatalogItem[];
 }
 
 export interface UpdatePIOConfigRequest {
@@ -583,6 +604,19 @@ export interface ZoneQueueSummary {
   queued_lus: QueuedLU[];
 }
 
+export interface ZoneDetailQueryOptions {
+  stateId?: string;
+  simTime?: number;
+  limit?: number;
+  offset?: number;
+  search?: string;
+  luType?: string;
+  skuFilter?: string;
+  skuLimit?: number;
+  skuOffset?: number;
+  skuSearch?: string;
+}
+
 export interface ZoneDetailResponse {
   profile_id: string;
   state_id: string;
@@ -594,6 +628,12 @@ export interface ZoneDetailResponse {
   sku_breakdown: SKUBreakdownItem[];
   stationary_lus: StationaryLUSummary[];
   total_lus_count: number;
+  filtered_lus_count?: number | null;
+  has_more_lus?: boolean;
+  total_skus_count?: number | null;
+  filtered_skus_count?: number | null;
+  has_more_skus?: boolean;
+  is_paginated?: boolean;
   stations: ZoneStationDetail[];
   inbound_queues: ZoneQueueSummary[];
   outbound_queues: ZoneQueueSummary[];
