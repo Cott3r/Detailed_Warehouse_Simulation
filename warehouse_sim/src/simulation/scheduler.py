@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import Optional
+from typing import Any, Iterator, Optional, Sequence
 from uuid import UUID
 
 from sqlmodel import select
@@ -28,6 +28,12 @@ from warehouse_sim.src.models import (
     StorageAreaType,
     TransportOrder,
 )
+
+
+def _chunked(seq: Sequence[Any], chunk_size: int = 900) -> Iterator[Sequence[Any]]:
+    """Yield slices of at most `chunk_size` items to stay under SQLite bind-parameter limits."""
+    for idx in range(0, len(seq), chunk_size):
+        yield seq[idx : idx + chunk_size]
 
 
 @dataclass
@@ -162,10 +168,9 @@ class SCPScheduler:
         if u_current <= 0:
             return 0.0
 
-        # Pending demand rate
+        # Pending demand rate (SQL status filter excludes historical COMPLETED/CANCELLED PIOs)
         active_statuses = (OrderStatus.PLANNED, OrderStatus.RELEASED, OrderStatus.IN_PROGRESS)
-        all_pios = uow.orders.get_picking_orders(state_id)
-        active_pios = [p for p in all_pios if p.status in active_statuses]
+        active_pios = uow.orders.get_picking_orders(state_id, statuses=active_statuses)
 
         if active_pios:
             max_finish = max(p.latest_finish_time for p in active_pios)
@@ -208,7 +213,7 @@ class SCPScheduler:
 
         state.sim_time = sim_time
         state.hours_of_supply = self.calculate_hours_of_supply(uow, state_id, config, sim_time)
-        uow.states.save(state)
+        uow.session.add(state)
 
         report = SchedulerTickReport(sim_time=sim_time, hours_of_supply=state.hours_of_supply)
 
@@ -223,70 +228,106 @@ class SCPScheduler:
         c_free = max(0, c_max - (u_current + u_inbound))
 
         # c. PIO Demand Scanning in Earliest-Due-Date (EDD) Order
-        all_pios = uow.orders.get_picking_orders(state_id)
-        candidate_pios = [
-            p for p in all_pios
-            if p.status in (OrderStatus.PLANNED, OrderStatus.RELEASED)
-        ]
+        candidate_pios = uow.orders.get_picking_orders(
+            state_id,
+            statuses=(OrderStatus.PLANNED, OrderStatus.RELEASED),
+        )
         # Sort strictly by (planned_start_time, latest_finish_time, pio_number)
         candidate_pios.sort(key=lambda p: (p.planned_start_time, p.latest_finish_time, p.pio_number))
 
-        # Query unallocated trays physically present in PICKING_RESERVE
-        trays_in_reserve = [
-            t for t in uow.inventory.get_loading_units(state_id, StorageAreaType.PICKING_RESERVE)
-            if t.in_transit_tpo_id is None and t.allocated_to_order_id is None
-        ]
-        # FIFO sort by lu_barcode ASC
-        trays_in_reserve.sort(key=lambda t: t.lu_barcode)
-
-        # Map trays by item_id via batch lookup
-        trays_by_item: dict[UUID, list[LoadingUnit]] = {}
-        if trays_in_reserve:
-            tray_map = {t.id: t for t in trays_in_reserve}
-            stmt = select(LoadingUnitItem.lu_id, LoadingUnitItem.item_id).where(
-                LoadingUnitItem.lu_id.in_(list(tray_map.keys()))
-            )
-            lu_to_item = dict(uow.session.exec(stmt).all())
-            for tray in trays_in_reserve:
-                item_id = lu_to_item.get(tray.id)
-                if item_id:
-                    trays_by_item.setdefault(item_id, []).append(tray)
-
-        # Active RPOs & TPOs mapping
-        active_rpo_statuses = (OrderStatus.PLANNED, OrderStatus.RELEASED, OrderStatus.IN_PROGRESS)
-        all_rpos = uow.orders.get_repacking_orders(state_id)
-        active_rpos = [r for r in all_rpos if r.status in active_rpo_statuses]
-        all_tpos = uow.orders.get_transport_orders(state_id)
-        rpo_to_pio_map: dict[UUID, UUID] = {
-            t.related_rpo_id: t.related_pio_id
-            for t in all_tpos
-            if t.related_rpo_id and t.related_pio_id
-        }
-
-        # Batch load lines for all candidate PIOs
+        # Batch load lines for all candidate PIOs (chunked for SQLite bind limits)
         lines_by_pio: dict[UUID, list[PickingOrderLine]] = {}
         if candidate_pios:
             pio_ids = [p.id for p in candidate_pios]
-            stmt = select(PickingOrderLine).where(PickingOrderLine.pio_id.in_(pio_ids)).order_by(PickingOrderLine.sequence_index)
-            for pol in uow.session.exec(stmt).all():
-                lines_by_pio.setdefault(pol.pio_id, []).append(pol)
+            for chunk in _chunked(pio_ids, 900):
+                stmt = (
+                    select(PickingOrderLine)
+                    .where(PickingOrderLine.pio_id.in_(chunk))
+                    .order_by(PickingOrderLine.sequence_index)
+                )
+                for pol in uow.session.exec(stmt).all():
+                    lines_by_pio.setdefault(pol.pio_id, []).append(pol)
 
-        # Allocate available trays in reserve to candidate PIOs
+        needed_item_ids = list(
+            {pol.item_id for lines in lines_by_pio.values() for pol in lines}
+        )
+
+        # Query unallocated trays physically present in PICKING_RESERVE for needed SKUs only
+        trays_by_item: dict[UUID, list[LoadingUnit]] = {}
+        if needed_item_ids:
+            for chunk in _chunked(needed_item_ids, 900):
+                tray_stmt = (
+                    select(LoadingUnit, LoadingUnitItem.item_id)
+                    .join(LoadingUnitItem, LoadingUnitItem.lu_id == LoadingUnit.id)
+                    .where(
+                        LoadingUnit.state_id == state_id,
+                        LoadingUnit.current_area_type == StorageAreaType.PICKING_RESERVE,
+                        LoadingUnit.in_transit_tpo_id.is_(None),
+                        LoadingUnit.allocated_to_order_id.is_(None),
+                        LoadingUnitItem.state_id == state_id,
+                        LoadingUnitItem.item_id.in_(chunk),
+                    )
+                )
+                for tray, item_id in uow.session.exec(tray_stmt).all():
+                    trays_by_item.setdefault(item_id, []).append(tray)
+            # FIFO sort by lu_barcode ASC per SKU
+            for item_trays in trays_by_item.values():
+                item_trays.sort(key=lambda t: t.lu_barcode)
+
+        # Active RPOs & filtered TPO->PIO mapping
+        active_rpo_statuses = (OrderStatus.PLANNED, OrderStatus.RELEASED, OrderStatus.IN_PROGRESS)
+        active_rpos = uow.orders.get_repacking_orders(state_id, statuses=active_rpo_statuses)
+        rpo_to_pio_map: dict[UUID, UUID] = {}
+        if active_rpos:
+            active_rpo_ids = [r.id for r in active_rpos]
+            for chunk in _chunked(active_rpo_ids, 900):
+                tpo_stmt = select(
+                    TransportOrder.related_rpo_id,
+                    TransportOrder.related_pio_id,
+                ).where(
+                    TransportOrder.state_id == state_id,
+                    TransportOrder.related_rpo_id.in_(chunk),
+                    TransportOrder.related_pio_id.is_not(None),
+                )
+                for rpo_id, pio_id in uow.session.exec(tpo_stmt).all():
+                    if rpo_id is not None and pio_id is not None:
+                        rpo_to_pio_map[rpo_id] = pio_id
+
+        # Allocate available trays in reserve to candidate PIOs (staged without intermediate flushes)
         for pio in candidate_pios:
             lines = lines_by_pio.get(pio.id, [])
             for line in lines:
                 avail_trays = trays_by_item.get(line.item_id, [])
+                line_modified = False
                 while line.cases_allocated_in_reserve < line.cases_required and avail_trays:
                     tray = avail_trays.pop(0)
                     tray.allocated_to_order_id = pio.id
-                    uow.inventory.save_loading_unit(tray)
+                    uow.session.add(tray)
                     line.cases_allocated_in_reserve += 1
+                    line_modified = True
                     report.allocated_trays += 1
-                uow.orders.save_picking_order_line(line)
+                if line_modified:
+                    uow.session.add(line)
 
-        # Identify head-of-line deficit D_head for EDD deadlock prevention
+        # Pre-aggregate active RPO cases by (pio_id, item_id)
+        active_cases_by_pio_item: dict[tuple[UUID, UUID], int] = {}
+        for r in active_rpos:
+            rem_cases = r.cases_to_yield - (
+                r.layers_completed * (r.cases_to_yield // r.layers_to_repack if r.layers_to_repack else 1)
+            )
+            mapped_pio_id = rpo_to_pio_map.get(r.id)
+            feeding_pio_id = getattr(r, "feeding_picking_order_id", None)
+            if mapped_pio_id is not None:
+                key = (mapped_pio_id, r.item_id)
+                active_cases_by_pio_item[key] = active_cases_by_pio_item.get(key, 0) + rem_cases
+            if feeding_pio_id is not None and feeding_pio_id != mapped_pio_id:
+                key = (feeding_pio_id, r.item_id)
+                active_cases_by_pio_item[key] = active_cases_by_pio_item.get(key, 0) + rem_cases
+
+        # Identify head-of-line deficit D_head AND all deficit_item_ids BEFORE touching High Bay
         head_pio_id: Optional[UUID] = None
         d_head: int = 0
+        deficit_item_ids_set: set[UUID] = set()
 
         for pio in candidate_pios:
             if pio.status == OrderStatus.BLOCKED:
@@ -294,240 +335,247 @@ class SCPScheduler:
             lines = lines_by_pio.get(pio.id, [])
             pio_deficit = 0
             for line in lines:
-                active_rpos_for_line = [
-                    r for r in active_rpos
-                    if (rpo_to_pio_map.get(r.id) == pio.id or getattr(r, "feeding_picking_order_id", None) == pio.id)
-                    and r.item_id == line.item_id
-                ]
-                active_cases = sum(
-                    r.cases_to_yield - (r.layers_completed * (r.cases_to_yield // r.layers_to_repack if r.layers_to_repack else 1))
-                    for r in active_rpos_for_line
-                )
+                active_cases = active_cases_by_pio_item.get((pio.id, line.item_id), 0)
                 line_deficit = max(0, line.cases_required - line.cases_allocated_in_reserve - active_cases)
-                pio_deficit += line_deficit
+                if line_deficit > 0:
+                    deficit_item_ids_set.add(line.item_id)
+                    pio_deficit += line_deficit
 
-            if pio_deficit > 0:
+            if head_pio_id is None and pio_deficit > 0:
                 head_pio_id = pio.id
                 d_head = pio_deficit
-                break
 
-        # Query High Bay pallets for replenishment
-        hb_pallets = [
-            p for p in uow.inventory.get_loading_units(state_id, StorageAreaType.HIGH_BAY_RESERVE)
-            if p.in_transit_tpo_id is None
-        ]
-        hb_pallet_map = {p.id: p for p in hb_pallets}
+        # Query High Bay pallets, PKVs, repacking stations, and High Bay area ONLY if deficits exist
+        hb_pallet_map: dict[UUID, LoadingUnit] = {}
         hb_items_by_pallet: dict[UUID, list[LoadingUnitItem]] = {}
         hb_cases_by_item: dict[UUID, int] = {}
         hb_pallets_by_item: dict[UUID, list[tuple[int, str, LoadingUnit, LoadingUnitItem]]] = {}
-        if hb_pallet_map:
-            hb_items_stmt = select(LoadingUnitItem).where(
-                LoadingUnitItem.lu_id.in_(list(hb_pallet_map.keys()))
-            )
-            for itm in uow.session.exec(hb_items_stmt).all():
-                hb_items_by_pallet.setdefault(itm.lu_id, []).append(itm)
-                hb_cases_by_item[itm.item_id] = hb_cases_by_item.get(itm.item_id, 0) + itm.case_quantity
-                p = hb_pallet_map.get(itm.lu_id)
-                if p and p.in_transit_tpo_id is None:
+        pkvs_by_item: dict[UUID, list[PackagingVersion]] = {}
+        repacking_stations: list[RepackingStation] = []
+        tray_aid = None
+        tray_cub = None
+        high_bay_area: Optional[StorageArea] = None
+
+        if deficit_item_ids_set:
+            deficit_item_ids = list(deficit_item_ids_set)
+            for chunk in _chunked(deficit_item_ids, 900):
+                hb_stmt = (
+                    select(LoadingUnit, LoadingUnitItem)
+                    .join(LoadingUnitItem, LoadingUnitItem.lu_id == LoadingUnit.id)
+                    .where(
+                        LoadingUnit.state_id == state_id,
+                        LoadingUnit.current_area_type == StorageAreaType.HIGH_BAY_RESERVE,
+                        LoadingUnit.in_transit_tpo_id.is_(None),
+                        LoadingUnitItem.state_id == state_id,
+                        LoadingUnitItem.item_id.in_(chunk),
+                    )
+                )
+                for p, itm in uow.session.exec(hb_stmt).all():
+                    hb_pallet_map[p.id] = p
+                    hb_items_by_pallet.setdefault(itm.lu_id, []).append(itm)
+                    hb_cases_by_item[itm.item_id] = hb_cases_by_item.get(itm.item_id, 0) + itm.case_quantity
                     hb_pallets_by_item.setdefault(itm.item_id, []).append((itm.case_quantity, p.lu_barcode, p, itm))
 
-        # Pre-query stations outside order loops
-        repacking_stations = uow.stations.get_stations(state_id, StationType.REPACKING)
-        picking_stations = uow.stations.get_stations(state_id, StationType.PICKING)
+                pkv_stmt = select(PackagingVersion).where(
+                    PackagingVersion.state_id == state_id,
+                    PackagingVersion.item_id.in_(chunk),
+                )
+                for pkv_row in uow.session.exec(pkv_stmt).all():
+                    pkvs_by_item.setdefault(pkv_row.item_id, []).append(pkv_row)
 
-        # Query loading aids and cubatures for RPO target trays
-        loading_aids = uow.inventory.get_loading_aids(state_id)
-        tray_aid = next((la for la in loading_aids if la.aid_type == LoadingAidType.TRAY), None)
-        cubatures = uow.inventory.get_cubatures(state_id)
-        tray_cub = next((c for c in cubatures if tray_aid and c.loading_aid_id == tray_aid.id), cubatures[0] if cubatures else None)
-        if not tray_aid and loading_aids:
-            tray_aid = loading_aids[0]
+            repacking_stations = uow.stations.get_stations(state_id, StationType.REPACKING)
+            loading_aids = uow.inventory.get_loading_aids(state_id)
+            tray_aid = next((la for la in loading_aids if la.aid_type == LoadingAidType.TRAY), None)
+            cubatures = uow.inventory.get_cubatures(state_id)
+            tray_cub = next((c for c in cubatures if tray_aid and c.loading_aid_id == tray_aid.id), cubatures[0] if cubatures else None)
+            if not tray_aid and loading_aids:
+                tray_aid = loading_aids[0]
+            high_bay_area = uow.inventory.get_storage_area_by_type(
+                state_id, StorageAreaType.HIGH_BAY_RESERVE
+            )
 
         # d. Replenishment Order (RPO) Generation & Release
-        for pio in candidate_pios:
-            if pio.status == OrderStatus.BLOCKED:
-                continue
-
-            lines = lines_by_pio.get(pio.id, [])
-            pio_blocked = False
-
-            for line in lines:
-                active_rpos_for_line = [
-                    r for r in active_rpos
-                    if (rpo_to_pio_map.get(r.id) == pio.id or getattr(r, "feeding_picking_order_id", None) == pio.id)
-                    and r.item_id == line.item_id
-                ]
-                active_cases = sum(
-                    r.cases_to_yield - (r.layers_completed * (r.cases_to_yield // r.layers_to_repack if r.layers_to_repack else 1))
-                    for r in active_rpos_for_line
-                )
-                d_item = max(0, line.cases_required - line.cases_allocated_in_reserve - active_cases)
-                if d_item <= 0:
+        if deficit_item_ids_set:
+            for pio in candidate_pios:
+                if pio.status == OrderStatus.BLOCKED:
                     continue
 
-                # High Bay Stockout Check (ADR-05)
-                avail_hb_cases = hb_cases_by_item.get(line.item_id, 0)
+                lines = lines_by_pio.get(pio.id, [])
+                pio_blocked = False
 
-                if avail_hb_cases < d_item:
-                    # Stockout detected: transition PIO to BLOCKED and abort this PIO
-                    pio.status = OrderStatus.BLOCKED
-                    uow.orders.save_picking_order(pio)
-                    report.blocked_pios.append(pio.id)
-                    pio_blocked = True
-                    break
+                for line in lines:
+                    active_cases = active_cases_by_pio_item.get((pio.id, line.item_id), 0)
+                    d_item = max(0, line.cases_required - line.cases_allocated_in_reserve - active_cases)
+                    if d_item <= 0:
+                        continue
 
-                # PKV and layer calculations
-                pkvs = uow.inventory.get_packaging_versions(state_id, line.item_id)
-                pkv = next((v for v in pkvs if v.id == line.pkv_id), pkvs[0] if pkvs else None)
-                if not pkv:
-                    continue
+                    # High Bay Stockout Check (ADR-05)
+                    avail_hb_cases = hb_cases_by_item.get(line.item_id, 0)
 
-                m_cases_per_layer = pkv.cases_per_layer
+                    if avail_hb_cases < d_item:
+                        # Stockout detected: transition PIO to BLOCKED and abort this PIO
+                        pio.status = OrderStatus.BLOCKED
+                        uow.session.add(pio)
+                        report.blocked_pios.append(pio.id)
+                        pio_blocked = True
+                        break
 
-                # Capacity Gate & Head-of-line Deadlock Prevention
-                c_avail = c_free if pio.id == head_pio_id else max(0, c_free - d_head)
-                if c_avail < m_cases_per_layer:
-                    # Capacity gate closed (C_free < M)
-                    continue
+                    # PKV and layer calculations (batch-loaded)
+                    pkvs = pkvs_by_item.get(line.item_id, [])
+                    pkv = next((v for v in pkvs if v.id == line.pkv_id), pkvs[0] if pkvs else None)
+                    if not pkv:
+                        continue
 
-                # Source pallet selection: partial pallets first (case_quantity ASC, lu_barcode ASC)
-                candidate_source_pallets = [
-                    x for x in hb_pallets_by_item.get(line.item_id, [])
-                    if x[2].in_transit_tpo_id is None and x[0] >= m_cases_per_layer
-                ]
+                    m_cases_per_layer = pkv.cases_per_layer
 
-                if not candidate_source_pallets:
-                    continue
+                    # Capacity Gate & Head-of-line Deadlock Prevention
+                    c_avail = c_free if pio.id == head_pio_id else max(0, c_free - d_head)
+                    if c_avail < m_cases_per_layer:
+                        # Capacity gate closed (C_free < M)
+                        continue
 
-                candidate_source_pallets.sort(key=lambda x: (x[0], x[1]))
-                _, _, source_pallet, source_pallet_item = candidate_source_pallets[0]
-                avail_pallet_layers = source_pallet_item.case_quantity // m_cases_per_layer
-                if avail_pallet_layers == 0:
-                    continue
-
-                # Layer quantization
-                l_req = min(
-                    int(math.ceil(d_item / m_cases_per_layer)),
-                    avail_pallet_layers,
-                    c_avail // m_cases_per_layer,
-                )
-                if l_req < 1:
-                    continue
-
-                # Repacking Station selection
-                rpo_latest_finish = pio.planned_start_time - config.transport.repacking_to_picking_reserve_s
-                station = self.select_repacking_station(
-                    source_pallet, pkv, repacking_stations, rpo_latest_finish, l_req, sim_time
-                )
-                if station is None:
-                    continue
-
-                # Schedule bounds calculation (Doc 04:158-162)
-                estimated_duration = (
-                    config.transport.high_bay_to_repacking_s
-                    + (l_req * station.processing_time_per_unit_s)
-                )
-                planned_start_time = max(sim_time, rpo_latest_finish - estimated_duration)
-                planned_finish_time = planned_start_time + estimated_duration
-
-                # Create and save RepackingOrder
-                rpo_id, rpo_seq = uow.states.generate_deterministic_id(state, "RPO")
-                rpo = RepackingOrder(
-                    id=rpo_id,
-                    state_id=state_id,
-                    rpo_number=f"RPO-{rpo_seq:06d}",
-                    item_id=line.item_id,
-                    pkv_id=pkv.id,
-                    source_lu_id=source_pallet.id,
-                    target_station_id=station.id,
-                    target_loading_aid_id=tray_aid.id if tray_aid else source_pallet.loading_aid_id,
-                    target_cubature_id=tray_cub.id if tray_cub else source_pallet.cubature_id,
-                    layers_to_repack=l_req,
-                    cases_to_yield=l_req * m_cases_per_layer,
-                    layers_completed=0,
-                    status=OrderStatus.RELEASED,
-                    planned_start_time=planned_start_time,
-                    estimated_duration=estimated_duration,
-                    planned_finish_time=planned_finish_time,
-                    latest_finish_time=rpo_latest_finish,
-                )
-                uow.orders.save_repacking_order(rpo)
-                report.created_rpos.append(rpo.id)
-                report.released_rpos.append(rpo.id)
-
-                # Dispatch inbound TransportOrder
-                tpo_id, tpo_seq = uow.states.generate_deterministic_id(state, "TPO")
-                tpo = TransportOrder(
-                    id=tpo_id,
-                    state_id=state_id,
-                    tpo_number=f"TPO-{tpo_seq:06d}",
-                    lu_id=source_pallet.id,
-                    related_rpo_id=rpo.id,
-                    related_pio_id=pio.id,
-                    source_zone=StorageAreaType.HIGH_BAY_RESERVE.value,
-                    target_zone=station.station_code,
-                    priority=20,
-                    transit_duration_s=config.transport.high_bay_to_repacking_s,
-                    status=OrderStatus.IN_PROGRESS,
-                    release_time=sim_time,
-                    start_time=sim_time,
-                    arrival_time=round(sim_time + config.transport.high_bay_to_repacking_s, 6),
-                )
-                uow.orders.save_transport_order(tpo)
-                report.dispatched_tpos.append(tpo.id)
-
-                # Track relationship for subsequent lines
-                rpo_to_pio_map[rpo.id] = pio.id
-                active_rpos.append(rpo)
-
-                # Update entity locations and counters
-                source_pallet.current_area_type = None
-                source_pallet.in_transit_tpo_id = tpo.id
-                uow.inventory.save_loading_unit(source_pallet)
-
-                # Remove dispatched pallet from available high bay pallet lookups
-                hb_pallet_map.pop(source_pallet.id, None)
-                dispatched_itms = hb_items_by_pallet.pop(source_pallet.id, [])
-                for d_itm in dispatched_itms:
-                    hb_cases_by_item[d_itm.item_id] = max(
-                        0, hb_cases_by_item.get(d_itm.item_id, 0) - d_itm.case_quantity
-                    )
-                if line.item_id in hb_pallets_by_item:
-                    hb_pallets_by_item[line.item_id] = [
-                        x for x in hb_pallets_by_item[line.item_id] if x[2].id != source_pallet.id
+                    # Source pallet selection: partial pallets first (case_quantity ASC, lu_barcode ASC)
+                    candidate_source_pallets = [
+                        x for x in hb_pallets_by_item.get(line.item_id, [])
+                        if x[2].in_transit_tpo_id is None and x[0] >= m_cases_per_layer
                     ]
 
-                high_bay_area = uow.inventory.get_storage_area_by_type(state_id, StorageAreaType.HIGH_BAY_RESERVE)
-                if high_bay_area:
-                    high_bay_area.current_units_count = max(0, high_bay_area.current_units_count - 1)
-                    uow.inventory.save_storage_area(high_bay_area)
+                    if not candidate_source_pallets:
+                        continue
 
-                trays_inbound = l_req * m_cases_per_layer
-                picking_reserve.reserved_inbound_count += trays_inbound
-                uow.inventory.save_storage_area(picking_reserve)
+                    candidate_source_pallets.sort(key=lambda x: (x[0], x[1]))
+                    _, _, source_pallet, source_pallet_item = candidate_source_pallets[0]
+                    avail_pallet_layers = source_pallet_item.case_quantity // m_cases_per_layer
+                    if avail_pallet_layers == 0:
+                        continue
 
-                c_free = max(0, c_free - trays_inbound)
-                if pio.id == head_pio_id:
-                    d_head = max(0, d_head - trays_inbound)
+                    # Layer quantization
+                    l_req = min(
+                        int(math.ceil(d_item / m_cases_per_layer)),
+                        avail_pallet_layers,
+                        c_avail // m_cases_per_layer,
+                    )
+                    if l_req < 1:
+                        continue
 
-                station.is_busy = True
-                station.active_order_id = rpo.id
-                station.available_at_sim_time = planned_finish_time
-                uow.stations.save_station(station)
+                    # Repacking Station selection
+                    rpo_latest_finish = pio.planned_start_time - config.transport.repacking_to_picking_reserve_s
+                    station = self.select_repacking_station(
+                        source_pallet, pkv, repacking_stations, rpo_latest_finish, l_req, sim_time
+                    )
+                    if station is None:
+                        continue
 
-            if pio_blocked:
-                continue
+                    # Schedule bounds calculation (Doc 04:158-162)
+                    estimated_duration = (
+                        config.transport.high_bay_to_repacking_s
+                        + (l_req * station.processing_time_per_unit_s)
+                    )
+                    planned_start_time = max(sim_time, rpo_latest_finish - estimated_duration)
+                    planned_finish_time = planned_start_time + estimated_duration
+
+                    # Create and stage RepackingOrder
+                    rpo_id, rpo_seq = uow.states.generate_deterministic_id(state, "RPO")
+                    rpo = RepackingOrder(
+                        id=rpo_id,
+                        state_id=state_id,
+                        rpo_number=f"RPO-{rpo_seq:06d}",
+                        item_id=line.item_id,
+                        pkv_id=pkv.id,
+                        source_lu_id=source_pallet.id,
+                        target_station_id=station.id,
+                        target_loading_aid_id=tray_aid.id if tray_aid else source_pallet.loading_aid_id,
+                        target_cubature_id=tray_cub.id if tray_cub else source_pallet.cubature_id,
+                        layers_to_repack=l_req,
+                        cases_to_yield=l_req * m_cases_per_layer,
+                        layers_completed=0,
+                        status=OrderStatus.RELEASED,
+                        planned_start_time=planned_start_time,
+                        estimated_duration=estimated_duration,
+                        planned_finish_time=planned_finish_time,
+                        latest_finish_time=rpo_latest_finish,
+                    )
+                    uow.session.add(rpo)
+                    report.created_rpos.append(rpo.id)
+                    report.released_rpos.append(rpo.id)
+
+                    # Dispatch inbound TransportOrder
+                    tpo_id, tpo_seq = uow.states.generate_deterministic_id(state, "TPO")
+                    tpo = TransportOrder(
+                        id=tpo_id,
+                        state_id=state_id,
+                        tpo_number=f"TPO-{tpo_seq:06d}",
+                        lu_id=source_pallet.id,
+                        related_rpo_id=rpo.id,
+                        related_pio_id=pio.id,
+                        source_zone=StorageAreaType.HIGH_BAY_RESERVE.value,
+                        target_zone=station.station_code,
+                        priority=20,
+                        transit_duration_s=config.transport.high_bay_to_repacking_s,
+                        status=OrderStatus.IN_PROGRESS,
+                        release_time=sim_time,
+                        start_time=sim_time,
+                        arrival_time=round(sim_time + config.transport.high_bay_to_repacking_s, 6),
+                    )
+                    uow.session.add(tpo)
+                    report.dispatched_tpos.append(tpo.id)
+
+                    # Track relationship for subsequent lines
+                    rpo_to_pio_map[rpo.id] = pio.id
+                    active_rpos.append(rpo)
+                    key = (pio.id, line.item_id)
+                    active_cases_by_pio_item[key] = active_cases_by_pio_item.get(key, 0) + rpo.cases_to_yield
+
+                    # Update entity locations and counters
+                    source_pallet.current_area_type = None
+                    source_pallet.in_transit_tpo_id = tpo.id
+                    uow.session.add(source_pallet)
+
+                    # Remove dispatched pallet from available high bay pallet lookups
+                    hb_pallet_map.pop(source_pallet.id, None)
+                    dispatched_itms = hb_items_by_pallet.pop(source_pallet.id, [])
+                    for d_itm in dispatched_itms:
+                        hb_cases_by_item[d_itm.item_id] = max(
+                            0, hb_cases_by_item.get(d_itm.item_id, 0) - d_itm.case_quantity
+                        )
+                    if line.item_id in hb_pallets_by_item:
+                        hb_pallets_by_item[line.item_id] = [
+                            x for x in hb_pallets_by_item[line.item_id] if x[2].id != source_pallet.id
+                        ]
+
+                    if high_bay_area:
+                        high_bay_area.current_units_count = max(0, high_bay_area.current_units_count - 1)
+                        uow.session.add(high_bay_area)
+
+                    trays_inbound = l_req * m_cases_per_layer
+                    picking_reserve.reserved_inbound_count += trays_inbound
+                    uow.session.add(picking_reserve)
+
+                    c_free = max(0, c_free - trays_inbound)
+                    if pio.id == head_pio_id:
+                        d_head = max(0, d_head - trays_inbound)
+
+                    station.is_busy = True
+                    station.active_order_id = rpo.id
+                    station.available_at_sim_time = planned_finish_time
+                    uow.session.add(station)
+
+                if pio_blocked:
+                    continue
 
         # e. PIO Picking Station Assignment
+        picking_stations: Optional[list[RepackingStation]] = None
         for pio in candidate_pios:
             if pio.status in (OrderStatus.PLANNED, OrderStatus.RELEASED):
                 lines = lines_by_pio.get(pio.id, [])
                 if all(l.cases_allocated_in_reserve >= l.cases_required for l in lines):
                     if pio.status == OrderStatus.PLANNED:
                         pio.status = OrderStatus.RELEASED
-                        uow.orders.save_picking_order(pio)
+                        uow.session.add(pio)
 
                     if sim_time >= pio.planned_start_time:
+                        if picking_stations is None:
+                            picking_stations = uow.stations.get_stations(state_id, StationType.PICKING)
                         idle_picking = [
                             s for s in picking_stations
                             if not s.is_busy
@@ -540,21 +588,26 @@ class SCPScheduler:
                             pio.target_station_id = assigned_station.id
                             if pio.actual_start_time is None:
                                 pio.actual_start_time = sim_time
-                            uow.orders.save_picking_order(pio)
+                            uow.session.add(pio)
 
                             assigned_station.is_busy = True
                             assigned_station.active_order_id = pio.id
-                            uow.stations.save_station(assigned_station)
+                            uow.session.add(assigned_station)
                             report.assigned_pios.append(pio.id)
 
-                            # Dispatch first tray from Picking Reserve to Picking Station
-                            allocated_trays = [
-                                t for t in uow.inventory.get_loading_units(state_id, StorageAreaType.PICKING_RESERVE)
-                                if t.allocated_to_order_id == pio.id and t.in_transit_tpo_id is None
-                            ]
-                            if allocated_trays:
-                                allocated_trays.sort(key=lambda t: t.lu_barcode)
-                                first_tray = allocated_trays[0]
+                            # Dispatch first tray from Picking Reserve to Picking Station via targeted SQL lookup
+                            first_tray = uow.session.exec(
+                                select(LoadingUnit)
+                                .where(
+                                    LoadingUnit.state_id == state_id,
+                                    LoadingUnit.current_area_type == StorageAreaType.PICKING_RESERVE,
+                                    LoadingUnit.allocated_to_order_id == pio.id,
+                                    LoadingUnit.in_transit_tpo_id.is_(None),
+                                )
+                                .order_by(LoadingUnit.lu_barcode)
+                                .limit(1)
+                            ).first()
+                            if first_tray is not None:
                                 t_id, t_seq = uow.states.generate_deterministic_id(state, "TPO")
                                 tray_tpo = TransportOrder(
                                     id=t_id,
@@ -571,15 +624,15 @@ class SCPScheduler:
                                     start_time=sim_time,
                                     arrival_time=round(sim_time + config.transport.picking_reserve_to_picking_s, 6),
                                 )
-                                uow.orders.save_transport_order(tray_tpo)
+                                uow.session.add(tray_tpo)
                                 report.dispatched_tpos.append(tray_tpo.id)
 
                                 first_tray.current_area_type = None
                                 first_tray.in_transit_tpo_id = tray_tpo.id
-                                uow.inventory.save_loading_unit(first_tray)
+                                uow.session.add(first_tray)
 
                                 picking_reserve.current_units_count = max(0, picking_reserve.current_units_count - 1)
-                                uow.inventory.save_storage_area(picking_reserve)
+                                uow.session.add(picking_reserve)
 
         uow.session.flush()
         return report
