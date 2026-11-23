@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Boxes,
@@ -6,6 +6,8 @@ import {
   ChevronDown,
   ChevronRight,
   Download,
+  Info,
+  Layers,
   ListOrdered,
   Loader2,
   PlusCircle,
@@ -30,6 +32,8 @@ import {
   sanitizeExactOrders,
   validateExactOrders,
 } from '../utils/orderBuilder';
+import { computeManualBatchSchedulePreview } from '../utils/orderSchedulePreview';
+import { formatDuration, formatTimelineTime } from '../utils/orderTimeline';
 import { AutoWaveConfigPanel } from './orders/AutoWaveConfigPanel';
 import { ExactOrdersEditor } from './orders/ExactOrdersEditor';
 
@@ -73,6 +77,7 @@ export const OrderGeneratorModal: React.FC = () => {
     generateOrders,
     activeProfileId,
     ordersConfig,
+    snapshot,
     isLoadingOrdersConfig,
     isUpdatingOrdersConfig,
     orderModalTab,
@@ -113,6 +118,11 @@ export const OrderGeneratorModal: React.FC = () => {
     DEFAULT_ADVANCED_STATISTICAL.stagingSlackTimeS,
   );
 
+  const [limitConcurrency, setLimitConcurrency] = useState<boolean>(false);
+  const [maxConcurrentOrders, setMaxConcurrentOrders] = useState<string>('2');
+  const [staggerGapS, setStaggerGapS] = useState<string>('0');
+  const [hasEditedMaxConcurrent, setHasEditedMaxConcurrent] = useState<boolean>(false);
+
   const [exactOrders, setExactOrders] = useState<ExactOrderSpec[]>(() => [
     createEmptyExactOrder(ordersConfig?.available_items ?? []),
   ]);
@@ -126,11 +136,30 @@ export const OrderGeneratorModal: React.FC = () => {
 
   const prevProfileIdRef = useRef<string | null>(activeProfileId ?? null);
 
+  const physicalPickingStations =
+    (snapshot?.picking_stations && snapshot.picking_stations.length > 0
+      ? snapshot.picking_stations.length
+      : null) ??
+    ordersConfig?.picking_station_count ??
+    null;
+
   const handleClose = useCallback(() => {
     setOrderModalOpen(false);
     setErrorMessage(null);
     setSuccessResult(null);
   }, [setOrderModalOpen]);
+
+  const handleToggleConcurrencyLimit = (checked: boolean) => {
+    setLimitConcurrency(checked);
+    if (
+      checked &&
+      !hasEditedMaxConcurrent &&
+      physicalPickingStations != null &&
+      physicalPickingStations >= 1
+    ) {
+      setMaxConcurrentOrders(String(physicalPickingStations));
+    }
+  };
 
   const handleReset = () => {
     setCount(DEFAULT_FORM_VALUES.count);
@@ -144,6 +173,16 @@ export const OrderGeneratorModal: React.FC = () => {
     setStagingSlackTimeS(DEFAULT_ADVANCED_STATISTICAL.stagingSlackTimeS);
     setHasAdvancedOverrides(false);
     setShowAdvancedStatistical(false);
+    setLimitConcurrency(false);
+    setHasEditedMaxConcurrent(false);
+    setMaxConcurrentOrders(
+      String(
+        physicalPickingStations && physicalPickingStations >= 1
+          ? physicalPickingStations
+          : 2,
+      ),
+    );
+    setStaggerGapS('0');
     setExactOrders([createEmptyExactOrder(ordersConfig?.available_items ?? [])]);
     setErrorMessage(null);
   };
@@ -218,6 +257,16 @@ export const OrderGeneratorModal: React.FC = () => {
   }, [ordersConfig?.available_items]);
 
   useEffect(() => {
+    if (
+      !hasEditedMaxConcurrent &&
+      physicalPickingStations != null &&
+      physicalPickingStations >= 1
+    ) {
+      setMaxConcurrentOrders(String(physicalPickingStations));
+    }
+  }, [hasEditedMaxConcurrent, physicalPickingStations]);
+
+  useEffect(() => {
     if (!isOrderModalOpen) {
       return;
     }
@@ -233,6 +282,75 @@ export const OrderGeneratorModal: React.FC = () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [isOrderModalOpen, handleClose]);
+
+  const preview = useMemo(() => {
+    const simTime = snapshot?.sim_time ?? ordersConfig?.sim_time ?? 0;
+    const parsedOverrideLead =
+      manualMode === 'statistical' &&
+      hasAdvancedOverrides &&
+      plannedStartLeadTimeS.trim() !== ''
+        ? Number(plannedStartLeadTimeS)
+        : Number.NaN;
+    const effectiveLeadTimeS =
+      Number.isFinite(parsedOverrideLead) && parsedOverrideLead >= 0
+        ? parsedOverrideLead
+        : (ordersConfig?.planned_start_lead_time_s ?? 600);
+
+    const trimmedMax = maxConcurrentOrders.trim();
+    const parsedMax = trimmedMax === '' ? Number.NaN : Number(trimmedMax);
+    const parsedPreviewMaxConcurrent =
+      !limitConcurrency ||
+      !Number.isFinite(parsedMax) ||
+      !Number.isInteger(parsedMax) ||
+      parsedMax < 1
+        ? null
+        : parsedMax;
+
+    const trimmedGap = staggerGapS.trim();
+    const parsedGap = trimmedGap === '' ? 0 : Number(trimmedGap);
+    const parsedPreviewGap =
+      Number.isFinite(parsedGap) && parsedGap >= 0 ? parsedGap : 0;
+
+    return computeManualBatchSchedulePreview({
+      mode: manualMode,
+      simTime,
+      defaultLeadTimeS: effectiveLeadTimeS,
+      fastestPickingCaseTimeS: ordersConfig?.fastest_picking_case_time_s ?? null,
+      transitTimeS: ordersConfig?.picking_reserve_to_station_transit_s ?? null,
+      maxConcurrentOrders: parsedPreviewMaxConcurrent,
+      staggerGapS: parsedPreviewGap,
+      physicalPickingStations,
+      statistical: {
+        count,
+        avgItemsNeeded,
+        avgCasesPerItem,
+      },
+      exact: {
+        orders: exactOrders,
+        availableItems: ordersConfig?.available_items ?? [],
+        targetCubature: ordersConfig?.target_cubature ?? null,
+      },
+    });
+  }, [
+    snapshot?.sim_time,
+    ordersConfig?.sim_time,
+    ordersConfig?.planned_start_lead_time_s,
+    ordersConfig?.fastest_picking_case_time_s,
+    ordersConfig?.picking_reserve_to_station_transit_s,
+    ordersConfig?.available_items,
+    ordersConfig?.target_cubature,
+    manualMode,
+    hasAdvancedOverrides,
+    plannedStartLeadTimeS,
+    maxConcurrentOrders,
+    limitConcurrency,
+    staggerGapS,
+    physicalPickingStations,
+    count,
+    avgItemsNeeded,
+    avgCasesPerItem,
+    exactOrders,
+  ]);
 
   if (!isOrderModalOpen) {
     return null;
@@ -345,6 +463,33 @@ export const OrderGeneratorModal: React.FC = () => {
             : {}),
         };
       }
+    }
+
+    if (limitConcurrency) {
+      const trimmedMaxConcurrent = maxConcurrentOrders.trim();
+      const parsedMaxConcurrent =
+        trimmedMaxConcurrent === '' ? Number.NaN : Number(trimmedMaxConcurrent);
+      if (
+        !Number.isFinite(parsedMaxConcurrent) ||
+        !Number.isInteger(parsedMaxConcurrent) ||
+        parsedMaxConcurrent < 1
+      ) {
+        setErrorMessage('Max concurrent orders must be an integer >= 1.');
+        return;
+      }
+
+      const trimmedGap = staggerGapS.trim();
+      const parsedStaggerGap = trimmedGap === '' ? 0 : Number(trimmedGap);
+      if (!Number.isFinite(parsedStaggerGap) || parsedStaggerGap < 0) {
+        setErrorMessage('Stagger gap must be >= 0 seconds.');
+        return;
+      }
+
+      payload = {
+        ...payload,
+        max_concurrent_orders: parsedMaxConcurrent,
+        stagger_gap_s: parsedStaggerGap,
+      };
     }
 
     setIsSubmitting(true);
@@ -543,7 +688,7 @@ export const OrderGeneratorModal: React.FC = () => {
               </div>
             </div>
           ) : (
-            <form onSubmit={handleSubmit} className="p-6 flex flex-col gap-5">
+            <form noValidate onSubmit={handleSubmit} className="p-6 flex flex-col gap-5">
               {/* Sub-mode Segmented Toggle */}
               <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-800/80">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
@@ -969,6 +1114,202 @@ export const OrderGeneratorModal: React.FC = () => {
                   />
                 </div>
               )}
+
+              {/* Schedule Staggering & Concurrency (shared across Statistical & Exact) */}
+              <div
+                data-testid="manual-concurrency-section"
+                className="p-3.5 rounded-lg bg-slate-950/60 border border-slate-800 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="toggle-concurrency-limit"
+                    className="inline-flex items-center gap-2 text-xs font-semibold text-slate-200 cursor-pointer select-none"
+                  >
+                    <input
+                      id="toggle-concurrency-limit"
+                      data-testid="toggle-concurrency-limit"
+                      type="checkbox"
+                      checked={limitConcurrency}
+                      onChange={(e) => {
+                        handleToggleConcurrencyLimit(e.target.checked);
+                        setErrorMessage(null);
+                      }}
+                      className="w-4 h-4 rounded border-slate-600 bg-slate-800 text-sky-500 focus:ring-sky-500 focus:ring-offset-slate-900 cursor-pointer"
+                    />
+                    <Layers className="w-3.5 h-3.5 text-sky-400" />
+                    <span>Stagger &amp; Limit Concurrent Picking Orders</span>
+                  </label>
+                  {physicalPickingStations != null && (
+                    <span className="text-[11px] font-mono text-slate-400">
+                      {physicalPickingStations} physical{' '}
+                      {physicalPickingStations === 1 ? 'station' : 'stations'}
+                    </span>
+                  )}
+                </div>
+
+                {limitConcurrency && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="input-max-concurrent-orders"
+                        className="block text-xs font-medium text-slate-300"
+                      >
+                        Max Concurrent Orders
+                      </label>
+                      <input
+                        id="input-max-concurrent-orders"
+                        data-testid="input-max-concurrent-orders"
+                        aria-label="Max Concurrent Orders"
+                        type="number"
+                        min={1}
+                        step={1}
+                        value={maxConcurrentOrders}
+                        onChange={(e) => {
+                          setMaxConcurrentOrders(e.target.value);
+                          setHasEditedMaxConcurrent(true);
+                          setErrorMessage(null);
+                        }}
+                        className="w-full px-2.5 py-1.5 bg-slate-800 border border-slate-700 rounded text-slate-100 text-xs font-mono focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="input-stagger-gap-s"
+                        className="block text-xs font-medium text-slate-300"
+                      >
+                        Stagger Gap (s)
+                      </label>
+                      <input
+                        id="input-stagger-gap-s"
+                        data-testid="input-stagger-gap-s"
+                        aria-label="Stagger Gap (s)"
+                        type="number"
+                        min={0}
+                        step="any"
+                        value={staggerGapS}
+                        onChange={(e) => {
+                          setStaggerGapS(e.target.value);
+                          setErrorMessage(null);
+                        }}
+                        className="w-full px-2.5 py-1.5 bg-slate-800 border border-slate-700 rounded text-slate-100 text-xs font-mono focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {preview.exceedsPhysicalStations &&
+                  preview.concurrencyLanes != null &&
+                  preview.physicalPickingStations != null && (
+                    <div
+                      role="status"
+                      data-testid="concurrency-station-hint"
+                      className="flex items-start gap-2 p-2.5 rounded-lg bg-amber-950/40 border border-amber-500/40 text-amber-200 text-[11px]"
+                    >
+                      <Info className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                      <span>
+                        Concurrency limit ({preview.concurrencyLanes}) exceeds physical picking
+                        stations ({preview.physicalPickingStations}); excess orders share start
+                        slots and queue for a free station.
+                      </span>
+                    </div>
+                  )}
+
+                {/* Compact Live Schedule Preview Summary */}
+                <div
+                  data-testid="manual-schedule-preview"
+                  className="p-2.5 rounded-lg bg-slate-900/80 border border-slate-800/90 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      Live Schedule Preview
+                    </span>
+                    {preview.isValidInput && (
+                      <span className="text-[11px] font-mono text-slate-400">
+                        {preview.totalOrders} {preview.totalOrders === 1 ? 'order' : 'orders'}
+                        {preview.estimatedPallets !== preview.totalOrders &&
+                          ` · ${preview.estimatedPallets} est. ${
+                            preview.estimatedPallets === 1 ? 'pallet' : 'pallets'
+                          }`}
+                      </span>
+                    )}
+                  </div>
+
+                  {!preview.isValidInput ? (
+                    <p className="text-[11px] text-slate-400">
+                      Complete valid order parameters to compute schedule preview.
+                    </p>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                        <div className="px-2 py-1.5 rounded bg-slate-950/70 border border-slate-800/80">
+                          <span className="block text-[10px] text-slate-400">
+                            Concurrency Lanes
+                          </span>
+                          <span className="font-mono font-medium text-slate-200">
+                            {preview.concurrencyLanes != null
+                              ? `${preview.concurrencyLanes} ${
+                                  preview.concurrencyLanes === 1 ? 'lane' : 'lanes'
+                                }`
+                              : 'Unlimited (parallel)'}
+                          </span>
+                        </div>
+
+                        <div className="px-2 py-1.5 rounded bg-slate-950/70 border border-slate-800/80">
+                          <span className="block text-[10px] text-slate-400">
+                            Wave / Slot Depth
+                          </span>
+                          <span className="font-mono font-medium text-slate-200">
+                            {preview.waveSlotDepth}{' '}
+                            {preview.waveSlotDepth === 1 ? 'slot' : 'slots'}
+                          </span>
+                          {(preview.estimatedPallets !== preview.totalOrders ||
+                            preview.pinnedOrders > 0) && (
+                            <span className="block text-[10px] font-mono text-slate-400 mt-0.5">
+                              {preview.staggeredPallets} staggered / {preview.estimatedPallets}{' '}
+                              est. {preview.estimatedPallets === 1 ? 'pallet' : 'pallets'}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="px-2 py-1.5 rounded bg-slate-950/70 border border-slate-800/80">
+                          <span className="block text-[10px] text-slate-400">
+                            Estimated Schedule Window
+                          </span>
+                          {preview.estimatedStartS != null &&
+                          preview.estimatedFinishS != null &&
+                          preview.estimatedSpanS != null ? (
+                            <>
+                              <span className="font-mono font-medium text-sky-300">
+                                {formatTimelineTime(preview.estimatedStartS)} &rarr;{' '}
+                                {formatTimelineTime(preview.estimatedFinishS)}
+                              </span>
+                              <span className="block text-[10px] font-mono text-slate-400 mt-0.5">
+                                Span {formatDuration(preview.estimatedSpanS)}
+                              </span>
+                            </>
+                          ) : preview.estimatedStartS != null ? (
+                            <span className="text-[11px] font-mono text-slate-300">
+                              Starts at {formatTimelineTime(preview.estimatedStartS)} (span
+                              unavailable until config timing loads)
+                            </span>
+                          ) : (
+                            <span className="text-[11px] font-mono text-slate-400">--</span>
+                          )}
+                        </div>
+                      </div>
+
+                      {manualMode === 'exact' && preview.pinnedOrders > 0 && (
+                        <p className="text-[11px] text-sky-300/90">
+                          {preview.pinnedOrders} pinned{' '}
+                          {preview.pinnedOrders === 1 ? 'order keeps' : 'orders keep'} explicit
+                          lead time outside concurrency lanes.
+                        </p>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
 
               {/* Footer Buttons */}
               <div className="flex items-center justify-between pt-3 border-t border-slate-800/80 mt-2">
