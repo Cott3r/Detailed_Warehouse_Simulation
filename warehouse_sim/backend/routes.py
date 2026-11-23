@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal, NoReturn, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi import status as http_status
 
 from warehouse_sim.backend.runtime import (
@@ -88,7 +88,7 @@ def _raise_http_for_domain_error(exc: Exception) -> NoReturn:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     if isinstance(exc, SimulationStateConflictError):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    if isinstance(exc, (ValueError, InvalidRewindTargetError)):
+    if isinstance(exc, (ValueError, InvalidRewindTargetError, DomainError)):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
         ) from exc
@@ -679,4 +679,128 @@ async def get_order_timeline(
         )
     except StateNotFoundError as exc:
         raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail=str(exc))
+
+
+@api_router.get("/simulation/{profile_id}/export", response_class=Response)
+@api_router.get("/simulation/{profile_id}/export/repacking.yaml", response_class=Response)
+async def export_repacking_optimization_yaml(
+    profile_id: str,
+    state_id: Optional[UUID] = Query(default=None, description="Optional target state UUID"),
+    sim_time: Optional[float] = Query(
+        default=None,
+        description="Point-in-time timestamp in seconds for historical replay export",
+    ),
+    t_bucket_duration: float = Query(
+        default=15.0,
+        gt=0.0,
+        description="Planning bucket duration in minutes",
+    ),
+    t_max: int = Query(
+        default=4,
+        ge=1,
+        le=200,
+        description="Number of discrete planning time buckets",
+    ),
+    safety_limit_s_lim: Optional[int] = Query(
+        default=None,
+        ge=1,
+        description="Optional Picking Reserve soft safety limit S_lim",
+    ),
+    max_station_spread_z_delta: Optional[int] = Query(
+        default=None,
+        ge=0,
+        description="Optional max active station spread Z_delta",
+    ),
+    solver_strategy: str = Query(
+        default="MILP",
+        min_length=1,
+        description="Solver strategy identifier",
+    ),
+    time_limit_seconds: float = Query(
+        default=60.0,
+        gt=0.0,
+        description="Solver execution timeout in seconds",
+    ),
+    run_id: Optional[str] = Query(
+        default=None,
+        description="Optional custom run_id override",
+    ),
+    objective_weights: Optional[list[float]] = Query(
+        default=None,
+        description="Optional 4 objective weights [w1, w2, w3, w4] summing to 1.0",
+    ),
+    w1: Optional[float] = Query(default=None, ge=0.0),
+    w2: Optional[float] = Query(default=None, ge=0.0),
+    w3: Optional[float] = Query(default=None, ge=0.0),
+    w4: Optional[float] = Query(default=None, ge=0.0),
+    alpha_1_normal_penalty: float = Query(default=0.1, gt=0.0),
+    alpha_2_safety_penalty: float = Query(default=5.0, gt=0.0),
+    strict_deadline_mode: bool = Query(default=False),
+    demand_time_basis: Literal[
+        "planned_start_time", "latest_finish_time", "planned_finish_time"
+    ] = Query(default="planned_start_time"),
+    include_derived_fields: bool = Query(default=False),
+    only_active_items: bool = Query(default=False),
+    registry: RunnerRegistry = Depends(get_registry),
+) -> Response:
+    """Exports the Section 5.1 discrete time-bucket repacking optimization state as a downloadable .yaml file."""
+    if sim_time is not None and sim_time < 0.0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="sim_time must be >= 0.0",
+        )
+
+    individual_weights = (w1, w2, w3, w4)
+    if any(w is not None for w in individual_weights):
+        if any(w is None for w in individual_weights):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="All four objective weights (w1, w2, w3, w4) must be provided when specifying individual weights.",
+            )
+        resolved_weights: Optional[list[float]] = [
+            float(w1),  # type: ignore[arg-type]
+            float(w2),  # type: ignore[arg-type]
+            float(w3),  # type: ignore[arg-type]
+            float(w4),  # type: ignore[arg-type]
+        ]
+    else:
+        resolved_weights = objective_weights
+
+    runner = _require_runner(registry, profile_id)
+
+    try:
+        yaml_content, filename = await runner.export_repacking_yaml(
+            state_id=state_id,
+            sim_time=sim_time,
+            t_bucket_duration=t_bucket_duration,
+            t_max=t_max,
+            safety_limit_s_lim=safety_limit_s_lim,
+            max_station_spread_z_delta=max_station_spread_z_delta,
+            solver_strategy=solver_strategy,
+            time_limit_seconds=time_limit_seconds,
+            run_id=run_id,
+            objective_weights=resolved_weights,
+            alpha_1_normal_penalty=alpha_1_normal_penalty,
+            alpha_2_safety_penalty=alpha_2_safety_penalty,
+            strict_deadline_mode=strict_deadline_mode,
+            demand_time_basis=demand_time_basis,
+            include_derived_fields=include_derived_fields,
+            only_active_items=only_active_items,
+        )
+    except (
+        StateNotFoundError,
+        CheckpointNotFoundError,
+        ProfileNotFoundError,
+        SimulationStateConflictError,
+        ValueError,
+        InvalidRewindTargetError,
+        DomainError,
+    ) as exc:
+        _raise_http_for_domain_error(exc)
+
+    return Response(
+        content=yaml_content,
+        media_type="application/x-yaml",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
