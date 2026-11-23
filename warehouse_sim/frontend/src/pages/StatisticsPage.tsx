@@ -22,7 +22,11 @@ import {
 } from '../components/statistics/StatisticsLineChart';
 import { useSimAutoRefresh } from '../hooks/useSimAutoRefresh';
 import { useSimStore } from '../store/useSimStore';
-import type { SimMode, TimelinePoint } from '../types/warehouse';
+import type {
+  AvailableCatalogItem,
+  SimMode,
+  TimelinePoint,
+} from '../types/warehouse';
 import {
   STATISTIC_SERIES_COLORS,
   extractSortedSkuKeys,
@@ -52,6 +56,7 @@ interface ResourceVisibilityState {
 }
 
 const MAX_POINTS_OPTIONS: readonly MaxPointsOption[] = [200, 500, 1500];
+const LARGE_CATALOG_THRESHOLD = 50;
 
 function createDefaultSkuFilterState(): SkuFilterState {
   return {
@@ -63,13 +68,13 @@ function createDefaultSkuFilterState(): SkuFilterState {
 
 function toggleItemInFilter(
   setter: React.Dispatch<React.SetStateAction<SkuFilterState>>,
-  itemKeys: string[],
+  defaultSelectedKeys: Iterable<string>,
   sku: string,
 ): void {
   setter((prev) => {
     const next = prev.hasCustomized
       ? new Set(prev.selected)
-      : new Set(itemKeys);
+      : new Set(defaultSelectedKeys);
     if (next.has(sku)) {
       next.delete(sku);
     } else {
@@ -85,6 +90,19 @@ function countActiveSkus(byItem: Record<string, number>): number {
   ).length;
 }
 
+function mergePinnedKeys(baseKeys: string[], pinnedKeys: string[]): string[] {
+  if (pinnedKeys.length === 0) {
+    return baseKeys;
+  }
+  const merged = new Set(baseKeys);
+  for (const sku of pinnedKeys) {
+    if (sku.length > 0) {
+      merged.add(sku);
+    }
+  }
+  return Array.from(merged).sort((a, b) => a.localeCompare(b));
+}
+
 function buildInventorySeriesConfigs(params: {
   totalLabel: string;
   totalColor: string;
@@ -95,6 +113,7 @@ function buildInventorySeriesConfigs(params: {
   selectedKeys: Set<string>;
   showTotal: boolean;
   currentByItem: Record<string, number>;
+  onlySelected?: boolean;
 }): StatisticsSeriesConfig[] {
   const {
     totalLabel,
@@ -106,7 +125,15 @@ function buildInventorySeriesConfigs(params: {
     selectedKeys,
     showTotal,
     currentByItem,
+    onlySelected = false,
   } = params;
+
+  const indexBySku = new Map<string, number>();
+  itemKeys.forEach((sku, idx) => indexBySku.set(sku, idx));
+
+  const targetKeys = onlySelected
+    ? itemKeys.filter((sku) => selectedKeys.has(sku))
+    : itemKeys;
 
   return [
     {
@@ -119,15 +146,18 @@ function buildInventorySeriesConfigs(params: {
       currentValue: totalValue,
       getValue: (pt: TimelinePoint) => getPointStatisticNumber(pt, totalField),
     },
-    ...itemKeys.map((sku, idx) => ({
-      id: `sku-${sku}`,
-      label: sku,
-      color: getSkuColor(idx + 2),
-      visible: selectedKeys.has(sku),
-      strokeWidth: 1.75,
-      currentValue: currentByItem[sku] ?? 0,
-      getValue: (pt: TimelinePoint) => getPointItemCount(pt, itemField, sku),
-    })),
+    ...targetKeys.map((sku) => {
+      const idx = indexBySku.get(sku) ?? 0;
+      return {
+        id: `sku-${sku}`,
+        label: sku,
+        color: getSkuColor(idx + 2),
+        visible: selectedKeys.has(sku),
+        strokeWidth: 1.75,
+        currentValue: currentByItem[sku] ?? 0,
+        getValue: (pt: TimelinePoint) => getPointItemCount(pt, itemField, sku),
+      };
+    }),
   ];
 }
 
@@ -142,6 +172,14 @@ function buildSkuFilterBarProps(params: {
   series: TimelinePoint[];
   currentByItem: Record<string, number>;
   totalValue: number;
+  isLargeCatalog: boolean;
+  totalSkuCount?: number;
+  isCatalogTruncated?: boolean;
+  skuDescriptions?: Record<string, string>;
+  onServerSearch?: (query: string) => Promise<AvailableCatalogItem[]> | void;
+  serverResults?: AvailableCatalogItem[];
+  onPinServerSku?: (sku: string) => void;
+  isSearchingServer?: boolean;
 }): SkuFilterBarProps {
   const {
     testId,
@@ -154,6 +192,14 @@ function buildSkuFilterBarProps(params: {
     series,
     currentByItem,
     totalValue,
+    isLargeCatalog,
+    totalSkuCount,
+    isCatalogTruncated,
+    skuDescriptions,
+    onServerSearch,
+    serverResults,
+    onPinServerSku,
+    isSearchingServer,
   } = params;
 
   return {
@@ -164,24 +210,48 @@ function buildSkuFilterBarProps(params: {
     currentByItem,
     unitLabel,
     totalValue,
+    totalSkuCount,
+    isCatalogTruncated,
+    skuDescriptions,
+    onServerSearch,
+    serverResults,
+    onPinServerSku,
+    isSearchingServer,
     getColorForKey: (_, idx) => getSkuColor(idx + 2),
     onToggleTotal: () =>
       setFilterState((prev) => ({ ...prev, showTotal: !prev.showTotal })),
-    onToggleItem: (sku) => toggleItemInFilter(setFilterState, itemKeys, sku),
+    onToggleItem: (sku) =>
+      toggleItemInFilter(setFilterState, selectedKeys, sku),
     onSelectAll: () =>
-      setFilterState((prev) => ({
-        ...prev,
-        hasCustomized: false,
-        selected: new Set<string>(),
-      })),
+      setFilterState((prev) =>
+        isLargeCatalog
+          ? {
+              ...prev,
+              hasCustomized: true,
+              selected: new Set(itemKeys.slice(0, LARGE_CATALOG_THRESHOLD)),
+            }
+          : {
+              ...prev,
+              hasCustomized: false,
+              selected: new Set<string>(),
+            },
+      ),
     onSelectNonZero: () =>
-      setFilterState((prev) => ({
-        ...prev,
-        hasCustomized: true,
-        selected: new Set(
-          selectNonZeroSkuKeys(series, currentByItem, itemKeys, itemField),
-        ),
-      })),
+      setFilterState((prev) => {
+        const nonZero = selectNonZeroSkuKeys(
+          series,
+          currentByItem,
+          itemKeys,
+          itemField,
+        );
+        return {
+          ...prev,
+          hasCustomized: true,
+          selected: new Set(
+            isLargeCatalog ? nonZero.slice(0, LARGE_CATALOG_THRESHOLD) : nonZero,
+          ),
+        };
+      }),
     onSelectTop5: () =>
       setFilterState((prev) => ({
         ...prev,
@@ -216,7 +286,10 @@ export const StatisticsPage: React.FC = () => {
   const dataRevision = useSimStore((s) => s.dataRevision ?? 0);
   const statistics = useSimStore((s) => s.statistics);
   const isLoadingStatistics = useSimStore((s) => s.isLoadingStatistics);
+  const catalogTotalCount = useSimStore((s) => s.catalogTotalCount ?? 0);
+  const knownCatalogItems = useSimStore((s) => s.knownCatalogItems);
   const fetchStatistics = useSimStore((s) => s.fetchStatistics);
+  const searchCatalog = useSimStore((s) => s.searchCatalog);
   const scrubToTime = useSimStore((s) => s.scrubToTime);
 
   const [maxPoints, setMaxPoints] = useState<MaxPointsOption>(500);
@@ -226,6 +299,16 @@ export const StatisticsPage: React.FC = () => {
   const [scpFilter, setScpFilter] = useState<SkuFilterState>(
     createDefaultSkuFilterState,
   );
+  const [hbPinnedSkus, setHbPinnedSkus] = useState<string[]>([]);
+  const [scpPinnedSkus, setScpPinnedSkus] = useState<string[]>([]);
+  const [hbServerResults, setHbServerResults] = useState<AvailableCatalogItem[]>(
+    [],
+  );
+  const [scpServerResults, setScpServerResults] = useState<
+    AvailableCatalogItem[]
+  >([]);
+  const [isSearchingHbCatalog, setIsSearchingHbCatalog] = useState(false);
+  const [isSearchingScpCatalog, setIsSearchingScpCatalog] = useState(false);
   const [resourceVisibility, setResourceVisibility] =
     useState<ResourceVisibilityState>({
       repacking: true,
@@ -239,13 +322,30 @@ export const StatisticsPage: React.FC = () => {
     ? (replaySimTime ?? snapshot?.sim_time ?? 0)
     : undefined;
 
+  const allPinnedSkus = useMemo(() => {
+    if (hbPinnedSkus.length === 0 && scpPinnedSkus.length === 0) {
+      return [];
+    }
+    return Array.from(new Set([...hbPinnedSkus, ...scpPinnedSkus]));
+  }, [hbPinnedSkus, scpPinnedSkus]);
+
   const triggerRefresh = useCallback(() => {
     if (!activeProfileId) return;
-    void fetchStatistics?.({
+    const req: { simTime?: number; maxPoints?: number; skus?: string[] } = {
       simTime: effectiveReplayTime,
       maxPoints,
-    });
-  }, [activeProfileId, fetchStatistics, effectiveReplayTime, maxPoints]);
+    };
+    if (allPinnedSkus.length > 0) {
+      req.skus = allPinnedSkus;
+    }
+    void fetchStatistics?.(req);
+  }, [
+    activeProfileId,
+    fetchStatistics,
+    effectiveReplayTime,
+    maxPoints,
+    allPinnedSkus,
+  ]);
 
   // Pass simTime: null in REPLAY so 10 Hz playback scrubbing never spams HTTP /statistics.
   useSimAutoRefresh({
@@ -259,11 +359,17 @@ export const StatisticsPage: React.FC = () => {
     onRefresh: triggerRefresh,
   });
 
-  // Reset per-chart SKU filters whenever the active profile or state/branch changes.
+  // Reset per-chart SKU filters and pinned SKUs whenever the active profile or state/branch changes.
   const stateScopeKey = `${activeProfileId ?? ''}|${activeStateId ?? ''}`;
   useEffect(() => {
     setHbFilter(createDefaultSkuFilterState());
     setScpFilter(createDefaultSkuFilterState());
+    setHbPinnedSkus([]);
+    setScpPinnedSkus([]);
+    setHbServerResults([]);
+    setScpServerResults([]);
+    setIsSearchingHbCatalog(false);
+    setIsSearchingScpCatalog(false);
   }, [stateScopeKey]);
 
   const currentProfileName = snapshot?.profile_name || activeProfileId || '';
@@ -331,7 +437,7 @@ export const StatisticsPage: React.FC = () => {
     snapshot?.sim_time ?? 0,
   );
 
-  const hbItemKeys = useMemo(
+  const baseHbItemKeys = useMemo(
     () =>
       extractSortedSkuKeys(
         series,
@@ -341,7 +447,7 @@ export const StatisticsPage: React.FC = () => {
     [series, resolvedStats.stats.high_bay_pallets_by_item],
   );
 
-  const scpItemKeys = useMemo(
+  const baseScpItemKeys = useMemo(
     () =>
       extractSortedSkuKeys(
         series,
@@ -351,35 +457,203 @@ export const StatisticsPage: React.FC = () => {
     [series, resolvedStats.stats.scp_reserve_cases_by_item],
   );
 
-  const hbSelectedSkus = useMemo(
-    () =>
-      hbFilter.hasCustomized
-        ? new Set(hbItemKeys.filter((k) => hbFilter.selected.has(k)))
-        : new Set(hbItemKeys),
-    [hbFilter, hbItemKeys],
+  const hbItemKeys = useMemo(
+    () => mergePinnedKeys(baseHbItemKeys, hbPinnedSkus),
+    [baseHbItemKeys, hbPinnedSkus],
   );
 
-  const scpSelectedSkus = useMemo(
-    () =>
-      scpFilter.hasCustomized
-        ? new Set(scpItemKeys.filter((k) => scpFilter.selected.has(k)))
-        : new Set(scpItemKeys),
-    [scpFilter, scpItemKeys],
+  const scpItemKeys = useMemo(
+    () => mergePinnedKeys(baseScpItemKeys, scpPinnedSkus),
+    [baseScpItemKeys, scpPinnedSkus],
   );
 
-  const hbActiveSkuCount = useMemo(
-    () => countActiveSkus(resolvedStats.stats.high_bay_pallets_by_item),
-    [resolvedStats.stats.high_bay_pallets_by_item],
+  const resolvedCatalogSkuCount =
+    statistics?.catalog_sku_count ??
+    (catalogTotalCount > 0 ? catalogTotalCount : undefined);
+
+  const isStatsTruncated = Boolean(
+    statistics?.is_truncated ||
+      snapshot?.high_bay_zone?.is_truncated ||
+      snapshot?.scp_reserve_zone?.is_truncated,
   );
 
-  const scpActiveSkuCount = useMemo(
-    () => countActiveSkus(resolvedStats.stats.scp_reserve_cases_by_item),
-    [resolvedStats.stats.scp_reserve_cases_by_item],
+  const isLargeCatalog =
+    hbItemKeys.length > LARGE_CATALOG_THRESHOLD ||
+    scpItemKeys.length > LARGE_CATALOG_THRESHOLD ||
+    isStatsTruncated ||
+    (resolvedCatalogSkuCount ?? 0) > LARGE_CATALOG_THRESHOLD;
+
+  const hbSelectedSkus = useMemo(() => {
+    if (hbFilter.hasCustomized) {
+      return new Set(hbItemKeys.filter((k) => hbFilter.selected.has(k)));
+    }
+    if (isLargeCatalog) {
+      return new Set(
+        selectTopSkuKeys(
+          series,
+          resolvedStats.stats.high_bay_pallets_by_item,
+          hbItemKeys,
+          'high_bay_pallets_by_item',
+          5,
+        ),
+      );
+    }
+    return new Set(hbItemKeys);
+  }, [
+    hbFilter,
+    hbItemKeys,
+    isLargeCatalog,
+    series,
+    resolvedStats.stats.high_bay_pallets_by_item,
+  ]);
+
+  const scpSelectedSkus = useMemo(() => {
+    if (scpFilter.hasCustomized) {
+      return new Set(scpItemKeys.filter((k) => scpFilter.selected.has(k)));
+    }
+    if (isLargeCatalog) {
+      return new Set(
+        selectTopSkuKeys(
+          series,
+          resolvedStats.stats.scp_reserve_cases_by_item,
+          scpItemKeys,
+          'scp_reserve_cases_by_item',
+          5,
+        ),
+      );
+    }
+    return new Set(scpItemKeys);
+  }, [
+    scpFilter,
+    scpItemKeys,
+    isLargeCatalog,
+    series,
+    resolvedStats.stats.scp_reserve_cases_by_item,
+  ]);
+
+  const hbActiveSkuCount = useMemo(() => {
+    if (isStatsTruncated) {
+      if (
+        resolvedStats.source === 'snapshot' &&
+        snapshot?.high_bay_zone?.active_sku_count != null
+      ) {
+        return snapshot.high_bay_zone.active_sku_count;
+      }
+      if (statistics?.hb_active_sku_count != null) {
+        return statistics.hb_active_sku_count;
+      }
+      if (snapshot?.high_bay_zone?.active_sku_count != null) {
+        return snapshot.high_bay_zone.active_sku_count;
+      }
+    }
+    return countActiveSkus(resolvedStats.stats.high_bay_pallets_by_item);
+  }, [
+    isStatsTruncated,
+    resolvedStats.source,
+    resolvedStats.stats.high_bay_pallets_by_item,
+    snapshot?.high_bay_zone?.active_sku_count,
+    statistics?.hb_active_sku_count,
+  ]);
+
+  const scpActiveSkuCount = useMemo(() => {
+    if (isStatsTruncated) {
+      if (
+        resolvedStats.source === 'snapshot' &&
+        snapshot?.scp_reserve_zone?.stocked_sku_count != null
+      ) {
+        return snapshot.scp_reserve_zone.stocked_sku_count;
+      }
+      if (statistics?.scp_active_sku_count != null) {
+        return statistics.scp_active_sku_count;
+      }
+      if (snapshot?.scp_reserve_zone?.stocked_sku_count != null) {
+        return snapshot.scp_reserve_zone.stocked_sku_count;
+      }
+    }
+    return countActiveSkus(resolvedStats.stats.scp_reserve_cases_by_item);
+  }, [
+    isStatsTruncated,
+    resolvedStats.source,
+    resolvedStats.stats.scp_reserve_cases_by_item,
+    snapshot?.scp_reserve_zone?.stocked_sku_count,
+    statistics?.scp_active_sku_count,
+  ]);
+
+  const skuDescriptions = useMemo(() => {
+    const descriptions: Record<string, string> = {};
+    for (const [key, item] of Object.entries(knownCatalogItems ?? {})) {
+      if (item?.name) {
+        descriptions[key] = item.name;
+      }
+    }
+    return descriptions;
+  }, [knownCatalogItems]);
+
+  const runServerCatalogSearch = useCallback(
+    async (
+      query: string,
+      setResults: React.Dispatch<React.SetStateAction<AvailableCatalogItem[]>>,
+      setSearching: React.Dispatch<React.SetStateAction<boolean>>,
+    ): Promise<AvailableCatalogItem[]> => {
+      const trimmed = query.trim();
+      if (!activeProfileId || trimmed.length < 2 || !searchCatalog) {
+        setResults([]);
+        setSearching(false);
+        return [];
+      }
+      setSearching(true);
+      try {
+        const res = await searchCatalog({ q: trimmed, limit: 15, offset: 0 });
+        const items = res?.items ?? [];
+        setResults(items);
+        return items;
+      } finally {
+        setSearching(false);
+      }
+    },
+    [activeProfileId, searchCatalog],
+  );
+
+  const handlePinServerSku = useCallback(
+    (
+      sku: string,
+      setChartPinned: React.Dispatch<React.SetStateAction<string[]>>,
+      setChartFilter: React.Dispatch<React.SetStateAction<SkuFilterState>>,
+      currentSelected: Set<string>,
+    ) => {
+      const nextAllPinned = allPinnedSkus.includes(sku)
+        ? allPinnedSkus
+        : [...allPinnedSkus, sku];
+
+      setChartPinned((prev) => (prev.includes(sku) ? prev : [...prev, sku]));
+      setChartFilter((prev) => {
+        const next = prev.hasCustomized
+          ? new Set(prev.selected)
+          : new Set(currentSelected);
+        next.add(sku);
+        return { ...prev, hasCustomized: true, selected: next };
+      });
+
+      if (activeProfileId) {
+        void fetchStatistics?.({
+          simTime: effectiveReplayTime,
+          maxPoints,
+          skus: nextAllPinned,
+        });
+      }
+    },
+    [
+      allPinnedSkus,
+      activeProfileId,
+      fetchStatistics,
+      effectiveReplayTime,
+      maxPoints,
+    ],
   );
 
   const handleToggleChartSeries = (
     setter: React.Dispatch<React.SetStateAction<SkuFilterState>>,
-    itemKeys: string[],
+    defaultSelected: Set<string>,
     seriesId: string,
   ) => {
     if (seriesId === 'total') {
@@ -387,7 +661,7 @@ export const StatisticsPage: React.FC = () => {
       return;
     }
     if (seriesId.startsWith('sku-')) {
-      toggleItemInFilter(setter, itemKeys, seriesId.slice(4));
+      toggleItemInFilter(setter, defaultSelected, seriesId.slice(4));
     }
   };
 
@@ -418,8 +692,15 @@ export const StatisticsPage: React.FC = () => {
         selectedKeys: hbSelectedSkus,
         showTotal: hbFilter.showTotal,
         currentByItem: resolvedStats.stats.high_bay_pallets_by_item,
+        onlySelected: isLargeCatalog,
       }),
-    [hbFilter.showTotal, hbItemKeys, hbSelectedSkus, resolvedStats.stats],
+    [
+      hbFilter.showTotal,
+      hbItemKeys,
+      hbSelectedSkus,
+      resolvedStats.stats,
+      isLargeCatalog,
+    ],
   );
 
   const scpSeriesConfigs = useMemo(
@@ -434,8 +715,15 @@ export const StatisticsPage: React.FC = () => {
         selectedKeys: scpSelectedSkus,
         showTotal: scpFilter.showTotal,
         currentByItem: resolvedStats.stats.scp_reserve_cases_by_item,
+        onlySelected: isLargeCatalog,
       }),
-    [scpFilter.showTotal, scpItemKeys, scpSelectedSkus, resolvedStats.stats],
+    [
+      scpFilter.showTotal,
+      scpItemKeys,
+      scpSelectedSkus,
+      resolvedStats.stats,
+      isLargeCatalog,
+    ],
   );
 
   const resourceSeriesConfigs: StatisticsSeriesConfig[] = useMemo(
@@ -485,6 +773,22 @@ export const StatisticsPage: React.FC = () => {
     series,
     currentByItem: resolvedStats.stats.high_bay_pallets_by_item,
     totalValue: resolvedStats.stats.high_bay_pallets_total,
+    isLargeCatalog,
+    totalSkuCount: resolvedCatalogSkuCount,
+    isCatalogTruncated: isStatsTruncated,
+    skuDescriptions,
+    onServerSearch: isLargeCatalog
+      ? (q) =>
+          runServerCatalogSearch(
+            q,
+            setHbServerResults,
+            setIsSearchingHbCatalog,
+          )
+      : undefined,
+    serverResults: hbServerResults,
+    onPinServerSku: (sku) =>
+      handlePinServerSku(sku, setHbPinnedSkus, setHbFilter, hbSelectedSkus),
+    isSearchingServer: isSearchingHbCatalog,
   });
 
   const scpFilterBarProps = buildSkuFilterBarProps({
@@ -498,6 +802,22 @@ export const StatisticsPage: React.FC = () => {
     series,
     currentByItem: resolvedStats.stats.scp_reserve_cases_by_item,
     totalValue: resolvedStats.stats.scp_reserve_cases_total,
+    isLargeCatalog,
+    totalSkuCount: resolvedCatalogSkuCount,
+    isCatalogTruncated: isStatsTruncated,
+    skuDescriptions,
+    onServerSearch: isLargeCatalog
+      ? (q) =>
+          runServerCatalogSearch(
+            q,
+            setScpServerResults,
+            setIsSearchingScpCatalog,
+          )
+      : undefined,
+    serverResults: scpServerResults,
+    onPinServerSku: (sku) =>
+      handlePinServerSku(sku, setScpPinnedSkus, setScpFilter, scpSelectedSkus),
+    isSearchingServer: isSearchingScpCatalog,
   });
 
   const handleScrubTime = isReplayMode
@@ -751,7 +1071,7 @@ export const StatisticsPage: React.FC = () => {
               seriesConfigs={hbSeriesConfigs}
               markers={markers}
               onToggleSeries={(id) =>
-                handleToggleChartSeries(setHbFilter, hbItemKeys, id)
+                handleToggleChartSeries(setHbFilter, hbSelectedSkus, id)
               }
               onScrubTime={handleScrubTime}
               heightPx={230}
@@ -772,7 +1092,7 @@ export const StatisticsPage: React.FC = () => {
               seriesConfigs={scpSeriesConfigs}
               markers={markers}
               onToggleSeries={(id) =>
-                handleToggleChartSeries(setScpFilter, scpItemKeys, id)
+                handleToggleChartSeries(setScpFilter, scpSelectedSkus, id)
               }
               onScrubTime={handleScrubTime}
               heightPx={230}

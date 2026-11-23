@@ -136,7 +136,7 @@ export const StatisticsLineChart: React.FC<StatisticsLineChartProps> = ({
 
   const yDomain = useMemo(() => {
     const domainConfigs =
-      visibleSeries.length > 0 ? visibleSeries : seriesConfigs;
+      visibleSeries.length > 0 ? visibleSeries : seriesConfigs.slice(0, 1);
     const values: number[] = [];
     for (const point of series) {
       for (const cfg of domainConfigs) {
