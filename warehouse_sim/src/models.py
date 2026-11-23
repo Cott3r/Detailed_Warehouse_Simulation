@@ -194,6 +194,10 @@ class Item(SQLModel, table=True):
 
 
 class PackagingVersion(SQLModel, table=True):
+    __table_args__ = (
+        Index("ix_pkv_state_item", "state_id", "item_id"),
+    )
+
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     state_id: UUID = Field(foreign_key="simulationstate.id", ondelete="CASCADE", index=True)
     item_id: UUID = Field(foreign_key="item.id", ondelete="CASCADE", index=True)
@@ -271,6 +275,11 @@ class RepackingStation(SQLModel, table=True):
 
 
 class LoadingUnit(SQLModel, table=True):
+    __table_args__ = (
+        Index("ix_lu_state_area", "state_id", "current_area_type"),
+        Index("ix_lu_state_order", "state_id", "allocated_to_order_id"),
+    )
+
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     state_id: UUID = Field(foreign_key="simulationstate.id", ondelete="CASCADE", index=True)
     lu_barcode: str
@@ -343,6 +352,10 @@ class LoadingUnit(SQLModel, table=True):
 
 
 class LoadingUnitItem(SQLModel, table=True):
+    __table_args__ = (
+        Index("ix_lui_state_item", "state_id", "item_id"),
+    )
+
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     state_id: UUID = Field(foreign_key="simulationstate.id", ondelete="CASCADE", index=True)
     lu_id: UUID = Field(foreign_key="loadingunit.id", ondelete="CASCADE", index=True)
@@ -355,6 +368,10 @@ class LoadingUnitItem(SQLModel, table=True):
 
 
 class RepackingOrder(SQLModel, table=True):
+    __table_args__ = (
+        Index("ix_rpo_state_status", "state_id", "status"),
+    )
+
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     state_id: UUID = Field(foreign_key="simulationstate.id", ondelete="CASCADE", index=True)
     rpo_number: str
@@ -377,6 +394,10 @@ class RepackingOrder(SQLModel, table=True):
 
 
 class PickingOrder(SQLModel, table=True):
+    __table_args__ = (
+        Index("ix_pio_state_status", "state_id", "status"),
+    )
+
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     state_id: UUID = Field(foreign_key="simulationstate.id", ondelete="CASCADE", index=True)
     pio_number: str
@@ -423,6 +444,10 @@ class PickingOrderLine(SQLModel, table=True):
 
 
 class TransportOrder(SQLModel, table=True):
+    __table_args__ = (
+        Index("ix_tpo_state_status", "state_id", "status"),
+    )
+
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     state_id: UUID = Field(foreign_key="simulationstate.id", ondelete="CASCADE", index=True)
     tpo_number: str
@@ -451,6 +476,8 @@ class MovementLog(SQLModel, table=True):
     __table_args__ = (
         Index("ix_movement_state_time", "state_id", "enter_sim_time", "exit_sim_time"),
         Index("ix_movement_lu", "state_id", "lu_id"),
+        Index("ix_movement_state_corridor_time", "state_id", "corridor_id", "enter_sim_time", "exit_sim_time"),
+        Index("ix_movement_state_type_loc", "state_id", "state_type", "location_or_source"),
     )
 
     id: UUID = Field(default_factory=uuid4, primary_key=True)

@@ -7,7 +7,7 @@ import json
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Generator, List, Optional
+from typing import Any, Generator, List, Optional, Sequence
 from uuid import UUID, uuid4, uuid5
 
 import numpy as np
@@ -115,10 +115,36 @@ class DatabaseManager:
                     ("active_picking_stations", "INTEGER NOT NULL DEFAULT 0", None),
                 ],
             }
+            index_migrations: list[tuple[str, str, str]] = [
+                ("packagingversion", "ix_pkv_state_item", "state_id, item_id"),
+                ("loadingunit", "ix_lu_state_area", "state_id, current_area_type"),
+                ("loadingunit", "ix_lu_state_order", "state_id, allocated_to_order_id"),
+                ("loadingunititem", "ix_lui_state_item", "state_id, item_id"),
+                ("repackingorder", "ix_rpo_state_status", "state_id, status"),
+                ("pickingorder", "ix_pio_state_status", "state_id, status"),
+                ("transportorder", "ix_tpo_state_status", "state_id, status"),
+                (
+                    "movementlog",
+                    "ix_movement_state_corridor_time",
+                    "state_id, corridor_id, enter_sim_time, exit_sim_time",
+                ),
+                (
+                    "movementlog",
+                    "ix_movement_state_type_loc",
+                    "state_id, state_type, location_or_source",
+                ),
+            ]
             with self.engine.begin() as conn:
+                table_columns_cache: dict[str, set[str]] = {}
+
+                def _get_table_columns(tbl: str) -> set[str]:
+                    if tbl not in table_columns_cache:
+                        res = conn.exec_driver_sql(f"PRAGMA table_info({tbl})")
+                        table_columns_cache[tbl] = {row[1] for row in res.fetchall()}
+                    return table_columns_cache[tbl]
+
                 for table_name, migrations in column_migrations.items():
-                    result = conn.exec_driver_sql(f"PRAGMA table_info({table_name})")
-                    existing_columns = {row[1] for row in result.fetchall()}
+                    existing_columns = _get_table_columns(table_name)
                     if not existing_columns:
                         continue
                     for column_name, column_sql_def, index_name in migrations:
@@ -126,10 +152,18 @@ class DatabaseManager:
                             conn.exec_driver_sql(
                                 f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_sql_def}"
                             )
+                            existing_columns.add(column_name)
                         if index_name:
                             conn.exec_driver_sql(
                                 f"CREATE INDEX IF NOT EXISTS {index_name} ON {table_name} ({column_name})"
                             )
+
+                for table_name, index_name, cols in index_migrations:
+                    if not _get_table_columns(table_name):
+                        continue
+                    conn.exec_driver_sql(
+                        f"CREATE INDEX IF NOT EXISTS {index_name} ON {table_name} ({cols})"
+                    )
 
     def get_session(self) -> Session:
         """Returns a new SQLModel Session."""
@@ -1345,27 +1379,182 @@ class StateRepository:
         if not state:
             raise ValueError(f"State {state_id} not found")
 
-        storage_areas = list(self.session.exec(select(StorageArea).where(StorageArea.state_id == state_id)).all())
-        stations = list(self.session.exec(select(RepackingStation).where(RepackingStation.state_id == state_id)).all())
-        loading_aids = list(self.session.exec(select(LoadingAid).where(LoadingAid.state_id == state_id)).all())
-        cubatures = list(self.session.exec(select(LoadingUnitCubature).where(LoadingUnitCubature.state_id == state_id)).all())
-        items = list(self.session.exec(select(Item).where(Item.state_id == state_id)).all())
-        pkvs = list(self.session.exec(select(PackagingVersion).where(PackagingVersion.state_id == state_id)).all())
-        lus = list(self.session.exec(select(LoadingUnit).where(LoadingUnit.state_id == state_id)).all())
-        lu_items = list(self.session.exec(select(LoadingUnitItem).where(LoadingUnitItem.state_id == state_id)).all())
-        rpos = list(self.session.exec(select(RepackingOrder).where(RepackingOrder.state_id == state_id)).all())
-        pios = list(self.session.exec(select(PickingOrder).where(PickingOrder.state_id == state_id)).all())
-        pio_lines = list(self.session.exec(select(PickingOrderLine).where(PickingOrderLine.state_id == state_id)).all())
-        tpos = list(self.session.exec(select(TransportOrder).where(TransportOrder.state_id == state_id)).all())
-        events = list(
-            self.session.exec(
-                select(SimulationEventRecord)
-                .where(
-                    SimulationEventRecord.state_id == state_id,
-                    SimulationEventRecord.event_type != "_CHECKPOINT_ID_MAP",
-                )
-            ).all()
-        )
+        storage_areas = self.session.exec(
+            select(
+                StorageArea.area_type,
+                StorageArea.name,
+                StorageArea.max_capacity_units,
+                StorageArea.current_units_count,
+                StorageArea.reserved_inbound_count,
+            ).where(StorageArea.state_id == state_id)
+        ).all()
+        stations = self.session.exec(
+            select(
+                RepackingStation.id,
+                RepackingStation.station_code,
+                RepackingStation.station_type,
+                RepackingStation.operator_type,
+                RepackingStation.processing_time_per_unit_s,
+                RepackingStation.is_busy,
+                RepackingStation.active_order_id,
+                RepackingStation.available_at_sim_time,
+            ).where(RepackingStation.state_id == state_id)
+        ).all()
+        loading_aids = self.session.exec(
+            select(
+                LoadingAid.id,
+                LoadingAid.code,
+                LoadingAid.aid_type,
+                LoadingAid.tare_weight_kg,
+                LoadingAid.own_volume_m3,
+            ).where(LoadingAid.state_id == state_id)
+        ).all()
+        cubatures = self.session.exec(
+            select(
+                LoadingUnitCubature.id,
+                LoadingUnitCubature.loading_aid_id,
+                LoadingUnitCubature.name,
+                LoadingUnitCubature.max_base_area_m2,
+                LoadingUnitCubature.max_height_m,
+                LoadingUnitCubature.max_total_volume_m3,
+                LoadingUnitCubature.max_load_volume_m3,
+                LoadingUnitCubature.max_weight_kg,
+            ).where(LoadingUnitCubature.state_id == state_id)
+        ).all()
+        items = self.session.exec(
+            select(
+                Item.id,
+                Item.item_number,
+                Item.name,
+                Item.description,
+                Item.weight_kg_per_case,
+                Item.abc_class,
+                Item.default_pkv_id,
+            ).where(Item.state_id == state_id)
+        ).all()
+        pkvs = self.session.exec(
+            select(
+                PackagingVersion.id,
+                PackagingVersion.item_id,
+                PackagingVersion.version_code,
+                PackagingVersion.layers_per_pallet,
+                PackagingVersion.cases_per_layer,
+                PackagingVersion.cases_per_pallet,
+                PackagingVersion.case_length_m,
+                PackagingVersion.case_width_m,
+                PackagingVersion.case_height_m,
+                PackagingVersion.case_volume_m3,
+                PackagingVersion.robot_depalletizable,
+                PackagingVersion.robot_palletizable,
+            ).where(PackagingVersion.state_id == state_id)
+        ).all()
+        lus = self.session.exec(
+            select(
+                LoadingUnit.id,
+                LoadingUnit.lu_barcode,
+                LoadingUnit.loading_aid_id,
+                LoadingUnit.cubature_id,
+                LoadingUnit.current_area_type,
+                LoadingUnit.current_station_id,
+                LoadingUnit.in_transit_tpo_id,
+                LoadingUnit.is_homogeneous,
+                LoadingUnit.is_robot_compatible,
+                LoadingUnit.current_load_volume_m3,
+                LoadingUnit.current_total_volume_m3,
+                LoadingUnit.allocated_to_order_id,
+            ).where(LoadingUnit.state_id == state_id)
+        ).all()
+        lu_items = self.session.exec(
+            select(
+                LoadingUnitItem.lu_id,
+                LoadingUnitItem.item_id,
+                LoadingUnitItem.pkv_id,
+                LoadingUnitItem.case_quantity,
+                LoadingUnitItem.layer_quantity,
+            ).where(LoadingUnitItem.state_id == state_id)
+        ).all()
+        rpos = self.session.exec(
+            select(
+                RepackingOrder.id,
+                RepackingOrder.rpo_number,
+                RepackingOrder.item_id,
+                RepackingOrder.pkv_id,
+                RepackingOrder.source_lu_id,
+                RepackingOrder.target_station_id,
+                RepackingOrder.target_loading_aid_id,
+                RepackingOrder.target_cubature_id,
+                RepackingOrder.layers_to_repack,
+                RepackingOrder.cases_to_yield,
+                RepackingOrder.layers_completed,
+                RepackingOrder.status,
+                RepackingOrder.planned_start_time,
+                RepackingOrder.estimated_duration,
+                RepackingOrder.planned_finish_time,
+                RepackingOrder.latest_finish_time,
+                RepackingOrder.actual_start_time,
+                RepackingOrder.actual_finish_time,
+            ).where(RepackingOrder.state_id == state_id)
+        ).all()
+        pios = self.session.exec(
+            select(
+                PickingOrder.id,
+                PickingOrder.pio_number,
+                PickingOrder.target_station_id,
+                PickingOrder.outbound_lu_id,
+                PickingOrder.target_cubature_id,
+                PickingOrder.status,
+                PickingOrder.total_cases_required,
+                PickingOrder.total_cases_picked,
+                PickingOrder.planned_start_time,
+                PickingOrder.estimated_duration,
+                PickingOrder.planned_finish_time,
+                PickingOrder.latest_finish_time,
+                PickingOrder.actual_start_time,
+                PickingOrder.actual_finish_time,
+            ).where(PickingOrder.state_id == state_id)
+        ).all()
+        pio_lines = self.session.exec(
+            select(
+                PickingOrderLine.pio_id,
+                PickingOrderLine.item_id,
+                PickingOrderLine.pkv_id,
+                PickingOrderLine.cases_required,
+                PickingOrderLine.cases_allocated_in_reserve,
+                PickingOrderLine.cases_picked,
+                PickingOrderLine.sequence_index,
+            ).where(PickingOrderLine.state_id == state_id)
+        ).all()
+        tpos = self.session.exec(
+            select(
+                TransportOrder.id,
+                TransportOrder.tpo_number,
+                TransportOrder.lu_id,
+                TransportOrder.related_rpo_id,
+                TransportOrder.related_pio_id,
+                TransportOrder.source_zone,
+                TransportOrder.target_zone,
+                TransportOrder.priority,
+                TransportOrder.transit_duration_s,
+                TransportOrder.status,
+                TransportOrder.release_time,
+                TransportOrder.start_time,
+                TransportOrder.arrival_time,
+                TransportOrder.lane_index,
+            ).where(TransportOrder.state_id == state_id)
+        ).all()
+        events = self.session.exec(
+            select(
+                SimulationEventRecord.sequence_id,
+                SimulationEventRecord.sim_time,
+                SimulationEventRecord.priority,
+                SimulationEventRecord.event_type,
+                SimulationEventRecord.entity_id,
+                SimulationEventRecord.payload_json,
+            ).where(
+                SimulationEventRecord.state_id == state_id,
+                SimulationEventRecord.event_type != "_CHECKPOINT_ID_MAP",
+            )
+        ).all()
 
         aid_map = {la.id: la.code for la in loading_aids}
         cub_map = {cub.id: cub.name for cub in cubatures}
@@ -1737,16 +1926,36 @@ class OrderRepository:
         self.session.flush()
         return entity
 
+    def _get_orders_by_status(
+        self,
+        model_cls: Any,
+        state_id: UUID,
+        status: Optional[OrderStatus] = None,
+        statuses: Optional[Sequence[OrderStatus]] = None,
+    ) -> List[Any]:
+        stmt = select(model_cls).where(model_cls.state_id == state_id)
+        if statuses is not None:
+            status_list = list(statuses)
+            if not status_list:
+                return []
+            if status is not None:
+                if status not in status_list:
+                    return []
+                stmt = stmt.where(model_cls.status == status)
+            else:
+                stmt = stmt.where(model_cls.status.in_(status_list))
+        elif status is not None:
+            stmt = stmt.where(model_cls.status == status)
+        return list(self.session.exec(stmt).all())
+
     # RepackingOrder
     def get_repacking_orders(
         self,
         state_id: UUID,
         status: Optional[OrderStatus] = None,
+        statuses: Optional[Sequence[OrderStatus]] = None,
     ) -> List[RepackingOrder]:
-        stmt = select(RepackingOrder).where(RepackingOrder.state_id == state_id)
-        if status:
-            stmt = stmt.where(RepackingOrder.status == status)
-        return list(self.session.exec(stmt).all())
+        return self._get_orders_by_status(RepackingOrder, state_id, status=status, statuses=statuses)
 
     def save_repacking_order(self, rpo: RepackingOrder) -> RepackingOrder:
         self.session.add(rpo)
@@ -1758,11 +1967,9 @@ class OrderRepository:
         self,
         state_id: UUID,
         status: Optional[OrderStatus] = None,
+        statuses: Optional[Sequence[OrderStatus]] = None,
     ) -> List[PickingOrder]:
-        stmt = select(PickingOrder).where(PickingOrder.state_id == state_id)
-        if status:
-            stmt = stmt.where(PickingOrder.status == status)
-        return list(self.session.exec(stmt).all())
+        return self._get_orders_by_status(PickingOrder, state_id, status=status, statuses=statuses)
 
     def save_picking_order(self, pio: PickingOrder) -> PickingOrder:
         self.session.add(pio)
@@ -1788,11 +1995,9 @@ class OrderRepository:
         self,
         state_id: UUID,
         status: Optional[OrderStatus] = None,
+        statuses: Optional[Sequence[OrderStatus]] = None,
     ) -> List[TransportOrder]:
-        stmt = select(TransportOrder).where(TransportOrder.state_id == state_id)
-        if status:
-            stmt = stmt.where(TransportOrder.status == status)
-        return list(self.session.exec(stmt).all())
+        return self._get_orders_by_status(TransportOrder, state_id, status=status, statuses=statuses)
 
     def save_transport_order(self, tpo: TransportOrder) -> TransportOrder:
         self.session.add(tpo)
