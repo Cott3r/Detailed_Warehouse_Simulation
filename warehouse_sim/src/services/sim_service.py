@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Optional, Sequence
 from uuid import UUID
 
-import yaml
 from pydantic import BaseModel, Field
 from sqlmodel import distinct, func, select
 
@@ -22,6 +21,7 @@ from warehouse_sim.src.config_schema import (
     PIOGeneratorConfig,
     WarehouseConfig,
     load_warehouse_config,
+    yaml_safe_load_fast,
 )
 from warehouse_sim.src.database import DatabaseManager, UnitOfWork
 from warehouse_sim.src.generators.pio_generator import (
@@ -385,7 +385,7 @@ class SimulationManager:
         prof = uow.profiles.get_by_id(st.profile_id)
         if prof is None:
             raise ProfileNotFoundError(f"Profile {st.profile_id} not found.")
-        cfg = WarehouseConfig.model_validate(yaml.safe_load(prof.config_yaml))
+        cfg = WarehouseConfig.model_validate(yaml_safe_load_fast(prof.config_yaml))
         return st, prof.profile_name, cfg
 
     # -------------------------------------------------------------------------
@@ -555,23 +555,19 @@ class SimulationManager:
     def load_config(self, yaml_path: str | Path) -> WarehouseConfig:
         """Validates YAML file, persists SimulationProfile in SQLite, and returns WarehouseConfig."""
         config = load_warehouse_config(yaml_path)
-        raw_yaml = (
-            Path(yaml_path).read_text(encoding="utf-8")
-            if isinstance(yaml_path, (str, Path)) and Path(yaml_path).exists()
-            else yaml.dump(config.model_dump(mode="json"))
-        )
-        config_hash = hashlib.sha256(raw_yaml.encode("utf-8")).hexdigest()
+        persisted_yaml = config.to_persisted_yaml()
+        config_hash = hashlib.sha256(persisted_yaml.encode("utf-8")).hexdigest()
 
         with self.db.unit_of_work() as uow:
             profile = uow.profiles.get_by_name(config.profile_name)
             if profile is None:
                 profile = SimulationProfile(
                     profile_name=config.profile_name,
-                    config_yaml=raw_yaml,
+                    config_yaml=persisted_yaml,
                     config_hash=config_hash,
                 )
             else:
-                profile.config_yaml = raw_yaml
+                profile.config_yaml = persisted_yaml
                 profile.config_hash = config_hash
                 profile.updated_at = datetime.now(timezone.utc)
             uow.profiles.save(profile)
@@ -595,7 +591,7 @@ class SimulationManager:
                 profile = uow.profiles.get_by_name(profile_name)
                 if profile is None:
                     raise ProfileNotFoundError(f"Profile '{profile_name}' not found.")
-                config = WarehouseConfig.model_validate(yaml.safe_load(profile.config_yaml))
+                config = WarehouseConfig.model_validate(yaml_safe_load_fast(profile.config_yaml))
                 state = StateBootstrapper.initialize_state_from_config(
                     uow=uow,
                     profile_name=profile_name,

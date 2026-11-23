@@ -10,7 +10,6 @@ import time
 from typing import Any, Literal, Optional, Sequence
 from uuid import UUID
 
-import yaml
 from sqlmodel import select
 from starlette.websockets import WebSocket
 
@@ -26,7 +25,7 @@ from warehouse_sim.backend.schemas import (
     WarehouseSnapshotPayload,
     ZoneDetailResponse,
 )
-from warehouse_sim.src.config_schema import ExactOrderSpec, load_warehouse_config
+from warehouse_sim.src.config_schema import ExactOrderSpec, load_warehouse_config, yaml_safe_load_fast
 from warehouse_sim.src.database import DatabaseManager
 from warehouse_sim.src.models import (
     DomainError,
@@ -1268,6 +1267,20 @@ class RunnerRegistry:
 
         return None
 
+    @staticmethod
+    def _resolve_profile_name(parsed: Any, fallback_stem: str) -> str:
+        """Resolve a profile's canonical name from parsed YAML metadata or filename stem."""
+        if isinstance(parsed, dict):
+            top_name = parsed.get("profile_name")
+            if isinstance(top_name, str) and top_name.strip():
+                return top_name
+            nested = parsed.get("profile")
+            if isinstance(nested, dict):
+                nested_name = nested.get("name")
+                if isinstance(nested_name, str) and nested_name.strip():
+                    return nested_name
+        return fallback_stem
+
     def get_or_create_runner(
         self, profile_name: str, yaml_path: Optional[str] = None
     ) -> ProfileRunner:
@@ -1286,8 +1299,8 @@ class RunnerRegistry:
             else:
                 for yf in list(self.config_dir.glob("*.yaml")) + list(self.config_dir.glob("*.yml")):
                     try:
-                        content = yaml.safe_load(yf.read_text(encoding="utf-8"))
-                        if content.get("profile", {}).get("name") == profile_name:
+                        parsed = yaml_safe_load_fast(yf.read_text(encoding="utf-8"))
+                        if self._resolve_profile_name(parsed, yf.stem) == profile_name:
                             candidate_path = yf
                             break
                     except Exception:
@@ -1316,8 +1329,8 @@ class RunnerRegistry:
             for yf in yaml_files:
                 try:
                     content = yf.read_text(encoding="utf-8")
-                    parsed = yaml.safe_load(content)
-                    pname = parsed.get("profile", {}).get("name", yf.stem)
+                    parsed = yaml_safe_load_fast(content)
+                    pname = self._resolve_profile_name(parsed, yf.stem)
                 except Exception:
                     pname = yf.stem
                     content = ""

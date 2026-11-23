@@ -7,8 +7,6 @@ import json
 from typing import Optional
 from uuid import UUID
 
-import yaml
-
 from warehouse_sim.src.config_schema import WarehouseConfig
 from warehouse_sim.src.database import UnitOfWork
 from warehouse_sim.src.models import (
@@ -51,8 +49,7 @@ class StateBootstrapper:
         # a. Profile management
         profile = uow.profiles.get_by_name(profile_name)
         if not profile:
-            config_dict = config.model_dump(mode="json")
-            yaml_str = yaml.dump(config_dict, sort_keys=False)
+            yaml_str = config.to_persisted_yaml()
             config_hash = hashlib.sha256(yaml_str.encode("utf-8")).hexdigest()
             profile = SimulationProfile(
                 profile_name=profile_name,
