@@ -4549,6 +4549,331 @@ class SimulationManager:
 
         return demand_by_item
 
+    def build_repacking_optimization_inbound(
+        self,
+        *,
+        state_id: Optional[UUID] = None,
+        sim_time: Optional[float] = None,
+        t_bucket_duration: float = 15.0,
+        t_max: int = 4,
+        safety_limit_s_lim: Optional[int] = None,
+        max_station_spread_z_delta: Optional[int] = None,
+        solver_strategy: str = "MILP",
+        time_limit_seconds: float = 60.0,
+        run_id: Optional[str] = None,
+        objective_weights: Optional[Sequence[float]] = None,
+        alpha_1_normal_penalty: float = 0.1,
+        alpha_2_safety_penalty: float = 5.0,
+        strict_deadline_mode: bool = False,
+        demand_time_basis: Literal[
+            "planned_start_time", "latest_finish_time", "planned_finish_time"
+        ] = "planned_start_time",
+        include_derived_fields: bool = False,
+        only_active_items: bool = False,
+    ) -> dict[str, Any]:
+        """Builds a canonical Section 5.1 discrete time-bucket repacking optimization inbound dictionary."""
+        if sim_time is not None:
+            if isinstance(sim_time, bool) or not isinstance(sim_time, (int, float)):
+                raise ValueError("sim_time must be a finite number >= 0.0")
+            if not math.isfinite(float(sim_time)) or float(sim_time) < 0.0:
+                raise ValueError("sim_time must be >= 0.0")
+
+        if isinstance(t_max, bool) or not isinstance(t_max, int) or int(t_max) <= 0:
+            raise ValueError("t_max must be a positive integer >= 1")
+        resolved_t_max = int(t_max)
+
+        if (
+            isinstance(t_bucket_duration, bool)
+            or not isinstance(t_bucket_duration, (int, float))
+            or not math.isfinite(float(t_bucket_duration))
+            or float(t_bucket_duration) <= 0.0
+        ):
+            raise ValueError("t_bucket_duration must be > 0.0")
+        resolved_t_bucket_duration = float(t_bucket_duration)
+
+        if not isinstance(solver_strategy, str) or not solver_strategy.strip():
+            raise ValueError("solver_strategy must be a non-empty string")
+        resolved_solver_strategy = solver_strategy.strip()
+
+        if (
+            isinstance(time_limit_seconds, bool)
+            or not isinstance(time_limit_seconds, (int, float))
+            or not math.isfinite(float(time_limit_seconds))
+            or float(time_limit_seconds) <= 0.0
+        ):
+            raise ValueError("time_limit_seconds must be > 0.0")
+        resolved_time_limit_seconds = float(time_limit_seconds)
+
+        if demand_time_basis not in (
+            "planned_start_time",
+            "latest_finish_time",
+            "planned_finish_time",
+        ):
+            raise ValueError(
+                f"demand_time_basis must be one of ('planned_start_time', 'latest_finish_time', 'planned_finish_time'), got {demand_time_basis!r}"
+            )
+
+        if not isinstance(strict_deadline_mode, bool):
+            raise ValueError("strict_deadline_mode must be a boolean")
+
+        raw_weights = (
+            objective_weights
+            if objective_weights is not None
+            else (0.05, 0.65, 0.15, 0.15)
+        )
+        if isinstance(raw_weights, (str, bytes)) or len(raw_weights) != 4:
+            raise ValueError("objective_weights must contain exactly 4 numeric weights [w1, w2, w3, w4]")
+        weights: list[float] = []
+        for idx, w in enumerate(raw_weights):
+            if isinstance(w, bool) or not isinstance(w, (int, float)):
+                raise ValueError(f"objective_weights[{idx}] must be a finite number")
+            wf = float(w)
+            if not math.isfinite(wf) or wf < 0.0:
+                raise ValueError(
+                    f"ERR_WEIGHT_NORMALIZATION: objective_weights[{idx}] ({wf}) must be finite and >= 0.0"
+                )
+            weights.append(wf)
+        if abs(sum(weights) - 1.0) > 1e-6:
+            raise ValueError(
+                f"ERR_WEIGHT_NORMALIZATION: objective_weights must sum to 1.0 (+/- 1e-6), got {sum(weights)}"
+            )
+
+        if (
+            isinstance(alpha_1_normal_penalty, bool)
+            or not isinstance(alpha_1_normal_penalty, (int, float))
+            or isinstance(alpha_2_safety_penalty, bool)
+            or not isinstance(alpha_2_safety_penalty, (int, float))
+        ):
+            raise ValueError("alpha_1_normal_penalty and alpha_2_safety_penalty must be finite numbers")
+        alpha_1 = float(alpha_1_normal_penalty)
+        alpha_2 = float(alpha_2_safety_penalty)
+        if not (math.isfinite(alpha_1) and math.isfinite(alpha_2) and 0.0 < alpha_1 < alpha_2):
+            raise ValueError(
+                f"ERR_CONVEX_PENALTY: alpha_1_normal_penalty ({alpha_1}) and alpha_2_safety_penalty ({alpha_2}) must satisfy 0.0 < alpha_1 < alpha_2"
+            )
+
+        if safety_limit_s_lim is not None and (
+            isinstance(safety_limit_s_lim, bool) or not isinstance(safety_limit_s_lim, int)
+        ):
+            raise ValueError("safety_limit_s_lim must be an integer")
+
+        if max_station_spread_z_delta is not None and (
+            isinstance(max_station_spread_z_delta, bool)
+            or not isinstance(max_station_spread_z_delta, int)
+        ):
+            raise ValueError("max_station_spread_z_delta must be an integer")
+
+        with self._lock:
+            target_state_id = state_id or self._active_state_id
+            if target_state_id is None:
+                raise StateNotFoundError(
+                    "No active state initialized and no state_id provided."
+                )
+
+            with self.db.unit_of_work() as uow:
+                if (
+                    target_state_id == self._active_state_id
+                    and self._config is not None
+                ):
+                    st = self._require_non_snapshot_state(uow, target_state_id)
+                    profile_name = self._active_profile_name or st.state_name
+                    config = self._config
+                else:
+                    st, profile_name, config = self._load_non_snapshot_state_and_config(
+                        uow, target_state_id
+                    )
+
+                current_sim_time = float(st.sim_time)
+                resolved_sim_time = (
+                    current_sim_time
+                    if sim_time is None
+                    else min(float(sim_time), current_sim_time)
+                )
+                mode: Literal["LIVE", "REPLAY"] = (
+                    "LIVE"
+                    if (sim_time is None or float(sim_time) >= current_sim_time - 1e-9)
+                    else "REPLAY"
+                )
+
+                hb_by_item, hb_robot_by_item, scp_by_item = (
+                    self._collect_repacking_export_inventory_in_uow(
+                        uow=uow,
+                        state_id=target_state_id,
+                        target_sim_time=resolved_sim_time,
+                        mode=mode,
+                    )
+                )
+                demand_by_item = self._collect_bucketed_pio_demand_in_uow(
+                    uow=uow,
+                    state_id=target_state_id,
+                    config=config,
+                    target_sim_time=resolved_sim_time,
+                    mode=mode,
+                    t_bucket_duration=resolved_t_bucket_duration,
+                    t_max=resolved_t_max,
+                    demand_time_basis=demand_time_basis,
+                )
+
+                max_stations_a = int(config.stations.total_repacking_stations)
+                if max_stations_a <= 0:
+                    raise ValueError(
+                        f"Warehouse configuration has invalid total_repacking_stations={max_stations_a} (must be >= 1)"
+                    )
+
+                z_delta = (
+                    min(1, max_stations_a)
+                    if max_station_spread_z_delta is None
+                    else int(max_station_spread_z_delta)
+                )
+                if not (0 <= z_delta <= max_stations_a):
+                    raise ValueError(
+                        f"max_station_spread_z_delta ({z_delta}) must satisfy 0 <= max_station_spread_z_delta <= max_stations_a ({max_stations_a})"
+                    )
+
+                pr_area = uow.inventory.get_storage_area_by_type(
+                    target_state_id, StorageAreaType.PICKING_RESERVE
+                )
+                raw_cap = int(
+                    pr_area.max_capacity_units
+                    if pr_area and pr_area.max_capacity_units
+                    else config.storage.picking_reserve_max_trays
+                )
+
+                sorted_catalog_items = sorted(
+                    config.items, key=lambda it: it.item_number
+                )
+                if not sorted_catalog_items:
+                    raise ValueError("Warehouse catalog must contain at least 1 item")
+
+                bucket_keys = [str(b) for b in range(1, resolved_t_max + 1)]
+                items_dict: dict[str, dict[str, Any]] = {}
+                first_fallback_entry: Optional[tuple[str, dict[str, Any]]] = None
+
+                for item_cfg in sorted_catalog_items:
+                    item_num = str(item_cfg.item_number)
+                    pkv_cfg = self._resolve_default_pkv_config(item_cfg)
+                    cpl = int(pkv_cfg.cases_per_layer)
+                    lpp = int(pkv_cfg.layers_per_pallet)
+                    cpp = int(cpl * lpp)
+                    if cpl <= 0 or lpp < 1 or cpp % cpl != 0:
+                        raise ValueError(
+                            f"ERR_LAYER_DIVISIBILITY: Item '{item_num}' has invalid packaging cpp={cpp}, cpl={cpl}, lpp={lpp}"
+                        )
+
+                    k_i = int(hb_by_item.get(item_num, 0))
+                    i0 = int(scp_by_item.get(item_num, 0))
+                    item_demand_map = demand_by_item.get(item_num, {})
+                    pio_demand_o = {
+                        k: int(item_demand_map.get(k, 0)) for k in bucket_keys
+                    }
+                    total_item_demand = sum(pio_demand_o.values())
+
+                    layer_proc_time_l = self._compute_item_layer_proc_time_minutes(
+                        config=config,
+                        default_pkv_cfg=pkv_cfg,
+                        hb_pallets=k_i,
+                        hb_robot_pallets=int(hb_robot_by_item.get(item_num, 0)),
+                    )
+
+                    co_map: dict[str, int] = {}
+                    ns_pre_map: dict[str, int] = {}
+                    running_co = 0
+                    for t_idx in range(1, resolved_t_max + 1):
+                        b_key = str(t_idx)
+                        running_co += pio_demand_o[b_key]
+                        co_map[b_key] = running_co
+                        ns_pre_map[b_key] = i0 - running_co
+                        if strict_deadline_mode:
+                            max_supply = i0 + t_idx * k_i * cpp
+                            if max_supply < running_co:
+                                raise ValueError(
+                                    f"ERR_STRICT_DEADLINE_INFEASIBLE: Item '{item_num}' at bucket '{b_key}' "
+                                    f"has max cumulative supply {max_supply} < cumulative demand {running_co}"
+                                )
+
+                    item_payload: dict[str, Any] = {
+                        "layer_proc_time_l": layer_proc_time_l,
+                        "max_pallets_per_bucket_k": k_i,
+                        "cases_per_pallet_cpp": cpp,
+                        "cases_per_layer_cpl": cpl,
+                        "initial_inventory_i0": i0,
+                        "pio_demand_o": pio_demand_o,
+                    }
+                    if include_derived_fields:
+                        item_payload["layers_per_pallet_lpp"] = lpp
+                        item_payload["cumulative_demand_co"] = co_map
+                        item_payload["pre_replenishment_net_stock_ns_pre"] = ns_pre_map
+
+                    if first_fallback_entry is None:
+                        first_fallback_entry = (item_num, item_payload)
+
+                    if (
+                        only_active_items
+                        and k_i == 0
+                        and i0 == 0
+                        and total_item_demand == 0
+                    ):
+                        continue
+
+                    items_dict[item_num] = item_payload
+
+                if not items_dict and first_fallback_entry is not None:
+                    items_dict[first_fallback_entry[0]] = first_fallback_entry[1]
+
+                total_i0 = sum(
+                    int(it["initial_inventory_i0"]) for it in items_dict.values()
+                )
+                total_capacity_s = max(2, raw_cap, total_i0)
+
+                s_lim = (
+                    min(
+                        total_capacity_s - 1,
+                        max(1, int(round(0.80 * total_capacity_s))),
+                    )
+                    if safety_limit_s_lim is None
+                    else int(safety_limit_s_lim)
+                )
+                if not (0 < s_lim < total_capacity_s):
+                    raise ValueError(
+                        f"ERR_CAPACITY_CONSISTENCY: safety_limit_s_lim ({s_lim}) must satisfy 0 < safety_limit_s_lim < total_capacity_s ({total_capacity_s})"
+                    )
+
+                resolved_run_id = (
+                    run_id.strip()
+                    if isinstance(run_id, str) and run_id.strip()
+                    else f"{profile_name}_{st.state_name}_t{int(round(resolved_sim_time))}s"
+                )
+
+                return {
+                    "run_metadata": {
+                        "run_id": resolved_run_id,
+                        "solver_strategy": resolved_solver_strategy,
+                        "time_limit_seconds": resolved_time_limit_seconds,
+                    },
+                    "horizon": {
+                        "t_max": resolved_t_max,
+                        "t_bucket_duration": resolved_t_bucket_duration,
+                    },
+                    "warehouse_config": {
+                        "total_capacity_s": total_capacity_s,
+                        "safety_limit_s_lim": s_lim,
+                        "max_stations_a": max_stations_a,
+                        "max_station_spread_z_delta": z_delta,
+                    },
+                    "policy": {
+                        "objective_weights": weights,
+                        "alpha_1_normal_penalty": alpha_1,
+                        "alpha_2_safety_penalty": alpha_2,
+                        "strict_deadline_mode": bool(strict_deadline_mode),
+                    },
+                    "items": items_dict,
+                }
+
+    def export_repacking_optimization_yaml(self, **kwargs: Any) -> str:
+        """Serializes the Section 5.1 discrete time-bucket repacking optimization state to a YAML string."""
+        payload = self.build_repacking_optimization_inbound(**kwargs)
+        return yaml_safe_dump_fast(payload, sort_keys=False)
+
     # -------------------------------------------------------------------------
     # Background Execution Thread
     # -------------------------------------------------------------------------
