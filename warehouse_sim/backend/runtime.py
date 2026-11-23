@@ -555,6 +555,8 @@ class ProfileRunner:
         planned_start_lead_time_s: Optional[float] = None,
         staging_slack_time_s: Optional[float] = None,
         exact_orders: Optional[Sequence[ExactOrderSpec | dict[str, Any]]] = None,
+        max_concurrent_orders: Optional[int] = None,
+        stagger_gap_s: Optional[float] = None,
     ) -> tuple[list[str], WarehouseSnapshotPayload]:
         """Dispatches dynamic order generation to SimulationManager and broadcasts updated snapshot."""
         async with self.lock:
@@ -571,6 +573,8 @@ class ProfileRunner:
                 planned_start_lead_time_s=planned_start_lead_time_s,
                 staging_slack_time_s=staging_slack_time_s,
                 exact_orders=exact_orders,
+                max_concurrent_orders=max_concurrent_orders,
+                stagger_gap_s=stagger_gap_s,
             )
             pio_numbers = [o.pio_number for o in orders]
             snapshot = await asyncio.to_thread(self.manager.get_snapshot)

@@ -301,6 +301,8 @@ async def generate_orders(
             planned_start_lead_time_s=payload.planned_start_lead_time_s,
             staging_slack_time_s=payload.staging_slack_time_s,
             exact_orders=exact_orders_specs,
+            max_concurrent_orders=payload.max_concurrent_orders,
+            stagger_gap_s=payload.stagger_gap_s,
         )
         return GenerateOrdersResponse(
             generated_count=len(pio_numbers),

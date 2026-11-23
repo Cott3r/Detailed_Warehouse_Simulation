@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from typing import Any, Literal, Optional
 from uuid import UUID
@@ -192,6 +193,9 @@ class PIOConfigResponse(BaseModel):
     next_wave_sim_time: Optional[float] = None
     target_cubature: TargetCubatureSummarySchema
     available_items: list[AvailableCatalogItemSchema] = Field(default_factory=list)
+    picking_station_count: Optional[int] = None
+    fastest_picking_case_time_s: Optional[float] = None
+    picking_reserve_to_station_transit_s: Optional[float] = None
     snapshot: Optional[WarehouseSnapshotPayload] = None
 
     @classmethod
@@ -252,6 +256,9 @@ class PIOConfigResponse(BaseModel):
                 )
                 for item in dto.available_items
             ],
+            picking_station_count=dto.picking_station_count,
+            fastest_picking_case_time_s=dto.fastest_picking_case_time_s,
+            picking_reserve_to_station_transit_s=dto.picking_reserve_to_station_transit_s,
             snapshot=snapshot,
         )
 
@@ -314,16 +321,26 @@ class GenerateOrdersRequest(BaseModel):
     planned_start_lead_time_s: Optional[float] = Field(default=None, ge=0.0)
     staging_slack_time_s: Optional[float] = Field(default=None, gt=0.0)
     exact_orders: Optional[list[ExactOrderSpecSchema]] = None
+    max_concurrent_orders: Optional[int] = Field(default=None, ge=1)
+    stagger_gap_s: Optional[float] = Field(default=None, ge=0.0)
 
     @model_validator(mode="after")
     def validate_generation_mode(self) -> GenerateOrdersRequest:
-        """Enforce mode and exact_orders consistency for manual order batch generation."""
+        """Enforce mode, exact_orders, and concurrency schedule consistency."""
         if self.exact_orders is not None and len(self.exact_orders) == 0:
             raise ValueError("exact_orders must contain at least one order specification.")
         if self.mode == "exact" and not self.exact_orders:
             raise ValueError("exact_orders is required when mode='exact'.")
         if self.mode == "statistical" and self.exact_orders is not None:
             raise ValueError("exact_orders cannot be provided when mode='statistical'.")
+        if self.stagger_gap_s is not None and not math.isfinite(self.stagger_gap_s):
+            raise ValueError("stagger_gap_s must be a finite float >= 0.0.")
+        if (
+            self.stagger_gap_s is not None
+            and self.stagger_gap_s > 0.0
+            and self.max_concurrent_orders is None
+        ):
+            raise ValueError("stagger_gap_s > 0 requires max_concurrent_orders to be specified.")
         return self
 
 

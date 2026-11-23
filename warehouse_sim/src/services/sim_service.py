@@ -27,6 +27,7 @@ from warehouse_sim.src.database import DatabaseManager, UnitOfWork
 from warehouse_sim.src.generators.pio_generator import (
     PickingOrderGenerator,
     PIOStrategyRegistry,
+    validate_concurrency_schedule_args,
 )
 from warehouse_sim.src.models import (
     CheckpointType,
@@ -230,6 +231,9 @@ class PIOConfigSnapshot(BaseModel):
     next_wave_sim_time: Optional[float] = None
     target_cubature: TargetCubatureSummaryDTO
     available_items: list[AvailableCatalogItemDTO] = Field(default_factory=list)
+    picking_station_count: Optional[int] = None
+    fastest_picking_case_time_s: Optional[float] = None
+    picking_reserve_to_station_transit_s: Optional[float] = None
 
 
 # =============================================================================
@@ -1173,6 +1177,11 @@ class SimulationManager:
                     next_wave_sim_time=next_wave_sim_time,
                     target_cubature=target_cubature,
                     available_items=available_items,
+                    picking_station_count=self._config.stations.picking_robot.count,
+                    fastest_picking_case_time_s=self._config.stations.picking_robot.time_per_case_s,
+                    picking_reserve_to_station_transit_s=(
+                        self._config.transport.picking_reserve_to_picking_s
+                    ),
                 )
 
     def update_pio_config(
@@ -1344,6 +1353,8 @@ class SimulationManager:
         planned_start_lead_time_s: Optional[float] = None,
         staging_slack_time_s: Optional[float] = None,
         exact_orders: Optional[Sequence[ExactOrderSpec | dict[str, Any]]] = None,
+        max_concurrent_orders: Optional[int] = None,
+        stagger_gap_s: Optional[float] = None,
     ) -> list[PickingOrder]:
         """Immediately generates a batch of PIOs (statistical or exact) with optional runtime overrides."""
         with self._lock:
@@ -1359,6 +1370,10 @@ class SimulationManager:
                 )
             if mode == "statistical" and exact_orders is not None:
                 raise ValueError("exact_orders cannot be provided when mode='statistical'")
+
+            validated_max_conc, validated_stagger_gap = validate_concurrency_schedule_args(
+                max_concurrent_orders, stagger_gap_s
+            )
 
             is_exact = (mode == "exact") or (mode is None and exact_orders is not None)
             validated_specs: list[ExactOrderSpec] = []
@@ -1444,11 +1459,21 @@ class SimulationManager:
                 generator = PickingOrderGenerator(effective_pio_cfg, self._engine.rng)
                 if is_exact:
                     orders = generator.generate_exact_orders(
-                        uow, self._active_state_id, effective_cfg, validated_specs
+                        uow,
+                        self._active_state_id,
+                        effective_cfg,
+                        validated_specs,
+                        max_concurrent_orders=validated_max_conc,
+                        stagger_gap_s=validated_stagger_gap,
                     )
                 else:
                     orders = generator.generate_and_persist(
-                        uow, self._active_state_id, effective_cfg, batch_size=count
+                        uow,
+                        self._active_state_id,
+                        effective_cfg,
+                        batch_size=count,
+                        max_concurrent_orders=validated_max_conc,
+                        stagger_gap_s=validated_stagger_gap,
                     )
 
                 # Refresh state and keep engine PRNG and generator in sync
