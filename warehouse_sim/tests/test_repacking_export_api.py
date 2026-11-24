@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 import sys
 from uuid import uuid4
 
@@ -13,6 +14,12 @@ _SIMPLIFIED_SRC = Path(__file__).resolve().parents[2] / "simplified_warehouse_si
 if str(_SIMPLIFIED_SRC) not in sys.path:
     sys.path.insert(0, str(_SIMPLIFIED_SRC))
 
+from simplified_warehouse_sim import (
+    DeterministicBaselineSolverAdapter,
+    RollingHorizonOrchestrator,
+    load_scenario_dict,
+    verify_outbound_schedule,
+)
 from simplified_warehouse_sim.scenarios import load_scenario_yaml
 from simplified_warehouse_sim.validation import enrich_and_validate_inbound
 from warehouse_sim.backend.main import create_app
@@ -223,6 +230,25 @@ def test_export_error_responses_404_and_422(client_default: TestClient) -> None:
         assert resp.status_code == 422, f"Expected 422 for query '{query}', got {resp.status_code}: {resp.text}"
 
 
+def create_test_client(tmp_path: Path) -> TestClient:
+    """Create an isolated TestClient with a tmp_path SQLite DB and 10,000-SKU config copy."""
+    src_config_dir = Path("warehouse_sim/config").resolve()
+    config_dir = tmp_path / "config"
+    catalogs_dir = config_dir / "catalogs"
+    catalogs_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        src_config_dir / "warehouse_10000_skus.yaml",
+        config_dir / "warehouse_10000_skus.yaml",
+    )
+    shutil.copy2(
+        src_config_dir / "catalogs" / "warehouse_10000_skus_catalog.yaml",
+        catalogs_dir / "warehouse_10000_skus_catalog.yaml",
+    )
+    db_file = tmp_path / f"test_e2e_10k_{uuid4().hex[:8]}.db"
+    app = create_app(db_url=f"sqlite:///{db_file}", config_dir=config_dir)
+    return TestClient(app)
+
+
 def test_export_10000_skus_over_http(client_10k_export: TestClient) -> None:
     """Verify 10,000-SKU export over HTTP returns valid Section 5.1 YAML with 10,000 items."""
     resp = client_10k_export.get(
@@ -239,3 +265,95 @@ def test_export_10000_skus_over_http(client_10k_export: TestClient) -> None:
     assert preflight.is_valid is True
     assert preflight.errors == []
     assert len(inbound.items) == 10_000
+
+
+def test_export_repacking_yaml_10000_skus_stepped_live_replay_and_solver_round_trip(
+    tmp_path: Path,
+) -> None:
+    """Verify stepped 10,000-SKU LIVE/REPLAY HTTP exports validate and solve end-to-end in simplified_warehouse_sim."""
+    with create_test_client(tmp_path) as client:
+        load_resp = client.post(
+            "/api/profiles/load",
+            json={"profile_name": "warehouse_10000_skus"},
+        )
+        assert load_resp.status_code == 200, load_resp.text
+
+        gen_resp = client.post(
+            "/api/simulation/warehouse_10000_skus/orders/generate",
+            json={
+                "mode": "exact",
+                "exact_orders": [
+                    {
+                        "lines": [
+                            {"item_number": "SKU-00001", "cases_needed": 10},
+                            {"item_number": "SKU-00002", "cases_needed": 8},
+                        ],
+                        "planned_start_lead_time_s": 300.0,
+                    }
+                ],
+            },
+        )
+        assert gen_resp.status_code == 200, gen_resp.text
+
+        step_resp = client.post(
+            "/api/simulation/warehouse_10000_skus/control",
+            json={"action": "step", "step_seconds": 120.0},
+        )
+        assert step_resp.status_code == 200, step_resp.text
+        assert step_resp.json()["sim_time"] == pytest.approx(120.0)
+
+        # 1. LIVE full-catalog Section 5.1 YAML export
+        live_resp = client.get(
+            "/api/simulation/warehouse_10000_skus/export/repacking.yaml"
+            "?t_bucket_duration=15.0&t_max=4"
+        )
+        assert live_resp.status_code == 200, live_resp.text
+        live_parsed = yaml_safe_load_fast(live_resp.text)
+        live_inbound, live_preflight = enrich_and_validate_inbound(live_parsed)
+        assert live_preflight.is_valid is True
+        assert live_preflight.errors == []
+        assert len(live_inbound.items) == 10_000
+        assert live_inbound.run_metadata.run_id.endswith("_t120s")
+        assert live_inbound.items["SKU-00001"].pio_demand_o["1"] >= 10
+        assert live_inbound.items["SKU-00002"].pio_demand_o["1"] >= 8
+
+        # 2. Historical REPLAY Section 5.1 YAML export at sim_time=0.0
+        replay_resp = client.get(
+            "/api/simulation/warehouse_10000_skus/export/repacking.yaml"
+            "?sim_time=0.0&t_bucket_duration=15.0&t_max=4"
+        )
+        assert replay_resp.status_code == 200, replay_resp.text
+        replay_parsed = yaml_safe_load_fast(replay_resp.text)
+        replay_inbound, replay_preflight = enrich_and_validate_inbound(replay_parsed)
+        assert replay_preflight.is_valid is True
+        assert replay_preflight.errors == []
+        assert len(replay_inbound.items) == 10_000
+        assert replay_inbound.run_metadata.run_id.endswith("_t0s")
+        assert replay_parsed["items"] != live_parsed["items"]
+
+        # 3. LIVE active-items export + full simplified_warehouse_sim solver & orchestrator round-trip
+        active_resp = client.get(
+            "/api/simulation/warehouse_10000_skus/export/repacking.yaml"
+            "?t_bucket_duration=15.0&t_max=4&only_active_items=true"
+        )
+        assert active_resp.status_code == 200, active_resp.text
+        active_parsed = yaml_safe_load_fast(active_resp.text)
+        active_inbound, active_preflight = enrich_and_validate_inbound(active_parsed)
+        assert active_preflight.is_valid is True
+        assert active_preflight.errors == []
+
+        solver = DeterministicBaselineSolverAdapter()
+        outbound = solver.solve(active_inbound)
+        verification = verify_outbound_schedule(active_inbound, outbound)
+        assert verification.is_valid is True
+        assert verification.errors == []
+
+        scenario = load_scenario_dict(active_parsed)
+        sim_result = RollingHorizonOrchestrator(solver).run_single_shot(
+            scenario.inbound
+        )
+        assert sim_result.preflight.is_valid is True
+        assert sim_result.verification.is_valid is True
+        assert sim_result.verification.errors == []
+        assert len(sim_result.trajectory) == 4
+        assert sim_result.kpis.executed_buckets == 4
