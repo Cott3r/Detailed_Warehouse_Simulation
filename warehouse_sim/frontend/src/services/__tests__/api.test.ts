@@ -6,6 +6,7 @@ import {
   branchFromCheckpoint,
   controlSimulation,
   createCheckpoint,
+  exportRepackingYaml,
   generateOrders,
   getEntityDetail,
   getHealth,
@@ -18,6 +19,7 @@ import {
   getZoneDetail,
   listCheckpoints,
   loadProfile,
+  triggerYamlFileDownload,
   updateOrdersConfig,
 } from '../api';
 import type {
@@ -1066,5 +1068,229 @@ describe('REST API Client (src/services/api.ts)', () => {
       status: 422,
       message: 'sim_time must be >= 0.0',
     });
+  });
+});
+
+describe('exportRepackingYaml & triggerYamlFileDownload', () => {
+  const originalFetch = globalThis.fetch;
+  const originalCreateObjectURL = URL.createObjectURL;
+  const originalRevokeObjectURL = URL.revokeObjectURL;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    URL.createObjectURL = originalCreateObjectURL;
+    URL.revokeObjectURL = originalRevokeObjectURL;
+    vi.restoreAllMocks();
+  });
+
+  it('calls default export endpoint and extracts filename from Content-Disposition', async () => {
+    const sampleYaml = 'run_metadata:\n  run_id: default_warehouse_Genesis_State_t120s\n';
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({
+        'Content-Type': 'application/x-yaml',
+        'Content-Disposition':
+          'attachment; filename="default_warehouse_Genesis_State_t120s.yaml"',
+      }),
+      text: async () => sampleYaml,
+    });
+
+    const result = await exportRepackingYaml('default_warehouse');
+    expect(result).toEqual({
+      yamlContent: sampleYaml,
+      filename: 'default_warehouse_Genesis_State_t120s.yaml',
+    });
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      '/api/simulation/default_warehouse/export/repacking.yaml',
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          Accept: 'application/x-yaml, text/yaml, application/json',
+        }),
+      }),
+    );
+    expect(api.exportRepackingYaml).toBe(exportRepackingYaml);
+    expect(api.triggerYamlFileDownload).toBe(triggerYamlFileDownload);
+  });
+
+  it('serializes all custom query parameters including simTime=0 and maxStationSpreadZDelta=0', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({
+        'Content-Disposition': 'attachment; filename="custom_run.yaml"',
+      }),
+      text: async () => 'horizon:\n  t_max: 8\n',
+    });
+
+    await exportRepackingYaml('default_warehouse', {
+      stateId: '11111111-1111-1111-1111-111111111111',
+      simTime: 0,
+      tBucketDuration: 30,
+      tMax: 8,
+      safetyLimitSLim: 150,
+      maxStationSpreadZDelta: 0,
+      solverStrategy: 'BASELINE',
+      timeLimitSeconds: 45,
+      runId: 'custom_run',
+      w1: 0.25,
+      w2: 0.25,
+      w3: 0.25,
+      w4: 0.25,
+      alpha1NormalPenalty: 0.2,
+      alpha2SafetyPenalty: 6.0,
+      strictDeadlineMode: true,
+      demandTimeBasis: 'latest_finish_time',
+      includeDerivedFields: true,
+      onlyActiveItems: true,
+    });
+
+    const [calledUrl] = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0];
+    const parsedUrl = new URL(calledUrl as string, 'http://localhost');
+    expect(parsedUrl.pathname).toBe(
+      '/api/simulation/default_warehouse/export/repacking.yaml',
+    );
+    expect(parsedUrl.searchParams.get('state_id')).toBe(
+      '11111111-1111-1111-1111-111111111111',
+    );
+    expect(parsedUrl.searchParams.get('sim_time')).toBe('0');
+    expect(parsedUrl.searchParams.get('t_bucket_duration')).toBe('30');
+    expect(parsedUrl.searchParams.get('t_max')).toBe('8');
+    expect(parsedUrl.searchParams.get('safety_limit_s_lim')).toBe('150');
+    expect(parsedUrl.searchParams.get('max_station_spread_z_delta')).toBe('0');
+    expect(parsedUrl.searchParams.get('solver_strategy')).toBe('BASELINE');
+    expect(parsedUrl.searchParams.get('time_limit_seconds')).toBe('45');
+    expect(parsedUrl.searchParams.get('run_id')).toBe('custom_run');
+    expect(parsedUrl.searchParams.get('w1')).toBe('0.25');
+    expect(parsedUrl.searchParams.get('w2')).toBe('0.25');
+    expect(parsedUrl.searchParams.get('w3')).toBe('0.25');
+    expect(parsedUrl.searchParams.get('w4')).toBe('0.25');
+    expect(parsedUrl.searchParams.get('alpha_1_normal_penalty')).toBe('0.2');
+    expect(parsedUrl.searchParams.get('alpha_2_safety_penalty')).toBe('6');
+    expect(parsedUrl.searchParams.get('strict_deadline_mode')).toBe('true');
+    expect(parsedUrl.searchParams.get('demand_time_basis')).toBe('latest_finish_time');
+    expect(parsedUrl.searchParams.get('include_derived_fields')).toBe('true');
+    expect(parsedUrl.searchParams.get('only_active_items')).toBe('true');
+  });
+
+  it('appends repeated objective_weights and falls back to default filename when header is absent', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () => 'run_metadata: {}\n',
+    });
+
+    const result = await exportRepackingYaml('warehouse_10000_skus', {
+      objectiveWeights: [0.4, 0.3, 0.2, 0.1],
+    });
+
+    expect(result.filename).toBe('warehouse_10000_skus_repacking.yaml');
+    const [calledUrl] = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0];
+    const parsedUrl = new URL(calledUrl as string, 'http://localhost');
+    expect(parsedUrl.searchParams.getAll('objective_weights')).toEqual([
+      '0.4',
+      '0.3',
+      '0.2',
+      '0.1',
+    ]);
+  });
+
+  it('formats 422 Pydantic query arrays, 422 string detail, and 404 responses into ApiError', async () => {
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 422,
+        statusText: 'Unprocessable Entity',
+        text: async () =>
+          JSON.stringify({
+            detail: [
+              {
+                loc: ['query', 't_max'],
+                msg: 'Input should be greater than or equal to 1',
+                type: 'greater_than_equal',
+              },
+            ],
+          }),
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 422,
+        statusText: 'Unprocessable Entity',
+        text: async () =>
+          JSON.stringify({
+            detail: 'ERR_CAPACITY_CONSISTENCY: safety_limit_s_lim must be < total_capacity_s',
+          }),
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 404,
+        statusText: 'Not Found',
+        text: async () =>
+          JSON.stringify({
+            detail: "Profile runner 'missing_profile' not found.",
+          }),
+      });
+
+    await expect(
+      exportRepackingYaml('default_warehouse', { tMax: 0 }),
+    ).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 422,
+      message: 't_max: Input should be greater than or equal to 1',
+    });
+
+    await expect(
+      exportRepackingYaml('default_warehouse', { safetyLimitSLim: 99999 }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ApiError &&
+        err.status === 422 &&
+        err.message ===
+          'ERR_CAPACITY_CONSISTENCY: safety_limit_s_lim must be < total_capacity_s',
+    );
+
+    await expect(exportRepackingYaml('missing_profile')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 404,
+      message: "Profile runner 'missing_profile' not found.",
+    });
+  });
+
+  it('triggerYamlFileDownload creates Blob URL, clicks hidden anchor, removes it, and revokes URL', () => {
+    const createObjectURLSpy = vi.fn().mockReturnValue('blob:http://localhost/yaml-123');
+    const revokeObjectURLSpy = vi.fn();
+    URL.createObjectURL = createObjectURLSpy;
+    URL.revokeObjectURL = revokeObjectURLSpy;
+
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+    const appendSpy = vi.spyOn(document.body, 'appendChild');
+    const removeSpy = vi.spyOn(document.body, 'removeChild');
+
+    triggerYamlFileDownload('run_metadata: {}\n', 'test_export.yaml');
+
+    expect(createObjectURLSpy).toHaveBeenCalledTimes(1);
+    const [blobArg] = createObjectURLSpy.mock.calls[0];
+    expect(blobArg).toBeInstanceOf(Blob);
+    expect((blobArg as Blob).type).toBe('application/x-yaml;charset=utf-8');
+
+    expect(appendSpy).toHaveBeenCalledTimes(1);
+    const anchor = appendSpy.mock.calls[0][0] as HTMLAnchorElement;
+    expect(anchor.tagName).toBe('A');
+    expect(anchor.getAttribute('href')).toBe('blob:http://localhost/yaml-123');
+    expect(anchor.download).toBe('test_export.yaml');
+    expect(anchor.style.display).toBe('none');
+
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    expect(removeSpy).toHaveBeenCalledWith(anchor);
+    expect(document.body.contains(anchor)).toBe(false);
+    expect(revokeObjectURLSpy).toHaveBeenCalledWith('blob:http://localhost/yaml-123');
   });
 });

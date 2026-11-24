@@ -9,6 +9,7 @@ import type {
   OrderTimelineResponse,
   PIOConfigResponse,
   ProfileWithStatesDTO,
+  RepackingExportResult,
   SimulationStatisticsResponse,
   TimelineResponse,
   WarehouseSnapshotPayload,
@@ -2245,5 +2246,125 @@ describe('Zustand Simulation Store (src/store/useSimStore.ts)', () => {
     expect(await inflightErr).toBeNull();
     expect(useSimStore.getState().lastError).toBeNull();
     expect(useSimStore.getState().isLoadingStatistics).toBe(false);
+  });
+});
+
+describe('Section 5.1 Repacking YAML Export actions', () => {
+  beforeEach(() => {
+    MockWebSocketForStore.instances = [];
+    vi.stubGlobal('WebSocket', MockWebSocketForStore);
+    useSimStore.getState().reset();
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    useSimStore.getState().reset();
+    vi.restoreAllMocks();
+  });
+
+  it('setExportModalOpen toggles isExportModalOpen', () => {
+    expect(useSimStore.getState().isExportModalOpen).toBe(false);
+
+    useSimStore.getState().setExportModalOpen(true);
+    expect(useSimStore.getState().isExportModalOpen).toBe(true);
+
+    useSimStore.getState().setExportModalOpen(false);
+    expect(useSimStore.getState().isExportModalOpen).toBe(false);
+  });
+
+  it('exportRepackingYaml in LIVE mode supplies activeStateId and simTime=undefined and toggles isExportingYaml', async () => {
+    useSimStore.setState({
+      mode: 'LIVE',
+      replaySimTime: null,
+      activeProfileId: 'default_warehouse',
+      activeStateId: 'state-uuid-1',
+    });
+
+    let resolveExport!: (value: RepackingExportResult) => void;
+    const exportSpy = vi.spyOn(api, 'exportRepackingYaml').mockReturnValueOnce(
+      new Promise<RepackingExportResult>((resolve) => {
+        resolveExport = resolve;
+      }),
+    );
+
+    const exportPromise = useSimStore
+      .getState()
+      .exportRepackingYaml({ tMax: 6, onlyActiveItems: true });
+
+    expect(useSimStore.getState().isExportingYaml).toBe(true);
+    expect(exportSpy).toHaveBeenCalledWith(
+      'default_warehouse',
+      expect.objectContaining({
+        stateId: 'state-uuid-1',
+        simTime: undefined,
+        tMax: 6,
+        onlyActiveItems: true,
+      }),
+    );
+
+    const expectedResult: RepackingExportResult = {
+      yamlContent: 'run_metadata:\n  run_id: live_export\n',
+      filename: 'live_export.yaml',
+    };
+    resolveExport(expectedResult);
+
+    await expect(exportPromise).resolves.toEqual(expectedResult);
+    expect(useSimStore.getState().isExportingYaml).toBe(false);
+    expect(useSimStore.getState().lastError).toBeNull();
+  });
+
+  it('exportRepackingYaml in REPLAY mode preserves replaySimTime=0', async () => {
+    useSimStore.setState({
+      mode: 'REPLAY',
+      replaySimTime: 0,
+      activeProfileId: 'default_warehouse',
+      activeStateId: 'state-uuid-1',
+    });
+
+    const expectedResult: RepackingExportResult = {
+      yamlContent: 'run_metadata:\n  run_id: replay_t0\n',
+      filename: 'replay_t0.yaml',
+    };
+    const exportSpy = vi
+      .spyOn(api, 'exportRepackingYaml')
+      .mockResolvedValueOnce(expectedResult);
+
+    const result = await useSimStore.getState().exportRepackingYaml();
+
+    expect(result).toEqual(expectedResult);
+    expect(exportSpy).toHaveBeenCalledWith(
+      'default_warehouse',
+      expect.objectContaining({
+        stateId: 'state-uuid-1',
+        simTime: 0,
+      }),
+    );
+    expect(useSimStore.getState().isExportingYaml).toBe(false);
+  });
+
+  it('exportRepackingYaml handles API errors and rejects when activeProfileId is missing', async () => {
+    await expect(useSimStore.getState().exportRepackingYaml()).rejects.toThrow(
+      'Cannot export repacking YAML: no active profile.',
+    );
+
+    useSimStore.setState({
+      mode: 'REPLAY',
+      replaySimTime: 45,
+      activeProfileId: 'default_warehouse',
+      snapshot: mockSnapshot,
+    });
+
+    vi.spyOn(api, 'exportRepackingYaml').mockRejectedValueOnce(
+      new Error('ERR_STRICT_DEADLINE_INFEASIBLE: backlog exceeded'),
+    );
+
+    await expect(
+      useSimStore.getState().exportRepackingYaml({ strictDeadlineMode: true }),
+    ).rejects.toThrow('ERR_STRICT_DEADLINE_INFEASIBLE: backlog exceeded');
+
+    expect(useSimStore.getState().isExportingYaml).toBe(false);
+    expect(useSimStore.getState().lastError).toBe(
+      'ERR_STRICT_DEADLINE_INFEASIBLE: backlog exceeded',
+    );
   });
 });
