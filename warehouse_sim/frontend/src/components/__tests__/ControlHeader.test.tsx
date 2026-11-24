@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, within, act, waitFor } from '@testing-library/react';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { render, screen, fireEvent, within, act, waitFor, cleanup } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { ControlHeader } from '../ControlHeader';
 import { useSimStore } from '../../store/useSimStore';
@@ -231,9 +231,12 @@ describe('ControlHeader Component', () => {
       isBranchingState: false,
       isReplayTimelineOpen: false,
       isOrderModalOpen: false,
+      isExportModalOpen: false,
+      isExportingYaml: false,
       orderModalTab: 'manual',
       ordersConfig: null,
       isUpdatingOrdersConfig: false,
+      setExportModalOpen: vi.fn(),
       createCheckpoint: vi.fn().mockResolvedValue(mockCheckpointSummary),
       toggleReplayTimeline: vi.fn(),
       createNewSavestate: vi.fn().mockResolvedValue(mockSnapshot),
@@ -242,6 +245,11 @@ describe('ControlHeader Component', () => {
       fetchOrdersConfig: vi.fn().mockResolvedValue(null),
       updateOrdersConfig: vi.fn().mockResolvedValue(null),
     });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
   });
 
   it('renders brand title and unified hierarchical profile/state selector trigger and popover', () => {
@@ -441,6 +449,34 @@ describe('ControlHeader Component', () => {
     const genOrdersBtn = screen.getByRole('button', { name: /Generate Orders/i });
     fireEvent.click(genOrdersBtn);
     expect(setOrderModalOpenSpy).toHaveBeenCalledWith(true);
+  });
+
+  it('renders Export YAML trigger button, disables when no profile or snapshot, and opens export modal on click', () => {
+    const setExportModalOpenSpy = vi.fn();
+    useSimStore.setState({
+      setExportModalOpen: setExportModalOpenSpy,
+    });
+
+    const { rerender } = renderHeader();
+
+    const exportBtn = screen.getByTestId('open-export-yaml-modal-btn');
+    expect(exportBtn).toBeInTheDocument();
+    expect(exportBtn).not.toBeDisabled();
+    fireEvent.click(exportBtn);
+    expect(setExportModalOpenSpy).toHaveBeenCalledWith(true);
+
+    act(() => {
+      useSimStore.setState({
+        activeProfileId: null,
+        snapshot: null,
+      });
+    });
+    rerender(
+      <MemoryRouter initialEntries={['/']}>
+        <ControlHeader />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId('open-export-yaml-modal-btn')).toBeDisabled();
   });
 
   it('renders primary navigation links for Overview, all 5 Zones, and Order Timeline', () => {

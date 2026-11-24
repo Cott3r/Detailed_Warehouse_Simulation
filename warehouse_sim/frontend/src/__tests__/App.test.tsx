@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, screen, waitFor, fireEvent, cleanup, act } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { App } from '../App';
@@ -152,6 +152,8 @@ describe('App Application Shell', () => {
       isReplayPlaying: false,
       replaySpeed: 1.0,
       isOrderModalOpen: false,
+      isExportModalOpen: false,
+      isExportingYaml: false,
       orderModalTab: 'manual',
       ordersConfig: null,
       isLoadingOrdersConfig: false,
@@ -175,6 +177,11 @@ describe('App Application Shell', () => {
       fetchOrdersConfig: vi.fn().mockResolvedValue(null),
       updateOrdersConfig: vi.fn().mockResolvedValue(null),
     });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
   });
 
   it('renders ControlHeader and main canvas framing on /', () => {
@@ -1135,5 +1142,25 @@ describe('App Application Shell', () => {
       cleanup();
       useSimStore.setState({ createCheckpoint: originalCreateCheckpoint });
     }
+  });
+
+  it('opens ExportRepackingModal via ControlHeader Export YAML button and reflects REPLAY timestamp', () => {
+    useSimStore.setState({
+      mode: 'REPLAY',
+      replaySimTime: 100,
+    });
+
+    renderApp(['/']);
+
+    expect(
+      screen.queryByTestId('export-repacking-modal'),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('open-export-yaml-modal-btn'));
+
+    const modal = screen.getByTestId('export-repacking-modal');
+    expect(modal).toBeInTheDocument();
+    expect(screen.getByTestId('export-modal-mode-badge')).toHaveTextContent('REPLAY');
+    expect(screen.getByTestId('export-modal-sim-time')).toHaveTextContent('00:01:40');
   });
 });

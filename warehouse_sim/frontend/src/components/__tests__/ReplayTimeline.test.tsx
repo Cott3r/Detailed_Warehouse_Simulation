@@ -129,6 +129,9 @@ describe('ReplayTimeline Component', () => {
       replaySpeed: 1.0,
       isSavingState: false,
       isBranchingState: false,
+      isExportModalOpen: false,
+      isExportingYaml: false,
+      setExportModalOpen: vi.fn(),
       fetchTimeline: vi.fn().mockResolvedValue(undefined),
       scrubToTime: vi.fn().mockResolvedValue(undefined),
       rewindToTime: vi.fn().mockResolvedValue(undefined),
@@ -630,5 +633,34 @@ describe('ReplayTimeline Component', () => {
     });
 
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders timeline-export-yaml-btn in both LIVE and REPLAY modes and opens export modal on click', () => {
+    const setExportModalOpenSpy = vi.fn();
+    useSimStore.setState({
+      mode: 'LIVE',
+      setExportModalOpen: setExportModalOpenSpy,
+    });
+
+    const { rerender } = render(<ReplayTimeline />);
+
+    const liveExportBtn = screen.getByTestId('timeline-export-yaml-btn');
+    expect(liveExportBtn).toBeInTheDocument();
+    fireEvent.click(liveExportBtn);
+    expect(setExportModalOpenSpy).toHaveBeenCalledWith(true);
+
+    setExportModalOpenSpy.mockClear();
+    act(() => {
+      useSimStore.setState({
+        mode: 'REPLAY',
+        replaySimTime: 185,
+      });
+    });
+    rerender(<ReplayTimeline />);
+
+    const replayExportBtn = screen.getByTestId('timeline-export-yaml-btn');
+    expect(replayExportBtn).toBeInTheDocument();
+    fireEvent.click(replayExportBtn);
+    expect(setExportModalOpenSpy).toHaveBeenCalledWith(true);
   });
 });

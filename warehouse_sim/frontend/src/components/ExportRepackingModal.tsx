@@ -447,7 +447,11 @@ export const ExportRepackingModal: React.FC = () => {
         </div>
 
         {/* Scrollable Form Body */}
-        <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-col flex-1 overflow-hidden">
+        <form
+          noValidate
+          onSubmit={(e) => void handleSubmit(e)}
+          className="flex flex-col flex-1 overflow-hidden"
+        >
           <div className="overflow-y-auto flex-1 p-6 space-y-5">
             {errorMessage && (
               <div
@@ -810,7 +814,7 @@ export const ExportRepackingModal: React.FC = () => {
                         id="export-alpha1"
                         data-testid="export-alpha1-input"
                         type="number"
-                        step="0.1"
+                        step="any"
                         min="0.001"
                         value={alpha1NormalPenalty}
                         onChange={(e) => setAlpha1NormalPenalty(e.target.value)}
@@ -826,7 +830,7 @@ export const ExportRepackingModal: React.FC = () => {
                         id="export-alpha2"
                         data-testid="export-alpha2-input"
                         type="number"
-                        step="0.1"
+                        step="any"
                         min="0.001"
                         value={alpha2SafetyPenalty}
                         onChange={(e) => setAlpha2SafetyPenalty(e.target.value)}
