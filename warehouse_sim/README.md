@@ -33,7 +33,7 @@ All launcher commands are exposed through `./warehouse_sim/run.sh` (executed fro
 | `./warehouse_sim/run.sh` (or `ui`, `web`, `dev`) | Starts both the FastAPI backend and the React Vite frontend dev server together (stops both cleanly on `Ctrl+C`). |
 | `./warehouse_sim/run.sh backend [UVICORN_ARGS...]` | Starts only the FastAPI backend (`uvicorn warehouse_sim.backend.main:app`). |
 | `./warehouse_sim/run.sh frontend [VITE_ARGS...]` | Starts only the React Vite dev server (`npm --prefix warehouse_sim/frontend run dev`). |
-| `./warehouse_sim/run.sh cli [MAIN_ARGS...]` | Runs the headless CLI (`warehouse_sim/main.py`). Supported flags: `--config`, `--speed` (`0.1`–`10000.0`), `--duration`, `--db`, `--demo-multi-state`. |
+| `./warehouse_sim/run.sh cli [MAIN_ARGS...]` | Runs the headless CLI (`warehouse_sim/main.py`). Supported flags: `--config`, `--speed` (`0.1`–`10000.0`), `--duration`, `--db`, `--demo-multi-state`, plus Section 5.1 export flags (`--export-yaml`, `--export-sim-time`, `--t-bucket-duration`, `--t-max`, `--safety-limit`, `--max-station-spread`, `--solver-strategy`, `--time-limit-seconds`, `--strict-deadline-mode`). |
 | `./warehouse_sim/run.sh demo [MAIN_ARGS...]` | Runs `warehouse_sim/main.py --demo-multi-state` multi-profile isolation and rewind verification. |
 | `./warehouse_sim/run.sh test [all\|backend\|frontend] [ARGS...]` | Runs backend `pytest`, frontend `vitest`, or both. |
 
@@ -52,6 +52,7 @@ Examples:
 ./warehouse_sim/run.sh
 ./warehouse_sim/run.sh backend --reload
 ./warehouse_sim/run.sh cli --config warehouse_sim/config/default_warehouse.yaml --duration 3600 --speed 1000
+./warehouse_sim/run.sh cli --config warehouse_sim/config/warehouse_10000_skus.yaml --duration 120 --export-yaml /tmp/repacking_t120.yaml --t-bucket-duration 15 --t-max 4
 ./warehouse_sim/run.sh demo --db sqlite:///:memory:
 ```
 
@@ -145,15 +146,51 @@ pio_generator:
 
 ---
 
+## External & Procedural SKU Catalogs (`v8.0`)
+
+Warehouse profiles in `warehouse_sim/config/` decouple SKU definitions into external catalog files under `warehouse_sim/config/catalogs/` while preserving full backward compatibility for legacy profiles using inline `items:`.
+
+- **External Catalog Reference (`item_catalog_file`):** Profiles point to a catalog file relative to the profile directory (or repository root), e.g.:
+  - `warehouse_sim/config/default_warehouse.yaml` & `default_warehouse_zero_reserve.yaml` → `item_catalog_file: catalogs/default_warehouse_catalog.yaml`
+  - `warehouse_sim/config/high_throughput_warehouse.yaml` → `item_catalog_file: catalogs/high_throughput_warehouse_catalog.yaml`
+  - `warehouse_sim/config/warehouse_10000_skus.yaml` → `item_catalog_file: catalogs/warehouse_10000_skus_catalog.yaml`
+- **Deterministic Procedural Generation (`procedural:`):** External catalog files support either an explicit `items:` list or a `procedural:` generator block (with `seed`, `total_skus`, `sku_prefix`, `start_index`, `sku_zero_pad`, `pkv_prefix`, `max_total_initial_reserve_cases`, and weighted/count-based `archetypes` specifying `[min, max]` cubature, pallet-layer, High Bay pallet, Picking Reserve, and robot-compatibility ranges). Isolated `PCG64` streams and Hamilton largest-remainder apportionment deterministically scale to `10,000+` valid SKUs without per-item YAML boilerplate, while persisted database `config_yaml` retains compact `procedural_catalog:` specs.
+- **Scalable API & UI Endpoints (`10,000+` SKUs):**
+  - `GET /api/simulation/{profile_id}/catalog` — Server-side SKU catalog search and pagination (`?q=`, `?abc_class=A|B|C`, `?limit=50`, `?offset=0`).
+  - `GET /api/simulation/{profile_id}/statistics` — Bounded point-in-time and time-series statistics supporting `?skus=` (repeated or comma-separated arbitrary SKU lookup) and `?top_n=` (capped Top-N per-SKU breakdowns for large catalogs).
+
+---
+
+## Section 5.1 Repacking Optimization YAML Export (`v8.0`)
+
+`warehouse_sim` exports live or historical replay warehouse state into `.yaml` files directly compatible with `./simplified_warehouse_sim` (`warehouse_solver_interface_requirements.md` Section 5.1 inbound format).
+
+- **Section 5.1 Domain Mapping:**
+  - `run_metadata` (`run_id`, `solver_strategy`, `time_limit_seconds`)
+  - `horizon` (`t_bucket_duration` in minutes, `t_max` discrete buckets `1..200`)
+  - `warehouse_config` (`total_capacity_s`, `safety_limit_s_lim`, `max_stations_a`, `max_station_spread_z_delta`)
+  - `policy` (`objective_weights` `[w1, w2, w3, w4]`, `alpha_1_normal_penalty`, `alpha_2_safety_penalty`, `strict_deadline_mode`)
+  - Per-item `items` (`max_pallets_per_bucket_k` from High Bay pallet inventory, `cases_per_pallet_cpp`, `cases_per_layer_cpl`, `initial_inventory_i0` from Zone 3 SCP reserve cases, bucketed unfulfilled `pio_demand_o`, and combined station repacking + amortized High Bay/Picking Reserve travel time `layer_proc_time_l` in minutes; optional derived fields `layers_per_pallet_lpp`, `cumulative_demand_co`, and `pre_replenishment_net_stock_ns_pre` when `include_derived_fields=true`)
+- **Headless CLI (`warehouse_sim/main.py`):**
+  - `--export-yaml PATH`, `--export-sim-time SECONDS` (omit for live `sim_time`, set for historical replay), `--t-bucket-duration MINUTES`, `--t-max BUCKETS`, `--safety-limit TRAYS`, `--max-station-spread STATIONS`, `--solver-strategy NAME`, `--time-limit-seconds SECONDS`, `--strict-deadline-mode`, and `--duration 0` (immediate genesis export when `--export-yaml` is provided).
+  - Programmatic Python access via `SimulationManager.build_repacking_optimization_inbound(...)` and `SimulationManager.export_repacking_optimization_yaml(...)` additionally supports `demand_time_basis`, `include_derived_fields`, `only_active_items`, `objective_weights`, `alpha_1_normal_penalty`, `alpha_2_safety_penalty`, and `run_id`.
+- **FastAPI REST Download Endpoints (`warehouse_sim/backend/routes.py`):**
+  - `GET /api/simulation/{profile_id}/export` and `GET /api/simulation/{profile_id}/export/repacking.yaml` return downloadable `application/x-yaml` attachments (`Content-Disposition: attachment; filename="..."`) supporting `state_id`, historical `?sim_time=`, `t_bucket_duration`, `t_max`, `safety_limit_s_lim`, `max_station_spread_z_delta`, `solver_strategy`, `time_limit_seconds`, `run_id`, `objective_weights` or `w1`..`w4`, `alpha_1_normal_penalty`, `alpha_2_safety_penalty`, `strict_deadline_mode`, `demand_time_basis` (`planned_start_time` | `latest_finish_time` | `planned_finish_time`), `include_derived_fields`, and `only_active_items`.
+- **React Digital Twin UI (`ExportRepackingModal`):**
+  - Accessible from the **`Export YAML`** button in both `ControlHeader` and `ReplayTimeline` (automatically targeting live state in `LIVE` mode or the scrubbed timestamp in `REPLAY` mode) with interactive horizon, capacity/spread, objective weight/penalty, `demand_time_basis`, `only_active_items`, and `include_derived_fields` controls plus instant `.yaml` browser download.
+
+---
+
 ## Verification Commands
 
 - **Backend & Core `pytest` Suite** *(note: running the full `warehouse_sim/tests` suite takes >15 minutes; use targeted test files during fast iteration)*:
   ```bash
   warehouse_sim/.venv/bin/pytest warehouse_sim/tests -v
   ```
-  Targeted fast example:
+  Targeted fast examples:
   ```bash
   warehouse_sim/.venv/bin/pytest warehouse_sim/tests/test_api_pio_orders.py -v
+  warehouse_sim/.venv/bin/pytest warehouse_sim/tests/test_item_catalog.py warehouse_sim/tests/test_repacking_export_service.py warehouse_sim/tests/test_repacking_export_api.py warehouse_sim/tests/test_repacking_export_cli.py -v
   ```
 - **Frontend TypeScript, Vitest & Vite Build Gate** (`tsc --noEmit && vitest run && vite build`):
   ```bash
