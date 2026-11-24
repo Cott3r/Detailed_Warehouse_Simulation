@@ -22,6 +22,8 @@ import type {
   OrderTimelineResponse,
   PIOConfigResponse,
   ProfileWithStatesDTO,
+  RepackingExportOptions,
+  RepackingExportResult,
   SimMode,
   SimulationStatisticsResponse,
   TimelineResponse,
@@ -61,6 +63,8 @@ export interface SimState {
   isUpdatingOrdersConfig: boolean;
   isOrderModalOpen: boolean;
   orderModalTab: OrderModalTab;
+  isExportModalOpen: boolean;
+  isExportingYaml: boolean;
   isSavingState: boolean;
   isBranchingState: boolean;
   isReplayTimelineOpen: boolean;
@@ -129,6 +133,10 @@ export interface SimActions {
   selectEntity: (entityId: string, entityType: EntityType) => Promise<void>;
   clearSelectedEntity: () => void;
   setOrderModalOpen: (open: boolean, tab?: OrderModalTab) => void;
+  setExportModalOpen: (open: boolean) => void;
+  exportRepackingYaml: (
+    options?: RepackingExportOptions,
+  ) => Promise<RepackingExportResult>;
   fetchOrdersConfig: () => Promise<PIOConfigResponse | null>;
   searchCatalog: (options?: {
     q?: string;
@@ -191,6 +199,8 @@ const initialState: SimState = {
   isUpdatingOrdersConfig: false,
   isOrderModalOpen: false,
   orderModalTab: 'manual',
+  isExportModalOpen: false,
+  isExportingYaml: false,
   isSavingState: false,
   isBranchingState: false,
   isReplayTimelineOpen: false,
@@ -903,6 +913,40 @@ export const useSimStore = create<SimStore>((set, get) => {
       isOrderModalOpen: open,
       orderModalTab: open ? (tab ?? state.orderModalTab) : 'manual',
     }));
+  },
+
+  setExportModalOpen: (open: boolean) => {
+    set({ isExportModalOpen: open });
+  },
+
+  exportRepackingYaml: async (options?: RepackingExportOptions) => {
+    const { activeProfileId, activeStateId, snapshot, mode, replaySimTime } = get();
+    if (!activeProfileId) {
+      throw new Error('Cannot export repacking YAML: no active profile.');
+    }
+
+    const stateId = options?.stateId ?? (activeStateId || snapshot?.state_id || undefined);
+    const simTime =
+      options && 'simTime' in options
+        ? options.simTime
+        : mode === 'REPLAY' && replaySimTime !== null
+          ? replaySimTime
+          : undefined;
+
+    set({ isExportingYaml: true, lastError: null });
+    try {
+      const res = await api.exportRepackingYaml(activeProfileId, {
+        ...options,
+        stateId,
+        simTime,
+      });
+      set({ isExportingYaml: false, lastError: null });
+      return res;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      set({ isExportingYaml: false, lastError: message });
+      throw err;
+    }
   },
 
   fetchOrdersConfig: async () => {
