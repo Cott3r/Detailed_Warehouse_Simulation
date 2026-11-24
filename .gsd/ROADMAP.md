@@ -7,7 +7,7 @@
 - [x] **External & Procedural SKU Catalog Configuration (`config_schema.py`, `warehouse_sim/config/catalogs/`)**: Support referencing a separate SKU catalog YAML file from warehouse profiles (while keeping backward compatibility for inline `items:`), implement a deterministic procedural item-archetype generator supporting **10,000+ SKUs** without manual per-item descriptions/definitions, migrate `default_warehouse.yaml`, `default_warehouse_zero_reserve.yaml`, and `high_throughput_warehouse.yaml` to external catalog files, and provide a 10,000-SKU reference profile/catalog.
 - [x] **10,000-SKU Scalability & Performance (`bootstrap.py`, `database.py`, `recorder.py`, `engine.py`, `frontend/`)**: Optimize bulk SQLite state seeding, bounded WebSocket/telemetry payload sizing (<64 KB WS frame budget), and searchable/paginated/virtualized frontend UI views so 10,000-SKU simulations initialize, step, scrub, and render smoothly.
 - [x] **Section 5.1 Discrete Time-Bucket Repacking Optimization YAML Export (Backend & CLI)**: Export current warehouse state (at live `sim_time` or scrubbed replay timestamp `t`) as a `.yaml` file compatible with `simplified_warehouse_sim` Section 5.1 inbound format (`run_metadata`, `horizon` with configurable `t_bucket_duration` & `t_max`, `warehouse_config` with SCP reserve size `total_capacity_s`, `safety_limit_s_lim`, and repacking stations `max_stations_a`, `policy`, and per-item `items` mapping High Bay pallet inventory, `cases_per_pallet_cpp`, `cases_per_layer_cpl`, current SCP reserve `initial_inventory_i0`, bucketed planned picking order demands `pio_demand_o`, and combined travel + repacking time `layer_proc_time_l`) via `SimulationManager`, FastAPI `.yaml` download endpoint, and CLI option.
-- [ ] **Frontend Export Controls & End-to-End Verification**: Add React UI export controls (supporting `t_bucket_duration`, `t_max`, and optional safety/policy overrides in both live and replay modes), verify backend `pytest` coverage (including 10,000-SKU procedural catalog integration & `simplified_warehouse_sim` Section 5.1 schema round-trip validation), and pass frontend `tsc --noEmit`, Vitest, and `vite build` with zero regressions.
+- [x] **Frontend Export Controls & End-to-End Verification**: Add React UI export controls (supporting `t_bucket_duration`, `t_max`, and optional safety/policy overrides in both live and replay modes), verify backend `pytest` coverage (including 10,000-SKU procedural catalog integration & `simplified_warehouse_sim` Section 5.1 schema round-trip validation), and pass frontend `tsc --noEmit`, Vitest, and `vite build` with zero regressions.
 
 ## Phases
 
@@ -26,7 +26,7 @@
 **Depends on**: Phase 2
 
 ### Phase 4: Frontend Export Controls & End-to-End Verification
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 **Objective**: Add the React UI export dialog/controls (`t_bucket_duration`, `t_max`, safety/policy parameters) for live and replay modes, add frontend Vitest coverage, run 10,000-SKU end-to-end simulation & YAML export verification, and run full backend/frontend verification suites.
 **Depends on**: Phase 3
 
