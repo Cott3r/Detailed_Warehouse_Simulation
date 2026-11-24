@@ -1,6 +1,6 @@
 # Technology Stack
 
-> Refreshed on 2026-11-23 after Milestone `v7.0` completion
+> Refreshed on 2026-11-24 after Milestone `v8.0` completion
 
 ## Runtimes
 
@@ -27,7 +27,7 @@
 - `tailwindcss` (`^3.4.1`) — Industrial dark-mode HMI styling
 - `zustand` (`^4.5.2`) — `useSimStore` state, branching, statistics, & WebSocket management
 - `lucide-react` (`^0.359.0`) — Equipment, operator, chart, and control iconography
-- `vitest` (`^1.4.0`), `@testing-library/react` (`^14.2.1`), `jsdom` (`^24.0.0`) — Frontend unit & component tests (`25` files / `342` tests)
+- `vitest` (`^1.4.0`), `@testing-library/react` (`^14.2.1`), `jsdom` (`^24.0.0`) — Frontend unit & component tests (`28` files / `377` tests)
 
 ### `simplified_warehouse_sim` (`simplified_warehouse_sim/requirements.txt` & `pyproject.toml`)
 - `pydantic` (`>=2.0`) — Strict Section 2/3/5.1/5.2 JSON payload models (`extra="forbid"`) and scenario schemas
