@@ -5,6 +5,7 @@ import { ControlHeader } from './components/ControlHeader';
 import { WarehouseMap } from './components/WarehouseMap';
 import { EntityInspector } from './components/EntityInspector';
 import { OrderGeneratorModal } from './components/OrderGeneratorModal';
+import { ExportRepackingModal } from './components/ExportRepackingModal';
 import { ReplayTimeline } from './components/ReplayTimeline';
 import { ZoneDetailPage } from './pages/ZoneDetailPage';
 import { OrderTimelinePage } from './pages/OrderTimelinePage';
@@ -154,6 +155,9 @@ export const App: React.FC = () => {
 
       {/* Order Generator Modal */}
       <OrderGeneratorModal />
+
+      {/* Section 5.1 Repacking Optimization YAML Export Modal */}
+      <ExportRepackingModal />
     </div>
   );
 };

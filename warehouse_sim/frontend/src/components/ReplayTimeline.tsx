@@ -10,6 +10,7 @@ import {
   X,
   BookmarkPlus,
   GitBranch,
+  Download,
 } from 'lucide-react';
 import { useSimStore } from '../store/useSimStore';
 import type {
@@ -73,6 +74,7 @@ export const ReplayTimeline: React.FC = () => {
     branchFromCheckpoint,
     branchAtTime,
     loadProfile,
+    setExportModalOpen,
   } = useSimStore();
 
   const [activeActionPanel, setActiveActionPanel] = useState<
@@ -687,6 +689,17 @@ export const ReplayTimeline: React.FC = () => {
               >
                 <BookmarkPlus className="w-3 h-3 text-sky-400" />
                 <span>Save Checkpoint</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setExportModalOpen?.(true)}
+                data-testid="timeline-export-yaml-btn"
+                title="Export Section 5.1 Repacking Optimization YAML at current timeline timestamp"
+                className="flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded font-medium transition cursor-pointer"
+              >
+                <Download className="w-3 h-3 text-amber-400" />
+                <span>Export YAML</span>
               </button>
 
               {mode === 'REPLAY' && (

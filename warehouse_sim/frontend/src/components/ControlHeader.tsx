@@ -15,6 +15,7 @@ import {
   GanttChart,
   BarChart3,
   Repeat,
+  Download,
 } from 'lucide-react';
 import { useSimStore } from '../store/useSimStore';
 import {
@@ -79,6 +80,7 @@ export const ControlHeader: React.FC = () => {
     createCheckpoint,
     toggleReplayTimeline,
     setOrderModalOpen,
+    setExportModalOpen,
     fetchOrdersConfig,
     updateOrdersConfig,
   } = useSimStore();
@@ -476,6 +478,19 @@ export const ControlHeader: React.FC = () => {
           >
             <PlusCircle className="w-3.5 h-3.5 text-emerald-400" />
             <span>Generate Orders</span>
+          </button>
+
+          {/* Section 5.1 YAML Export Modal Trigger */}
+          <button
+            type="button"
+            data-testid="open-export-yaml-modal-btn"
+            onClick={() => setExportModalOpen?.(true)}
+            disabled={!activeProfileId && !snapshot}
+            className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-750 border border-slate-700 text-slate-200 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed px-2.5 py-1.5 rounded text-xs transition"
+            title="Export Section 5.1 Repacking Optimization YAML"
+          >
+            <Download className="w-3.5 h-3.5 text-amber-400" />
+            <span>Export YAML</span>
           </button>
 
           {/* Telemetry Clock & Status Badge */}
