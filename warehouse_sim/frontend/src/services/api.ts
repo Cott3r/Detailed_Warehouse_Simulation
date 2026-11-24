@@ -20,6 +20,7 @@
  * - GET  /api/simulation/{profile_id}/entities/{entity_id}
  * - GET  /api/simulation/{profile_id}/zones/{zone_id}
  * - GET  /api/simulation/{profile_id}/orders/timeline
+ * - GET  /api/simulation/{profile_id}/export/repacking.yaml
  */
 
 import type {
@@ -37,6 +38,8 @@ import type {
   OrderTimelineResponse,
   PIOConfigResponse,
   ProfileWithStatesDTO,
+  RepackingExportOptions,
+  RepackingExportResult,
   SimulationControlRequest,
   SimulationStatisticsResponse,
   TimelineResponse,
@@ -82,7 +85,8 @@ function formatValidationDetail(detail: unknown[]): string {
         const msgText =
           typeof msg === 'string' && msg.trim().length > 0 ? msg.trim() : null;
         if (Array.isArray(loc) && msgText) {
-          const filteredLoc = loc[0] === 'body' ? loc.slice(1) : loc;
+          const filteredLoc =
+            loc[0] === 'body' || loc[0] === 'query' ? loc.slice(1) : loc;
           const path = filteredLoc
             .map((part) => String(part))
             .filter((part) => part.length > 0)
@@ -98,6 +102,42 @@ function formatValidationDetail(detail: unknown[]): string {
     })
     .filter((part) => part.length > 0)
     .join('; ');
+}
+
+async function buildApiError(response: Response): Promise<ApiError> {
+  let errorDetails: unknown = null;
+  let errorMessage = `HTTP ${response.status}: ${response.statusText}`;
+
+  try {
+    const text = await response.text();
+    try {
+      errorDetails = JSON.parse(text);
+      if (errorDetails && typeof errorDetails === 'object') {
+        const { detail, message } = errorDetails as {
+          detail?: unknown;
+          message?: unknown;
+        };
+        if (typeof detail === 'string') {
+          errorMessage = detail;
+        } else if (Array.isArray(detail) && detail.length > 0) {
+          const formatted = formatValidationDetail(detail);
+          if (formatted) {
+            errorMessage = formatted;
+          }
+        } else if (typeof message === 'string') {
+          errorMessage = message;
+        }
+      }
+    } catch {
+      if (text) {
+        errorMessage = text;
+      }
+    }
+  } catch {
+    // Ignore text decoding failure
+  }
+
+  return new ApiError(response.status, errorMessage, errorDetails);
 }
 
 async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
@@ -121,39 +161,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
   });
 
   if (!response.ok) {
-    let errorDetails: unknown = null;
-    let errorMessage = `HTTP ${response.status}: ${response.statusText}`;
-
-    try {
-      const text = await response.text();
-      try {
-        errorDetails = JSON.parse(text);
-        if (errorDetails && typeof errorDetails === 'object') {
-          const { detail, message } = errorDetails as {
-            detail?: unknown;
-            message?: unknown;
-          };
-          if (typeof detail === 'string') {
-            errorMessage = detail;
-          } else if (Array.isArray(detail) && detail.length > 0) {
-            const formatted = formatValidationDetail(detail);
-            if (formatted) {
-              errorMessage = formatted;
-            }
-          } else if (typeof message === 'string') {
-            errorMessage = message;
-          }
-        }
-      } catch {
-        if (text) {
-          errorMessage = text;
-        }
-      }
-    } catch {
-      // Ignore text decoding failure
-    }
-
-    throw new ApiError(response.status, errorMessage, errorDetails);
+    throw await buildApiError(response);
   }
 
   return (await response.json()) as T;
@@ -529,6 +537,108 @@ export async function getStatistics(
   );
 }
 
+/**
+ * Exports the Section 5.1 discrete time-bucket repacking optimization state as YAML.
+ */
+export async function exportRepackingYaml(
+  profileId: string,
+  options?: RepackingExportOptions,
+): Promise<RepackingExportResult> {
+  const params = new URLSearchParams();
+
+  if (options?.stateId) {
+    params.set('state_id', options.stateId);
+  }
+
+  const numericParams: Array<[string, number | undefined]> = [
+    ['sim_time', options?.simTime],
+    ['t_bucket_duration', options?.tBucketDuration],
+    ['t_max', options?.tMax],
+    ['safety_limit_s_lim', options?.safetyLimitSLim],
+    ['max_station_spread_z_delta', options?.maxStationSpreadZDelta],
+    ['time_limit_seconds', options?.timeLimitSeconds],
+    ['w1', options?.w1],
+    ['w2', options?.w2],
+    ['w3', options?.w3],
+    ['w4', options?.w4],
+    ['alpha_1_normal_penalty', options?.alpha1NormalPenalty],
+    ['alpha_2_safety_penalty', options?.alpha2SafetyPenalty],
+  ];
+  for (const [key, value] of numericParams) {
+    if (value !== undefined && value !== null) {
+      params.set(key, value.toString());
+    }
+  }
+
+  if (options?.solverStrategy !== undefined && options.solverStrategy.trim().length > 0) {
+    params.set('solver_strategy', options.solverStrategy.trim());
+  }
+  if (options?.runId !== undefined && options.runId.trim().length > 0) {
+    params.set('run_id', options.runId.trim());
+  }
+  if (options?.objectiveWeights && options.objectiveWeights.length > 0) {
+    for (const weight of options.objectiveWeights) {
+      params.append('objective_weights', weight.toString());
+    }
+  }
+  if (options?.demandTimeBasis) {
+    params.set('demand_time_basis', options.demandTimeBasis);
+  }
+
+  const booleanParams: Array<[string, boolean | undefined]> = [
+    ['strict_deadline_mode', options?.strictDeadlineMode],
+    ['include_derived_fields', options?.includeDerivedFields],
+    ['only_active_items', options?.onlyActiveItems],
+  ];
+  for (const [key, value] of booleanParams) {
+    if (value !== undefined && value !== null) {
+      params.set(key, String(value));
+    }
+  }
+
+  const query = params.toString() ? `?${params.toString()}` : '';
+  const url = `${getBaseUrl()}/simulation/${encodeURIComponent(profileId)}/export/repacking.yaml${query}`;
+
+  const response = await fetch(url, {
+    headers: {
+      Accept: 'application/x-yaml, text/yaml, application/json',
+    },
+  });
+
+  if (!response.ok) {
+    throw await buildApiError(response);
+  }
+
+  const yamlContent = await response.text();
+  const contentDisposition =
+    response.headers?.get?.('content-disposition') ??
+    response.headers?.get?.('Content-Disposition') ??
+    null;
+  const filenameMatch = contentDisposition?.match(/filename="?([^";\n]+)"?/i);
+  const filename = filenameMatch?.[1]?.trim() || `${profileId}_repacking.yaml`;
+
+  return { yamlContent, filename };
+}
+
+/**
+ * Triggers a browser file download for an exported Section 5.1 YAML payload.
+ */
+export function triggerYamlFileDownload(yamlContent: string, filename: string): void {
+  const blob = new Blob([yamlContent], { type: 'application/x-yaml;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename || 'repacking_export.yaml';
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  }
+}
+
 export const api = {
   getHealth,
   getProfiles,
@@ -548,6 +658,8 @@ export const api = {
   getEntityDetail,
   getZoneDetail,
   getOrderTimeline,
+  exportRepackingYaml,
+  triggerYamlFileDownload,
 };
 
 export default api;

@@ -704,3 +704,40 @@ export interface WSErrorFrame {
 }
 
 export type WSMessageInbound = WarehouseSnapshotPayload | WSErrorFrame;
+
+// =============================================================================
+// Section 5.1 Repacking Optimization YAML Export
+// =============================================================================
+
+export type DemandTimeBasis =
+  | 'planned_start_time'
+  | 'latest_finish_time'
+  | 'planned_finish_time';
+
+export interface RepackingExportOptions {
+  stateId?: string;
+  simTime?: number;
+  tBucketDuration?: number;
+  tMax?: number;
+  safetyLimitSLim?: number;
+  maxStationSpreadZDelta?: number;
+  solverStrategy?: string;
+  timeLimitSeconds?: number;
+  runId?: string;
+  objectiveWeights?: number[];
+  w1?: number;
+  w2?: number;
+  w3?: number;
+  w4?: number;
+  alpha1NormalPenalty?: number;
+  alpha2SafetyPenalty?: number;
+  strictDeadlineMode?: boolean;
+  demandTimeBasis?: DemandTimeBasis;
+  includeDerivedFields?: boolean;
+  onlyActiveItems?: boolean;
+}
+
+export interface RepackingExportResult {
+  yamlContent: string;
+  filename: string;
+}
